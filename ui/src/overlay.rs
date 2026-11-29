@@ -565,7 +565,12 @@ impl OverlayView {
                 rows.push(widgets::kv(
                     "Frame generation",
                     if self.settings.b("ai.frame_generation", false) {
-                        format!("{}x", self.settings.i("ai.fg_multiplier", 2))
+                        let multiplier = self.settings.i("ai.fg_multiplier", 2);
+                        if multiplier <= 0 {
+                            "Auto".to_string()
+                        } else {
+                            format!("{multiplier}x")
+                        }
                     } else {
                         "Off".to_string()
                     },

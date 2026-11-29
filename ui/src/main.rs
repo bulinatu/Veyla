@@ -9,6 +9,7 @@ mod controls;
 mod model;
 mod overlay;
 mod pages;
+mod system;
 mod theme;
 mod widgets;
 
@@ -64,6 +65,10 @@ fn main() {
     if !claim_single_instance() {
         return;
     }
+    // A crash, BSOD, power loss or Task Manager kill can leave the power plan
+    // optimized. Restore the captured values before the UI takes over; the
+    // user can optimize again explicitly or enable auto mode in Settings.
+    let _ = system::recover_previous();
     Application::new().run(|cx: &mut App| {
         let fonts: Vec<Cow<'static, [u8]>> = vec![
             Cow::Borrowed(include_bytes!("../assets/fonts/Inter-Regular.ttf")),

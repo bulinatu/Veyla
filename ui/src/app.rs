@@ -1,12 +1,13 @@
 //! Application shell: window chrome, top navigation, boot splash, page router.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    div, point, prelude::*, px, relative, rgba, rgb, size, Animation, AnimationExt as _,
+    canvas, div, point, prelude::*, px, relative, rgba, rgb, size, Animation, AnimationExt as _,
     AnyElement, AnyWindowHandle, App, Bounds, Context, FocusHandle, Focusable,
-    FontWeight, InteractiveElement, IntoElement, Render, SharedString, StatefulInteractiveElement,
-    Window, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind, WindowOptions,
+    FontWeight, InteractiveElement, IntoElement, Path, PathBuilder, Pixels, Render, SharedString,
+    StatefulInteractiveElement, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowControlArea, WindowKind, WindowOptions,
 };
 
 use crate::model::{Preset, Settings, Status};
@@ -24,6 +25,12 @@ pub enum Tab {
     Neural,
     Overlay,
     Advanced,
+    SettingsAppearance,
+    SettingsPairing,
+    SettingsUpdates,
+    SettingsSystem,
+    SettingsDiagnostics,
+    SettingsAbout,
 }
 
 impl Tab {
@@ -51,13 +58,48 @@ impl Tab {
             Tab::Neural => "Neural",
             Tab::Overlay => "Overlay",
             Tab::Advanced => "Settings",
+            Tab::SettingsAppearance => "Appearance",
+            Tab::SettingsPairing => "Pairing",
+            Tab::SettingsUpdates => "Updates",
+            Tab::SettingsSystem => "System",
+            Tab::SettingsDiagnostics => "Diagnostics",
+            Tab::SettingsAbout => "About",
         }
     }
 
     pub fn top_level(self) -> Tab {
         match self {
             Tab::Upscaling | Tab::FrameGen | Tab::Neural => Tab::Video,
+            Tab::SettingsAppearance
+            | Tab::SettingsPairing
+            | Tab::SettingsUpdates
+            | Tab::SettingsSystem
+            | Tab::SettingsDiagnostics
+            | Tab::SettingsAbout => Tab::Advanced,
             other => other,
+        }
+    }
+
+    pub fn settings_tab(index: usize) -> Tab {
+        match index {
+            1 => Tab::SettingsPairing,
+            2 => Tab::SettingsUpdates,
+            3 => Tab::SettingsSystem,
+            4 => Tab::SettingsDiagnostics,
+            5 => Tab::SettingsAbout,
+            _ => Tab::SettingsAppearance,
+        }
+    }
+
+    pub fn settings_index(self) -> Option<usize> {
+        match self {
+            Tab::SettingsAppearance => Some(0),
+            Tab::SettingsPairing => Some(1),
+            Tab::SettingsUpdates => Some(2),
+            Tab::SettingsSystem => Some(3),
+            Tab::SettingsDiagnostics => Some(4),
+            Tab::SettingsAbout => Some(5),
+            _ => None,
         }
     }
 
@@ -68,6 +110,14 @@ impl Tab {
                 (Tab::Upscaling, "Upscaling"),
                 (Tab::FrameGen, "Frame Gen"),
                 (Tab::Neural, "Neural"),
+            ],
+            Tab::Advanced => &[
+                (Tab::SettingsAppearance, "Appearance"),
+                (Tab::SettingsPairing, "Pairing"),
+                (Tab::SettingsUpdates, "Updates"),
+                (Tab::SettingsSystem, "System"),
+                (Tab::SettingsDiagnostics, "Diagnostics"),
+                (Tab::SettingsAbout, "About"),
             ],
             _ => &[],
         }
@@ -100,6 +150,306 @@ fn dock_icon(tab: Tab) -> &'static str {
     }
 }
 
+// Bottom island geometry, scaled from the reference so it has the same visual
+// weight on a 1340 px window as the source image does at 2000 px.
+const ISLAND_SCALE: f32 = 1.1;
+const fn is(v: f32) -> f32 {
+    v * ISLAND_SCALE
+}
+const DOCK_ITEM_W: f32 = 77.0 * ISLAND_SCALE;
+const DOCK_ITEM_H: f32 = 56.0 * ISLAND_SCALE;
+const DOCK_GAP: f32 = 0.0;
+const DOCK_PAD: f32 = 17.5 * ISLAND_SCALE;
+const DOCK_W: f32 = 574.0 * ISLAND_SCALE;
+const DOCK_H: f32 = 66.0 * ISLAND_SCALE;
+const DOCK_RADIUS: f32 = 19.0 * ISLAND_SCALE;
+/// Symmetric vertical padding: the dock row is centred, not bottom-heavy.
+const DOCK_VPAD: f32 = (DOCK_H - DOCK_ITEM_H) * 0.5;
+
+const SUB_ITEM_W: f32 = 86.0 * ISLAND_SCALE;
+const SUB_ITEM_H: f32 = 22.0 * ISLAND_SCALE;
+/// Slightly less than a full capsule, as requested.
+const SUB_PILL_RADIUS: f32 = SUB_ITEM_H * 0.42;
+const SUB_GAP: f32 = 4.0 * ISLAND_SCALE;
+const SUB_PAD: f32 = 6.0 * ISLAND_SCALE;
+/// The highlight pill is inset inside its slot, like the reference.
+const SUB_PILL_INSET: f32 = 1.0 * ISLAND_SCALE;
+const SUB_VIS_H: f32 = 28.0 * ISLAND_SCALE;
+/// The top lip flares out by this much per side while it turns down. The
+/// reference is a bell: even the top corner widens the silhouette.
+const SUB_LIP: f32 = 24.0 * ISLAND_SCALE;
+/// Additional flare of the lower side between the lip and the dock.
+const SUB_SIDE_FLARE: f32 = 22.0 * ISLAND_SCALE;
+/// The tabs sit high in the glass, leaving a tall empty lip below them before
+/// the dock. This is the reference's most distinctive vertical rhythm.
+const SUB_ITEM_TOP: f32 = 3.0 * ISLAND_SCALE;
+/// How far the sub-nav slab reaches down into the dock. It hides the seam and
+/// gives the shoulder curves something to grow from.
+const ISLAND_OVERLAP: f32 = 12.0 * ISLAND_SCALE;
+const ISLAND_H: f32 = DOCK_H + SUB_VIS_H;
+/// Padding around the island so the outer glow is not clipped by the canvas.
+const ISLAND_GLOW: f32 = 64.0 * ISLAND_SCALE;
+
+#[derive(Clone, Copy)]
+struct SubnavGeom {
+    width: f32,
+    center: f32,
+    height: f32,
+}
+
+impl SubnavGeom {
+    fn lerp(self, to: Self, t: f32) -> Self {
+        Self {
+            width: self.width + (to.width - self.width) * t,
+            center: self.center + (to.center - self.center) * t,
+            height: self.height + (to.height - self.height) * t,
+        }
+    }
+
+    fn open(self) -> f32 {
+        ((self.height - ISLAND_OVERLAP) / SUB_VIS_H).clamp(0.0, 1.0)
+    }
+
+    /// Keep the slab inside the straight part of the dock top edge. Without
+    /// this, a bar collapsing into a corner slot would spill over the dock's
+    /// rounded corner.
+    fn clamped(self) -> Self {
+        let margin = DOCK_RADIUS + 6.0;
+        let width = self.width.clamp(0.0, DOCK_W - margin * 2.0);
+        let half = width * 0.5;
+        Self {
+            width,
+            center: self.center.clamp(margin + half, DOCK_W - margin - half),
+            height: self.height,
+        }
+    }
+}
+
+struct SubnavAnim {
+    start: Instant,
+    from: SubnavGeom,
+    to: SubnavGeom,
+    duration: Duration,
+}
+
+fn dock_slot_center(tab: Tab) -> f32 {
+    let index = Tab::ALL
+        .iter()
+        .position(|candidate| *candidate == tab)
+        .unwrap_or(3) as f32;
+    DOCK_PAD + index * (DOCK_ITEM_W + DOCK_GAP) + DOCK_ITEM_W * 0.5
+}
+
+fn subnav_item_w(count: usize) -> f32 {
+    if count >= 5 {
+        is(72.0)
+    } else {
+        SUB_ITEM_W
+    }
+}
+
+fn subnav_width(count: usize) -> f32 {
+    if count == 0 {
+        0.0
+    } else {
+        SUB_PAD * 2.0
+            + count as f32 * subnav_item_w(count)
+            + (count as f32 - 1.0) * SUB_GAP
+    }
+}
+
+fn sub_index(tab: Tab) -> Option<usize> {
+    tab.top_level()
+        .sub_pages()
+        .iter()
+        .position(|(candidate, _)| *candidate == tab)
+}
+
+fn island_point(ox: Pixels, oy: Pixels, x: f32, y: f32) -> gpui::Point<Pixels> {
+    point(ox + px(x), oy + px(y))
+}
+
+fn add_round_rect(
+    pb: &mut PathBuilder,
+    ox: Pixels,
+    oy: Pixels,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    radius: f32,
+) {
+    const K: f32 = 0.552_284_8;
+    let r = radius.min(w * 0.5).min(h * 0.5).max(0.0);
+    let x1 = x + w;
+    let y1 = y + h;
+    pb.move_to(island_point(ox, oy, x + r, y));
+    pb.line_to(island_point(ox, oy, x1 - r, y));
+    pb.cubic_bezier_to(
+        island_point(ox, oy, x1, y + r),
+        island_point(ox, oy, x1 - r + K * r, y),
+        island_point(ox, oy, x1, y + r - K * r),
+    );
+    pb.line_to(island_point(ox, oy, x1, y1 - r));
+    pb.cubic_bezier_to(
+        island_point(ox, oy, x1 - r, y1),
+        island_point(ox, oy, x1, y1 - r + K * r),
+        island_point(ox, oy, x1 - r + K * r, y1),
+    );
+    pb.line_to(island_point(ox, oy, x + r, y1));
+    pb.cubic_bezier_to(
+        island_point(ox, oy, x, y1 - r),
+        island_point(ox, oy, x + r - K * r, y1),
+        island_point(ox, oy, x, y1 - r + K * r),
+    );
+    pb.line_to(island_point(ox, oy, x, y + r));
+    pb.cubic_bezier_to(
+        island_point(ox, oy, x + r, y),
+        island_point(ox, oy, x, y + r - K * r),
+        island_point(ox, oy, x + r - K * r, y),
+    );
+    pb.close();
+}
+
+/// One continuous outline: sub-nav slab on top, dock on the bottom, joined by
+/// concave "shoulders" that flare into the dock's top edge. This is what gives
+/// the reference its single floating-island silhouette.
+fn island_outline(pb: &mut PathBuilder, ox: Pixels, oy: Pixels, geom: SubnavGeom) {
+    const K: f32 = 0.552_284_8;
+    let g = geom.clamped();
+    let dock_top = ISLAND_H - DOCK_H;
+    // Half-pixel inset keeps the 1 px bottom stroke on a single pixel row;
+    // on the integer edge it rasterises across two rows and looks thicker
+    // than the sides.
+    let dock_bottom = ISLAND_H - 0.5;
+    let visible = (g.height - ISLAND_OVERLAP).clamp(0.0, SUB_VIS_H);
+    if visible < 0.75 || g.width < 2.0 {
+        add_round_rect(
+            pb,
+            ox,
+            oy,
+            0.0,
+            dock_top,
+            DOCK_W,
+            DOCK_H,
+            DOCK_RADIUS,
+        );
+        return;
+    }
+
+    let top = dock_top - visible;
+    let ratio = (visible / SUB_VIS_H).clamp(0.0, 1.0);
+    let mut flare = (SUB_LIP + SUB_SIDE_FLARE) * ratio;
+    // Let a wide sub-nav (Settings has six tabs) meet the dock's rounded top
+    // corners instead of stopping short and leaving a horizontal shelf that
+    // reads as a square shoulder on one side.
+    let max_bottom = DOCK_W - DOCK_RADIUS * 2.0;
+    if g.width + flare * 2.0 > max_bottom {
+        flare = ((max_bottom - g.width) * 0.5).max(0.0);
+    }
+
+    let sx0_top = g.center - g.width * 0.5;
+    let sx1_top = g.center + g.width * 0.5;
+    let sx0_bottom = sx0_top - flare;
+    let sx1_bottom = sx1_top + flare;
+    let r = DOCK_RADIUS;
+
+    // The side is one long S-curve with a horizontal tangent at the top edge
+    // and at the dock top. It never becomes vertical, so there is no 90-degree
+    // waist, and the flare is spread over the full height instead of being a
+    // corner at one end.
+    pb.move_to(island_point(ox, oy, sx0_top, top));
+    pb.line_to(island_point(ox, oy, sx1_top, top));
+    pb.cubic_bezier_to(
+        island_point(ox, oy, sx1_bottom, dock_top),
+        island_point(ox, oy, sx1_top + flare * 0.5, top),
+        island_point(ox, oy, sx1_bottom - flare * 0.5, dock_top),
+    );
+
+    pb.line_to(island_point(ox, oy, DOCK_W - r, dock_top));
+    pb.cubic_bezier_to(
+        island_point(ox, oy, DOCK_W, dock_top + r),
+        island_point(ox, oy, DOCK_W - r + K * r, dock_top),
+        island_point(ox, oy, DOCK_W, dock_top + r - K * r),
+    );
+    pb.line_to(island_point(ox, oy, DOCK_W, dock_bottom - r));
+    pb.cubic_bezier_to(
+        island_point(ox, oy, DOCK_W - r, dock_bottom),
+        island_point(ox, oy, DOCK_W, dock_bottom - r + K * r),
+        island_point(ox, oy, DOCK_W - r + K * r, dock_bottom),
+    );
+    pb.line_to(island_point(ox, oy, r, dock_bottom));
+    pb.cubic_bezier_to(
+        island_point(ox, oy, 0.0, dock_bottom - r),
+        island_point(ox, oy, r - K * r, dock_bottom),
+        island_point(ox, oy, 0.0, dock_bottom - r + K * r),
+    );
+    pb.line_to(island_point(ox, oy, 0.0, dock_top + r));
+    pb.cubic_bezier_to(
+        island_point(ox, oy, r, dock_top),
+        island_point(ox, oy, 0.0, dock_top + r - K * r),
+        island_point(ox, oy, r - K * r, dock_top),
+    );
+
+    pb.line_to(island_point(ox, oy, sx0_bottom, dock_top));
+    pb.cubic_bezier_to(
+        island_point(ox, oy, sx0_top, top),
+        island_point(ox, oy, sx0_bottom + flare * 0.5, dock_top),
+        island_point(ox, oy, sx0_top - flare * 0.5, top),
+    );
+    pb.close();
+}
+
+fn build_island_path(
+    geom: SubnavGeom,
+    ox: Pixels,
+    oy: Pixels,
+    stroke: Option<f32>,
+) -> Option<Path<Pixels>> {
+    let mut pb = match stroke {
+        Some(width) => PathBuilder::stroke(px(width)),
+        None => PathBuilder::fill(),
+    };
+    island_outline(&mut pb, ox, oy, geom);
+    pb.build().ok()
+}
+
+fn mix_rgb(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let channel = |shift: u32| {
+        let ca = ((a >> shift) & 0xFF) as f32;
+        let cb = ((b >> shift) & 0xFF) as f32;
+        ((ca + (cb - ca) * t) as u32) << shift
+    };
+    channel(16) | channel(8) | channel(0)
+}
+
+fn draw_island(window: &mut Window, bounds: Bounds<Pixels>, geom: SubnavGeom) {
+    let g = geom.clamped();
+    let ox = bounds.origin.x + px(ISLAND_GLOW);
+    let oy = bounds.origin.y + px(ISLAND_GLOW);
+
+    // The same dark card surface as the shell's stat tiles: a near-opaque
+    // theme-tinted slab, a hairline neutral border and no glow.
+    let accent = theme::accent_u32();
+    let fill_top = mix_rgb(0x1A1A22, accent, 0.08);
+    let fill_bottom = mix_rgb(0x0C0C12, accent, 0.06);
+    if let Some(path) = build_island_path(g, ox, oy, None) {
+        window.paint_path(
+            path,
+            gpui::linear_gradient(
+                180.0,
+                gpui::linear_color_stop(rgba((fill_top << 8) | 0xF0), 0.0),
+                gpui::linear_color_stop(rgba((fill_bottom << 8) | 0xF8), 1.0),
+            ),
+        );
+    }
+
+    if let Some(path) = build_island_path(g, ox, oy, Some(is(1.0))) {
+        window.paint_path(path, rgba(0xFFFFFF18));
+    }
+}
+
 /// The updater drops `update-failed.txt` next to the app when it cannot apply a
 /// patch. Read it once so the user sees why the update bounced.
 fn take_update_failure() -> Option<String> {
@@ -125,6 +475,10 @@ pub struct Root {
     pub(crate) focus: FocusHandle,
     pub(crate) editing: Option<&'static str>,
     pub(crate) status: Status,
+    /// Result of the Windows power-policy check shown on Home. Refreshed after
+    /// Optimize/Revert; the values are cheap to read but do not change by
+    /// themselves during a session.
+    pub(crate) system_health: crate::system::Health,
     pub(crate) toast: Option<(SharedString, bool)>,
     pub(crate) engine: Option<crate::bridge::Engine>,
     pub(crate) last_rev: u64,
@@ -148,6 +502,16 @@ pub struct Root {
     /// Previous top-level tab index, so the dock pill can slide from where it
     /// was to where it is going.
     pub(crate) dock_from: usize,
+    /// Current size of the merged sub-nav/dock island, and the tween that is
+    /// moving it. The geometry is kept live so a fast second click can reverse
+    /// the animation from wherever it currently is instead of snapping.
+    subnav_geom: SubnavGeom,
+    subnav_anim: Option<SubnavAnim>,
+    /// Which top-level page owns the visible sub-nav. It stays on the old page
+    /// while the bar shrinks away, so the labels remain visible.
+    subnav_owner: Tab,
+    subnav_selected: usize,
+    sub_pill_from: f32,
     /// Sub-page inside Settings.
     pub(crate) settings_page: usize,
     /// First-run console setup: PIN and PSN redirect text fields.
@@ -175,6 +539,14 @@ pub struct Root {
 
 pub(crate) fn log_panic(message: &str) {
     crate::model::log_line(&format!("PANIC: {message}"));
+}
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        // Normal close path. A hard kill cannot run this; `recover_previous`
+        // restores the backup on the next launch instead.
+        crate::system::revert_if_active();
+    }
 }
 
 impl Root {
@@ -251,6 +623,9 @@ impl Root {
                             if this.apply_ticks == 0 {
                                 this.applied_rev = this.settings_rev;
                                 let _ = this.settings.save();
+                                crate::bridge::sync_dlssg_preset(
+                                    this.settings.i("ai.dlssg_preset", 0),
+                                );
                                 this.send("apply");
                             }
                         }
@@ -369,6 +744,14 @@ impl Root {
                             // its first tab again.
                             crate::overlay::reset_overlay_tab();
                             restore_shell_window();
+                            // The stream is over: hand the machine back. This
+                            // also covers an unexpected drop, not just the
+                            // Disconnect button.
+                            if crate::system::is_active() {
+                                if let Ok(health) = crate::system::revert() {
+                                    this.system_health = health;
+                                }
+                            }
                         }
                         if came_online {
                             this.send("devices");
@@ -431,7 +814,7 @@ impl Root {
             "framegen" => Tab::FrameGen,
             "neural" => Tab::Neural,
             "overlay" => Tab::Overlay,
-            "advanced" => Tab::Advanced,
+            "advanced" => Tab::SettingsAppearance,
             _ => Tab::Home,
         };
         // First run on a new machine: probe the hardware once and pick a sane
@@ -446,6 +829,22 @@ impl Root {
             })
             .detach();
         }
+        let initial_top = initial_tab.top_level();
+        let initial_sub_pages = initial_top.sub_pages();
+        let subnav_geom = if initial_sub_pages.is_empty() {
+            SubnavGeom {
+                width: 0.0,
+                center: dock_slot_center(initial_top),
+                height: 0.0,
+            }
+        } else {
+            SubnavGeom {
+                width: subnav_width(initial_sub_pages.len()),
+                center: DOCK_W * 0.5,
+                height: SUB_VIS_H + ISLAND_OVERLAP,
+            }
+        };
+        let subnav_selected = sub_index(initial_tab).unwrap_or(0);
         let settings_mtime = settings.file_mtime();
         Self {
             settings,
@@ -455,6 +854,7 @@ impl Root {
             focus,
             editing: None,
             status: Status::default(),
+            system_health: crate::system::check(),
             toast: None,
             engine: None,
             last_rev: 0,
@@ -475,6 +875,11 @@ impl Root {
             settings_rev: 0,
             confirm_profile: None,
             dock_from: 0,
+            subnav_geom,
+            subnav_anim: None,
+            subnav_owner: initial_top,
+            subnav_selected,
+            sub_pill_from: subnav_selected as f32,
             settings_page: 0,
             pin_text: String::new(),
             psn_redirect: String::new(),
@@ -505,6 +910,7 @@ impl Root {
             );
             return false;
         };
+        crate::bridge::sync_dlssg_preset(self.settings.i("ai.dlssg_preset", 0));
         crate::model::log_line(&format!("spawning engine: {}", path.display()));
         match crate::bridge::Engine::start(&path) {
             Some(engine) => {
@@ -531,6 +937,17 @@ impl Root {
             return;
         }
         self.send("apply");
+        // Opt-in auto mode: make the system ready before the console starts
+        // sending. Failure is not fatal; the stream can still run and Settings
+        // shows the exact reason.
+        if self.auto_optimize() {
+            match crate::system::optimize() {
+                Ok(health) => self.system_health = health,
+                Err(error) => {
+                    crate::model::log_line(&format!("system optimizer: auto failed: {error}"))
+                }
+            }
+        }
         if self.status.streaming {
             self.send("stop_watch");
             return;
@@ -550,8 +967,60 @@ impl Root {
             return;
         }
         self.send("disconnect");
+        // The optimization is for the stream, not a permanent system change.
+        // Restore the captured power values on every disconnect, including a
+        // manual one; the status transition below covers unexpected drops.
+        if crate::system::is_active() {
+            match crate::system::revert() {
+                Ok(health) => self.system_health = health,
+                Err(error) => {
+                    self.toast(format!("Could not restore system settings: {error}"), true, cx)
+                }
+            }
+        }
         crate::overlay::reset_overlay_tab();
         self.toast("Disconnecting", false, cx);
+    }
+
+    pub(crate) fn optimize_system(&mut self, cx: &mut Context<Self>) {
+        match crate::system::optimize() {
+            Ok(health) => {
+                let issues = health.issues.len();
+                self.system_health = health;
+                self.toast(
+                    if issues == 0 {
+                        "System optimized for a smooth stream".to_string()
+                    } else {
+                        "System partially optimized; see Settings > System".to_string()
+                    },
+                    issues != 0,
+                    cx,
+                );
+            }
+            Err(error) => {
+                self.system_health = crate::system::check();
+                self.toast(format!("System optimize failed: {error}"), true, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn revert_system(&mut self, cx: &mut Context<Self>) {
+        match crate::system::revert() {
+            Ok(health) => {
+                self.system_health = health;
+                self.toast("System power settings restored", false, cx);
+            }
+            Err(error) => {
+                self.system_health = crate::system::check();
+                self.toast(format!("System restore failed: {error}"), true, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn auto_optimize(&self) -> bool {
+        self.settings.b("system.auto_optimize", false)
     }
 
     /// Spawns the engine if needed and asks for a fresh device list. The poll
@@ -835,15 +1304,110 @@ impl Root {
     }
 
     pub(crate) fn select(&mut self, tab: Tab) {
-        let before = self.tab.top_level();
-        if before != tab.top_level() {
+        // Clicking the Settings dock entry resumes the last settings page
+        // instead of showing a separate unselected top-level state.
+        let tab = if tab == Tab::Advanced {
+            Tab::settings_tab(self.settings_page)
+        } else {
+            tab
+        };
+        if let Some(index) = tab.settings_index() {
+            self.settings_page = index;
+        }
+
+        let before_top = self.tab.top_level();
+        let after_top = tab.top_level();
+        let before_has = !before_top.sub_pages().is_empty();
+        let after_has = !after_top.sub_pages().is_empty();
+        let before_sub = sub_index(self.tab);
+        let after_sub = sub_index(tab);
+
+        if before_top != after_top {
             // The dock pill animates from the old slot to the new one.
             self.dock_from = Tab::ALL
                 .iter()
-                .position(|candidate| *candidate == before)
+                .position(|candidate| *candidate == before_top)
                 .unwrap_or(0);
+            self.sub_pill_from = after_sub.unwrap_or(0) as f32;
+        }
+
+        // The highlight pill slides between sub-tabs. When the bar is opening
+        // from a category without sub-tabs, it starts on its destination so
+        // the reveal itself is the animation.
+        if before_top == after_top && before_sub != after_sub {
+            if let Some(index) = before_sub {
+                self.sub_pill_from = index as f32;
+            }
+        }
+        if !before_has && after_has {
+            self.subnav_owner = after_top;
+            self.subnav_selected = after_sub.unwrap_or(0);
+            self.sub_pill_from = self.subnav_selected as f32;
+        } else if after_has {
+            self.subnav_owner = after_top;
+            if let Some(index) = after_sub {
+                self.subnav_selected = index;
+            }
+        }
+
+        if after_has {
+            let target = SubnavGeom {
+                width: subnav_width(after_top.sub_pages().len()),
+                center: DOCK_W * 0.5,
+                height: SUB_VIS_H + ISLAND_OVERLAP,
+            };
+            // Video and Settings have different sub-nav widths; animate the
+            // morph when moving between two categories that both have tabs.
+            let width_changed = (self.subnav_geom.width - target.width).abs() > 0.5;
+            if before_has != after_has || width_changed {
+                if self.settings.b("ui.reduce_motion", false) {
+                    self.subnav_geom = target;
+                    self.subnav_anim = None;
+                } else {
+                    self.subnav_anim = Some(SubnavAnim {
+                        start: Instant::now(),
+                        from: self.subnav_geom,
+                        to: target,
+                        duration: Duration::from_millis(240),
+                    });
+                }
+            }
+        } else if before_has {
+            let target = SubnavGeom {
+                width: 0.0,
+                center: dock_slot_center(after_top),
+                height: 0.0,
+            };
+            if self.settings.b("ui.reduce_motion", false) {
+                self.subnav_geom = target;
+                self.subnav_anim = None;
+            } else {
+                self.subnav_anim = Some(SubnavAnim {
+                    start: Instant::now(),
+                    from: self.subnav_geom,
+                    to: target,
+                    duration: Duration::from_millis(190),
+                });
+            }
         }
         self.tab = tab;
+    }
+
+    fn tick_subnav(&mut self, window: &mut Window) {
+        let Some(anim) = self.subnav_anim.as_ref() else {
+            return;
+        };
+        let elapsed = anim.start.elapsed().as_secs_f32();
+        let duration = anim.duration.as_secs_f32().max(0.001);
+        let t = (elapsed / duration).clamp(0.0, 1.0);
+        let eased = 1.0 - (1.0 - t).powi(3);
+        self.subnav_geom = anim.from.lerp(anim.to, eased);
+        if t < 1.0 {
+            window.request_animation_frame();
+        } else {
+            self.subnav_geom = anim.to;
+            self.subnav_anim = None;
+        }
     }
 
     pub(crate) fn toast(&mut self, message: impl Into<SharedString>, error: bool, cx: &mut Context<Self>) {
@@ -948,19 +1512,18 @@ impl Root {
                     .flex_shrink_0()
                     .child(window_button("min", "\u{2013}", false, |window| window.minimize_window()))
                     .child(window_button("max", "\u{25A2}", false, |window| toggle_maximize(window)))
-                    .child(window_button("close", "\u{2715}", true, |window| window.remove_window())),
+                    .child(window_button("close", "\u{2715}", true, |window| {
+                    crate::system::revert_if_active();
+                    window.remove_window();
+                })),
             )
             .into_any_element()
     }
 
-    /// Bottom dock: macOS-style, centred, icon over a small label, with a pill
-    /// that slides between slots when the tab changes.
+    /// Bottom island: the dock and, above it, the sub-nav for the current
+    /// category. Both are one custom-drawn silhouette; the sub-nav grows out of
+    /// the selected dock slot and shrinks back into it when it is not needed.
     fn dock(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        const ITEM_W: f32 = 78.0;
-        const ITEM_H: f32 = 60.0;
-        const GAP: f32 = 2.0;
-        const PAD: f32 = 8.0;
-
         let current = Tab::ALL
             .iter()
             .position(|tab| *tab == self.tab.top_level())
@@ -968,26 +1531,46 @@ impl Root {
         let from = self.dock_from.min(Tab::ALL.len().saturating_sub(1));
         let travel = current as f32 - from as f32;
 
-        let pill = div()
+        // The active dock tile uses the same translucent card surface as the
+        // rest of the shell, only a touch brighter than the island.
+        let tile_w = is(76.0);
+        let tile_h = is(49.0);
+        let tile_left = (DOCK_ITEM_W - tile_w) * 0.5;
+        let dock_pill = div()
             .absolute()
-            .top(px(0.0))
-            .h(px(ITEM_H))
-            .w(px(ITEM_W))
-            .rounded(px(16.0))
-            .bg(theme::accent_rgba(0x2E))
-            .border_1()
-            .border_color(theme::accent_rgba(0x3D))
+            .top(px((DOCK_ITEM_H - tile_h) * 0.5))
+            .h(px(tile_h))
+            .w(px(tile_w))
+            .rounded(px(is(12.0)))
+            .child(
+                div()
+                    .absolute()
+                    .size_full()
+                    .rounded(px(is(12.0)))
+                    .bg(gpui::linear_gradient(
+                        180.0,
+                        gpui::linear_color_stop(rgba(0xFFFFFF12), 0.0),
+                        gpui::linear_color_stop(rgba(0xFFFFFF0A), 1.0),
+                    ))
+                    .border_1()
+                    .border_color(rgba(0xFFFFFF26)),
+            )
             .with_animation(
                 ("dock-pill", current),
                 Animation::new(Duration::from_millis(320))
                     .with_easing(|t| 1.0 - (1.0 - t).powi(3)),
                 move |el, t| {
                     let slot = from as f32 + travel * t;
-                    el.left(px(slot * (ITEM_W + GAP)))
+                    el.left(px(slot * (DOCK_ITEM_W + DOCK_GAP) + tile_left))
                 },
             );
 
-        let mut slots = div().relative().flex().items_end().gap(px(GAP)).child(pill);
+        let mut slots = div()
+            .relative()
+            .flex()
+            .items_end()
+            .gap(px(DOCK_GAP))
+            .child(dock_pill);
         for tab in Tab::ALL {
             let active = self.tab.top_level() == tab;
             slots = slots.child(
@@ -997,12 +1580,12 @@ impl Root {
                     .flex_col()
                     .items_center()
                     .justify_center()
-                    .gap(px(4.0))
-                    .w(px(ITEM_W))
-                    .h(px(ITEM_H))
-                    .rounded(px(16.0))
+                    .gap(px(is(4.0)))
+                    .w(px(DOCK_ITEM_W))
+                    .h(px(DOCK_ITEM_H))
+                    .rounded(px(is(16.0)))
                     .cursor_pointer()
-                    .text_color(if active { theme::text() } else { theme::dim() })
+                    .text_color(if active { theme::text() } else { rgba(0xF4F4FAC8) })
                     .hover(|style| style.bg(rgba(0xFFFFFF0D)).text_color(theme::text()))
                     .on_click(cx.listener(
                         move |this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
@@ -1013,98 +1596,206 @@ impl Root {
                     .child(
                         div()
                             .font_family(theme::ICON_FONT)
-                            .text_size(px(18.0))
+                            .text_size(px(is(17.0)))
                             .child(dock_icon(tab)),
                     )
                     .child(
                         div()
-                            .text_size(px(10.0))
-                            .font_weight(if active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
+                            .text_size(px(is(10.0) + 1.0))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .child(tab.label()),
                     ),
             );
         }
 
-        div()
-            .flex()
-            .justify_center()
-            .child(
-                div()
-                    .flex()
-                    .items_end()
-                    .p(px(PAD))
-                    .rounded(px(22.0))
-                    // Nearly opaque: there is no real blur behind a GPUI
-                    // element, and text showing through the dock looks broken.
-                    .bg(rgba(0x0F0F1AFA))
-                    .border_1()
-                    .border_color(rgba(0xFFFFFF1A))
-                    .shadow_lg()
-                    .child(slots),
-            )
-            .into_any_element()
-    }
+        // Sub-nav geometry comes from the tween, so every frame the island,
+        // the clipped label strip and the highlight move together.
+        let geom = self.subnav_geom.clamped();
+        let visible_h = (geom.height - ISLAND_OVERLAP).clamp(0.0, SUB_VIS_H);
+        // Keep the labels hidden until the slab is tall enough to show them
+        // uncut; clipping half a word during the growth reads as a glitch.
+        let content = ((visible_h - (SUB_VIS_H - is(3.0))) / is(3.0)).clamp(0.0, 1.0);
+        let owner = self.subnav_owner;
+        let sub_items = owner.sub_pages();
+        let count = sub_items.len();
+        let full_sub_w = subnav_width(count);
+        let selected = if count == 0 {
+            0
+        } else {
+            self.subnav_selected.min(count - 1)
+        };
+        let interactive = !sub_items.is_empty() && self.tab.top_level() == owner;
+        let sub_pill_from = if count == 0 {
+            0.0
+        } else {
+            self.sub_pill_from.clamp(0.0, (count - 1) as f32)
+        };
 
-    /// Secondary navigation for the pages that have sub-categories. Kept out
-    /// of the main header so the top bar stays at six entries.
-    fn sub_nav(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let items = self.tab.top_level().sub_pages();
-        if items.is_empty() {
-            return div().into_any_element();
-        }
-        let mut row = div().flex().items_center().gap(px(4.0));
-        for &(tab, label) in items {
-            let active = self.tab == tab;
-            row = row.child(
-                div()
-                    .id(("subtab", tab as usize))
+        let nav_layer = if sub_items.is_empty() {
+            div().into_any_element()
+        } else {
+            let item_w = subnav_item_w(count);
+            let pill_w = item_w - SUB_PILL_INSET * 2.0;
+            let sub_pill = div()
+                .absolute()
+                .top(px(SUB_ITEM_TOP))
+                .h(px(SUB_ITEM_H))
+                .w(px(pill_w))
+                .rounded(px(SUB_PILL_RADIUS))
+                .child(
+                    div()
+                        .absolute()
+                        .size_full()
+                        .rounded(px(SUB_PILL_RADIUS))
+                        .bg(gpui::linear_gradient(
+                            180.0,
+                            gpui::linear_color_stop(rgba(0xFFFFFF12), 0.0),
+                            gpui::linear_color_stop(rgba(0xFFFFFF0A), 1.0),
+                        ))
+                        .border_1()
+                        .border_color(rgba(0xFFFFFF26)),
+                )
+                .with_animation(
+                    ("sub-pill", selected),
+                    Animation::new(Duration::from_millis(220))
+                        .with_easing(|t| 1.0 - (1.0 - t).powi(3)),
+                    move |el, t| {
+                        let slot =
+                            sub_pill_from + (selected as f32 - sub_pill_from) * t;
+                        el.left(px(
+                            SUB_PAD
+                                + slot * (item_w + SUB_GAP)
+                                + SUB_PILL_INSET,
+                        ))
+                    },
+                );
+
+            let mut row = div()
+                .relative()
+                .w(px(full_sub_w))
+                .h(px(SUB_VIS_H))
+                .flex()
+                .items_start()
+                .child(sub_pill);
+
+            // Hairline separators between inactive slots, as in the reference.
+            for index in 0..count.saturating_sub(1) {
+                row = row.child(
+                    div()
+                        .absolute()
+                        .left(px(
+                            SUB_PAD
+                                + (index as f32 + 1.0) * item_w
+                                + index as f32 * SUB_GAP
+                                + SUB_GAP * 0.5,
+                        ))
+                        .top(px(SUB_ITEM_TOP + (SUB_ITEM_H - is(12.0)) * 0.5))
+                        .w(px(is(1.0)))
+                        .h(px(is(12.0)))
+                        .bg(rgba(0xFFFFFF16)),
+                );
+            }
+
+            for (index, &(tab, label)) in sub_items.iter().enumerate() {
+                let active = index == selected;
+                let mut item = div()
+                    .id(("subtab", index))
+                    .ml(px(if index == 0 { SUB_PAD } else { SUB_GAP }))
+                    .mt(px(SUB_ITEM_TOP))
+                    .h(px(SUB_ITEM_H))
+                    .w(px(item_w))
+                    .rounded(px(SUB_PILL_RADIUS))
                     .flex()
                     .items_center()
-                    .h(px(30.0))
-                    .px(px(13.0))
-                    .rounded(px(8.0))
-                    .bg(if active {
-                        theme::accent_rgba(0x26)
-                    } else {
-                        rgba(0x00000000)
-                    })
-                    .text_size(theme::small())
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_size(px(is(10.0) + 1.0))
                     .font_weight(if active {
                         FontWeight::BOLD
                     } else {
                         FontWeight::SEMIBOLD
                     })
-                    .text_color(if active { theme::text() } else { theme::muted() })
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgba(0xFFFFFF0D)).text_color(theme::text()))
-                    .on_click(cx.listener(
-                        move |this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                    .text_color(if active { theme::text() } else { rgba(0xF4F4FAD8) })
+                    .hover(|style| style.bg(rgba(0xFFFFFF0D)).text_color(theme::text()))
+                    .child(label);
+                if interactive {
+                    item = item.on_click(cx.listener(
+                        move |this,
+                              _: &gpui::ClickEvent,
+                              _: &mut Window,
+                              cx: &mut Context<Self>| {
                             this.select(tab);
                             cx.notify();
                         },
-                    ))
-                    .child(label),
-            );
-        }
+                    ));
+                }
+                row = row.child(item);
+            }
+            // Symmetric right padding; the first item carries the left pad.
+            row = row.child(div().w(px(SUB_PAD)));
+
+            div()
+                .absolute()
+                .left(px(geom.center - geom.width * 0.5))
+                .top(px(SUB_VIS_H - visible_h))
+                .w(px(geom.width))
+                .h(px(visible_h))
+                .overflow_hidden()
+                .opacity(content)
+                .child(
+                    div()
+                        .absolute()
+                        .left(px((geom.width - full_sub_w) * 0.5))
+                        .bottom(px(0.0))
+                        .w(px(full_sub_w))
+                        .h(px(SUB_VIS_H))
+                        .child(row),
+                )
+                .into_any_element()
+        };
+
+        let glow_geom = geom;
         div()
-            .flex_none()
-            .h(px(42.0))
             .flex()
-            .items_center()
-            .px(px(18.0))
+            .justify_center()
             .child(
-                // Same 40 px inset as the page panel (18 px scroll padding +
-                // 22 px panel padding) so sub-tabs line up with the cards.
                 div()
-                    .w_full()
-                    .max_w(px(1220.0))
-                    .mx_auto()
-                    .px(px(40.0))
-                    .child(row),
+                    .relative()
+                    .w(px(DOCK_W))
+                    .h(px(ISLAND_H))
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, _| {
+                                draw_island(window, bounds, glow_geom);
+                            },
+                        )
+                        .absolute()
+                        .left(px(-ISLAND_GLOW))
+                        .top(px(-ISLAND_GLOW))
+                        .w(px(DOCK_W + ISLAND_GLOW * 2.0))
+                        .h(px(ISLAND_H + ISLAND_GLOW * 2.0)),
+                    )
+                    .child(nav_layer)
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(0.0))
+                            .bottom(px(0.0))
+                            .w(px(DOCK_W))
+                            .h(px(DOCK_H))
+                            .rounded(px(DOCK_RADIUS))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(px(DOCK_PAD))
+                                    .bottom(px(DOCK_VPAD))
+                                    .w(px(DOCK_W - DOCK_PAD * 2.0))
+                                    .h(px(DOCK_ITEM_H))
+                                    .child(slots),
+                            ),
+                    ),
             )
             .into_any_element()
     }
@@ -1120,7 +1811,13 @@ impl Root {
             Tab::FrameGen => self.page_frame_gen(cx),
             Tab::Neural => self.page_neural(cx),
             Tab::Overlay => self.page_overlay(cx),
-            Tab::Advanced => self.page_advanced(cx),
+            Tab::Advanced
+            | Tab::SettingsAppearance
+            | Tab::SettingsPairing
+            | Tab::SettingsUpdates
+            | Tab::SettingsSystem
+            | Tab::SettingsDiagnostics
+            | Tab::SettingsAbout => self.page_advanced(cx),
         }
     }
 
@@ -1227,8 +1924,8 @@ impl Root {
 
     /// Sends the user to Settings > Pairing, used by the first-run banner.
     pub(crate) fn open_pairing(&mut self, cx: &mut Context<Self>) {
-        self.select(Tab::Advanced);
         self.settings_page = 1;
+        self.select(Tab::SettingsPairing);
         cx.notify();
     }
 
@@ -1879,19 +2576,20 @@ impl Render for Root {
         }
         let animated = self.settings.b("ui.animated_background", true);
         let reduce = self.settings.b("ui.reduce_motion", false);
+        self.tick_subnav(window);
+        let island_lift = self.subnav_geom.open();
         let top = self.top_bar(window, cx);
-        let subnav = self.sub_nav(cx);
         let page = self.page(cx);
         let dock = self.dock(cx);
         // First run: a single, quiet pointer to setup instead of a whole panel
         // on Home. It disappears the moment a console is paired.
         let setup_banner = if self.engine_online
             && !self.status.has_credentials
-            && !(self.tab == Tab::Advanced && self.settings_page == 1)
+            && !(self.tab.top_level() == Tab::Advanced && self.settings_page == 1)
         {
             div()
                 .absolute()
-                .bottom(px(112.0))
+                .bottom(px(is(112.0) + island_lift * is(44.0)))
                 .left(px(0.0))
                 .right(px(0.0))
                 .flex()
@@ -1950,7 +2648,6 @@ impl Render for Root {
                     .flex()
                     .flex_col()
                     .child(top)
-                    .child(subnav)
                     .child(
                         div()
                             // One scroll container per tab: switching pages
@@ -1973,9 +2670,9 @@ impl Render for Root {
                                     .mx_auto()
                                     .px(px(18.0))
                                     .pt(px(16.0))
-                                    // Room for the dock: the last card should be
-                                    // able to scroll clear of it.
-                                    .pb(px(132.0))
+                                    // Room for the dock and the sub-nav above
+                                    // it: the last card should scroll clear.
+                                    .pb(px(is(162.0)))
                                     .child(
                                         // No panel, no rim: the page sits on the
                                         // aurora. A blurred slab used to darken
@@ -2009,26 +2706,11 @@ impl Render for Root {
                     ),
             )
             .child(
-                // Soft floor under the dock: content scrolls out of sight
-                // instead of running into the pill.
                 div()
                     .absolute()
                     .left(px(0.0))
                     .right(px(0.0))
-                    .bottom(px(0.0))
-                    .h(px(170.0))
-                    .bg(gpui::linear_gradient(
-                        180.0,
-                        gpui::linear_color_stop(rgba(0x07070D00), 0.0),
-                        gpui::linear_color_stop(rgba(0x07070DEE), 1.0),
-                    )),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left(px(0.0))
-                    .right(px(0.0))
-                    .bottom(px(18.0))
+                    .bottom(px(is(24.0)))
                     .child(dock),
             )
             .child(setup_banner)

@@ -114,6 +114,10 @@ impl Settings {
             ("general.theme", Value::from("dark")),
             ("general.start_minimized", Value::from(false)),
             ("system.auto_optimized", Value::from(false)),
+            // Opt-in: apply the reversible Windows power tweaks before every
+            // stream. Kept separate from `system.auto_optimized`, which only
+            // picks Veyla's own transport/AI settings.
+            ("system.auto_optimize", Value::from(false)),
             ("general.close_to_tray", Value::from(false)),
             ("general.notifications", Value::from(true)),
             ("general.check_updates", Value::from(true)),
@@ -149,6 +153,9 @@ impl Settings {
             ("ai.frame_generation", Value::from(false)),
             ("ai.fg_backend", Value::from("none")),
             ("ai.fg_multiplier", Value::from(2)),
+            // DLSS-G preset: 0 = A, 1 = B, 2 = C. Written into the proxy INI
+            // by the shell; the proxy reads it at process start.
+            ("ai.dlssg_preset", Value::from(0)),
             ("ai.quality", Value::from(1)),
             ("ai.occlusion", Value::from(true)),
             ("ai.adaptive", Value::from(true)),
@@ -223,14 +230,11 @@ impl Settings {
         {
             self.set("general.update_repo", Value::from(DEFAULT_UPDATE_REPO));
         }
-        // Production shell: diagnostic levels are not exposed. A Debug/Trace
-        // left over from a test build falls back to Info so no per-second or
-        // Wi-Fi probing runs during a stream.
-        if matches!(
-            self.s("advanced.log_level", "info").as_str(),
-            "debug" | "trace"
-        ) {
-            self.set_str("advanced.log_level", "info");
+        // The engine serialises Warning as "warning"; older shell saves used
+        // "warn". Normalise so the Warn pill stays selected instead of showing
+        // no choice at all.
+        if self.s("advanced.log_level", "info") == "warn" {
+            self.set("advanced.log_level", Value::from("warning"));
         }
     }
 
@@ -287,17 +291,24 @@ impl Settings {
             self.dirty = true;
             return;
         }
-        // Switching the generator on with an explicit DLSS SR picks the only
-        // generator that may run with it. FSR stays on "None" until FSR-G is
-        // wired; the page explains that.
+        // Switching the generator on with an explicit SR backend picks the
+        // only generator that may run with it. It never mixes the families.
         if key == "ai.frame_generation"
-            && dlss
             && fg == "none"
             && self.b("ai.frame_generation", false)
         {
-            self.values
-                .insert("ai.fg_backend".to_string(), Value::from("dlss-fg"));
-            self.dirty = true;
+            let backend = if dlss {
+                Some("dlss-fg")
+            } else if fsr {
+                Some("fsr-fg")
+            } else {
+                None
+            };
+            if let Some(backend) = backend {
+                self.values
+                    .insert("ai.fg_backend".to_string(), Value::from(backend));
+                self.dirty = true;
+            }
         }
     }
 
@@ -543,8 +554,8 @@ impl Status {
             scanout_hz: f("scanout_hz"),
             present_misses: f("present_misses"),
             shown_fps: f("shown_fps"),
-            age_ms: f("age_ms"),
-            present_lag_ms: f("present_lag_ms"),
+            age_ms: f("age_ms").max(0.0),
+            present_lag_ms: f("present_lag_ms").max(0.0),
             input_ms: f("input_ms"),
             input_avg_ms: f("input_avg_ms"),
             update_state: s("update_state"),

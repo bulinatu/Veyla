@@ -308,6 +308,56 @@ impl Drop for EngineInner {
 }
 
 /// Locates the engine next to the shell, or in the development build tree.
+/// Write the DLSS-G preset into the proxy INI before the engine starts. The
+/// proxy reads this file once at process start; changing it while the engine
+/// is running only takes effect on the next launch.
+pub fn sync_dlssg_preset(preset: i64) {
+    let value = match preset {
+        1 => "B",
+        2 => "C",
+        _ => "A",
+    };
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    let path = dir.join("dlssg_sm86.ini");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut in_dlssg = false;
+    let mut replaced = false;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with('[') {
+            in_dlssg = trimmed
+                .trim_end_matches(|c: char| c == '\r' || c == '\n')
+                .eq_ignore_ascii_case("[DLSSG]");
+        }
+        if in_dlssg && !replaced && trimmed.starts_with("Preset=") {
+            let ending = if line.ends_with("\r\n") {
+                "\r\n"
+            } else if line.ends_with('\n') {
+                "\n"
+            } else {
+                ""
+            };
+            out.push_str(&format!("Preset={value}{ending}"));
+            replaced = true;
+        } else {
+            out.push_str(line);
+        }
+    }
+    if replaced && out != text {
+        if std::fs::write(&path, out).is_ok() {
+            crate::model::log_line(&format!("DLSS-G preset -> {value}"));
+        }
+    }
+}
+
 pub fn engine_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("BRP_ENGINE") {
         let path = PathBuf::from(path);

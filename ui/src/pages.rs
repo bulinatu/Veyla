@@ -479,22 +479,35 @@ impl Root {
                 },
                 theme::TEXT,
             ))
-            .child(widgets::stat_tile(
-                "Latency",
-                if self.status.connected || self.status.streaming {
-                    format!(
-                        "{:.1} + {:.1} ms",
-                        self.status.age_ms, self.status.present_lag_ms
-                    )
+            .child({
+                // The real frame is the last one in the generated pair. At
+                // 4x/60 it waits another 12.5 ms after decode, so the tile
+                // must include that wait; age + present alone under-reports
+                // what the player actually feels.
+                let fg_ms = if self.status.content_fps > 1.0
+                    && self.status.generated > 0
+                {
+                    let generated = self.status.generated as f64;
+                    1000.0 / self.status.content_fps * generated
+                        / (generated + 1.0)
                 } else {
-                    "\u{2014}".to_string()
-                },
-                if self.status.age_ms + self.status.present_lag_ms > 12.0 {
-                    theme::AMBER
-                } else {
-                    theme::GREEN
-                },
-            ));
+                    0.0
+                };
+                let total = self.status.age_ms + self.status.present_lag_ms + fg_ms;
+                widgets::stat_tile(
+                    if fg_ms > 0.5 { "Latency + FG" } else { "Latency" },
+                    if self.status.connected || self.status.streaming {
+                        format!(
+                            "{:.1} + {:.1} ms",
+                            self.status.age_ms,
+                            self.status.present_lag_ms + fg_ms
+                        )
+                    } else {
+                        "\u{2014}".to_string()
+                    },
+                    if total > 12.0 { theme::AMBER } else { theme::GREEN },
+                )
+            });
 
         let presets = {
             let mut column = div().flex().flex_col().gap(px(8.0));
@@ -733,6 +746,76 @@ impl Root {
                     }),
             );
 
+        let system_banner = {
+            let health = &self.system_health;
+            if health.optimized {
+                div().into_any_element()
+            } else {
+                let detail = if health.issues.is_empty() {
+                    "Windows power settings could not be read".to_string()
+                } else {
+                    health.issues.join("  \u{2022}  ")
+                };
+                let active = crate::system::is_active();
+                let mut actions = div().flex().items_center().gap(px(8.0)).child(
+                    widgets::button(
+                        "Optimize now",
+                        Tone::Primary,
+                        cx.listener(
+                            |this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                                this.optimize_system(cx);
+                            },
+                        ),
+                    ),
+                );
+                if active {
+                    actions = actions.child(widgets::button(
+                        "Revert",
+                        Tone::Subtle,
+                        cx.listener(
+                            |this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                                this.revert_system(cx);
+                            },
+                        ),
+                    ));
+                }
+                widgets::card()
+                    .flex()
+                    .items_center()
+                    .gap(px(14.0))
+                    .p(px(16.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(
+                                div()
+                                    .text_size(theme::body())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(theme::text())
+                                    .child("Your system may not be optimized to run a smooth stream"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme::small())
+                                    .text_color(theme::dim())
+                                    .child(detail),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme::tiny())
+                                    .text_color(theme::muted())
+                                    .child("Power settings only; screen timeout and sleep are never touched."),
+                            ),
+                    )
+                    .child(actions)
+                    .into_any_element()
+            }
+        };
+
         let update_banner = {
             let state = self.status.update_state.as_str();
             if !matches!(state, "available" | "downloading" | "ready") {
@@ -874,6 +957,7 @@ impl Root {
                 "Home",
                 "",
             ))
+            .child(system_banner)
             .child(
                 div()
                     .flex()
@@ -1306,7 +1390,7 @@ impl Root {
         let allowed = |value: &str| match value {
             "none" => true,
             "dlss-fg" => sr_is_dlss,
-            "fsr-fg" => sr_is_fsr,
+            "fsr-fg" => sr_is_fsr && self.status.fsr_fg_ready,
             _ => false,
         };
         let stored = self.settings.s("ai.fg_backend", "none");
@@ -1329,17 +1413,19 @@ impl Root {
                 &[
                     ("None", "none", true),
                     ("DLSS-G", "dlss-fg", sr_is_dlss),
-                    // FSR-G is not wired in this build yet. It stays visible
-                    // so the pair is clear, blocked so it cannot be picked.
-                    ("FSR-G", "fsr-fg", false),
+                    ("FSR-G", "fsr-fg", sr_is_fsr && self.status.fsr_fg_ready),
                 ],
                 cx,
             ),
         ];
         if sr_is_fsr {
             fg_rows.push(widgets::kv(
-                "FSR-G",
-                "Not wired in this beta yet; frame generation stays off on FSR.",
+                "Native FSR-G",
+                if self.status.fsr_fg_ready {
+                    "Runs in its own DX12 context, 2x only, paired with FSR SR. It never shares an NGX/DLSS state."
+                } else {
+                    "FSR frame generation runtime missing; FSR SR still works."
+                },
             ));
         }
         if dlss_backend {
@@ -1348,21 +1434,120 @@ impl Root {
                 "Runs in-process on DX12; optical flow interpolates slow pans and fast pans repeat the real frame.",
             ));
             let multi = self.status.dlss_fg_multi;
-            let multiplier_note = if multi {
-                "Native 2x-6x on RTX 50; 2x has the lowest latency"
-            } else {
-                "2x on this GPU; 3x-6x need an RTX 50"
+            let max_mult = if multi { 6 } else { 2 };
+            let src_fps = self.settings.i("streaming.fps", 60).clamp(24, 240);
+            let devices = self.devices();
+            let display_hz = {
+                let index = self.settings.i("display.monitor", 0);
+                devices
+                    .monitors
+                    .iter()
+                    .find(|m| m.index == index)
+                    .or_else(|| devices.monitors.iter().find(|m| m.primary))
+                    .or_else(|| devices.monitors.first())
+                    .map(|m| m.hz)
+                    .filter(|hz| *hz >= 30)
+                    .unwrap_or(0)
             };
-            let multiplier_options: Vec<(i64, &str)> = if multi {
-                vec![(2, "2x"), (3, "3x"), (4, "4x"), (5, "5x"), (6, "6x")]
+            // The stream can be a 60 fps container around a 30 fps game.
+            // Pacing and the panel cap follow the unique content rate.
+            let content_fps = if self.status.content_fps > 1.0 {
+                self.status.content_fps
             } else {
-                vec![(2, "2x")]
+                src_fps as f64
+            };
+            let nominal = if content_fps >= 180.0 {
+                240
+            } else if content_fps >= 90.0 {
+                120
+            } else if content_fps >= 45.0 {
+                60
+            } else {
+                30
+            };
+            // Only offer multipliers whose output lands on whole vblanks.
+            // On 240 Hz with 30 fps content that is 2x (60) and 4x (120);
+            // with 60 fps content it is 2x (120) and 4x (240).
+            let raw_cap = if display_hz > 0 {
+                (display_hz / nominal).clamp(2, max_mult)
+            } else {
+                max_mult
+            };
+            let mut cap = 2;
+            if display_hz == 0 {
+                cap = raw_cap;
+            } else {
+                for m in (2..=raw_cap).rev() {
+                    if display_hz % (nominal * m) == 0 {
+                        cap = m;
+                        break;
+                    }
+                }
+            }
+            let mut multiplier_options: Vec<(i64, &'static str)> = Vec::new();
+            if multi {
+                multiplier_options.push((0, "Auto"));
+            }
+            for m in 2..=cap {
+                if display_hz == 0 || display_hz % (nominal * m) == 0 {
+                    multiplier_options.push((
+                        m,
+                        match m {
+                            2 => "2x",
+                            3 => "3x",
+                            4 => "4x",
+                            5 => "5x",
+                            _ => "6x",
+                        },
+                    ));
+                }
+            }
+            if multiplier_options.is_empty() {
+                multiplier_options.push((2, "2x"));
+            }
+            let requested = self.settings.i("ai.fg_multiplier", 2);
+            let multiplier_note = if !multi {
+                "2x on this GPU; 3x-6x need the SM86 MFG runtime".to_string()
+            } else if requested <= 0 {
+                let auto_mult = if nominal <= 30 { 4.min(cap) } else { 2.min(cap) };
+                let actual = content_fps.round().max(1.0) as i64;
+                format!(
+                    "Auto: {}x for {} fps content ({} fps output); 2x is the lowest delay.",
+                    auto_mult,
+                    actual,
+                    actual * auto_mult
+                )
+            } else if requested > cap {
+                format!(
+                    "{}x exceeds {} Hz here ({} fps content); running {}x. 2x = lowest delay.",
+                    requested, display_hz, nominal, cap
+                )
+            } else if display_hz > 0 && nominal <= 30 {
+                format!(
+                    "{} fps content: 4x = 120 fps, 2x = 60 fps with lower delay.",
+                    nominal
+                )
+            } else if display_hz > 0 {
+                format!(
+                    "Whole-vblank multipliers for {} fps on {} Hz; 2x = lowest delay.",
+                    nominal, display_hz
+                )
+            } else {
+                "2x is the lowest delay; higher multipliers need panel headroom."
+                    .to_string()
             };
             fg_rows.push(self.seg_int_row(
                 "ai.fg_multiplier",
                 "Multiplier",
-                multiplier_note,
+                &multiplier_note,
                 &multiplier_options,
+                cx,
+            ));
+            fg_rows.push(self.seg_int_row(
+                "ai.dlssg_preset",
+                "DLSS-G preset",
+                "A = best quality (use with 2x); B = UI recomposition, needs a UI plane; C = FG Lite, faster but lower quality (use with 4x). Restart Veyla to apply.",
+                &[(0, "A"), (1, "B"), (2, "C")],
                 cx,
             ));
             if self.status.content_fps > 1.0 && self.status.content_fps < 45.0 {
@@ -2154,7 +2339,7 @@ impl Root {
                     },
                 ),
                 widgets::row(
-                    "Optimize for this PC",
+                    "Optimize app settings",
                     "Sets transport, output and the AI stages to what this machine can hold",
                     widgets::button(
                         "Optimize",
@@ -2166,6 +2351,70 @@ impl Root {
                         ),
                     ),
                 ),
+                widgets::kv(
+                    "Processor minimum",
+                    match self.system_health.min_cpu {
+                        Some(value) => format!("{value}%"),
+                        None => "Not exposed".to_string(),
+                    },
+                ),
+                widgets::kv(
+                    "PCIe power management",
+                    match self.system_health.aspm {
+                        Some(0) => "Off".to_string(),
+                        Some(_) => "Enabled".to_string(),
+                        None => "Not exposed".to_string(),
+                    },
+                ),
+                widgets::kv(
+                    "Wi-Fi power saving",
+                    match self.system_health.wifi_power {
+                        Some(0) => "Maximum performance".to_string(),
+                        Some(_) => "Enabled".to_string(),
+                        None => "Not exposed".to_string(),
+                    },
+                ),
+                widgets::kv(
+                    "Game DVR",
+                    match self.system_health.game_dvr {
+                        Some(0) => "Off".to_string(),
+                        Some(_) => "On (informational)".to_string(),
+                        None => "Not exposed".to_string(),
+                    },
+                ),
+                widgets::kv(
+                    "GPU scheduling (HAGS)",
+                    match self.system_health.hags {
+                        Some(2) => "On".to_string(),
+                        Some(1) => "Off".to_string(),
+                        Some(_) => "Unknown".to_string(),
+                        None => "Not exposed".to_string(),
+                    },
+                ),
+                self.toggle_row(
+                    "system.auto_optimize",
+                    "Optimize system before each stream",
+                    "Applies the reversible Windows power tweaks before connecting and restores them on disconnect",
+                    cx,
+                ),
+                widgets::row(
+                    "Revert system optimizations",
+                    "Restores the values captured before Optimize. Use this after a crash, BSOD, power loss or forced close if the settings were left active.",
+                    widgets::button(
+                        "Revert",
+                        Tone::Subtle,
+                        cx.listener(
+                            |this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                                this.revert_system(cx);
+                            },
+                        ),
+                    ),
+                ),
+                div()
+                    .text_size(theme::tiny())
+                    .text_color(rgb(theme::AMBER))
+                    .child("Only power settings are changed. Screen timeout, display shutdown and sleep are never touched.")
+                    .into_any_element(),
             ],
         );
 
@@ -2228,11 +2477,13 @@ impl Root {
                 self.seg_row(
                     "advanced.log_level",
                     "Log level",
-                    "Applied on next engine start",
+                    "All adds Wi-Fi, ping, drop and timing probes; use briefly",
                     &[
                         ("Error", "error"),
-                        ("Warn", "warn"),
+                        ("Warn", "warning"),
                         ("Info", "info"),
+                        ("Debug", "debug"),
+                        ("All", "trace"),
                     ],
                     cx,
                 ),
@@ -2265,7 +2516,7 @@ impl Root {
 
         let brand = group(
             "About",
-            "Veyla 2.6.2",
+            concat!("Veyla ", env!("CARGO_PKG_VERSION")),
             vec![
                 widgets::kv("Product", "Veyla"),
                 widgets::kv(
@@ -2277,48 +2528,12 @@ impl Root {
         );
 
         let page = self.settings_page.min(SETTINGS_PAGES.len() - 1);
-        let mut nav = div().flex().items_center().gap(px(4.0));
-        for (index, (label, _)) in SETTINGS_PAGES.iter().enumerate() {
-            let active = index == page;
-            nav = nav.child(
-                div()
-                    .id(("settings-tab", index))
-                    .flex()
-                    .items_center()
-                    .h(px(30.0))
-                    .px(px(13.0))
-                    .rounded(px(8.0))
-                    .bg(if active {
-                        theme::accent_rgba(0x26)
-                    } else {
-                        rgba(0x00000000)
-                    })
-                    .text_size(theme::small())
-                    .font_weight(if active {
-                        FontWeight::BOLD
-                    } else {
-                        FontWeight::SEMIBOLD
-                    })
-                    .text_color(if active { theme::text() } else { theme::muted() })
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgba(0xFFFFFF0D)).text_color(theme::text()))
-                    .on_click(cx.listener(
-                        move |this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                            this.settings_page = index;
-                            cx.notify();
-                        },
-                    ))
-                    .child(*label),
-            );
-        }
-
         let theme_picker = self.theme_group(cx);
         let mut column = div()
             .flex()
             .flex_col()
             .gap(px(20.0))
-            .child(widgets::page_title("Settings", SETTINGS_PAGES[page].1))
-            .child(nav);
+            .child(widgets::page_title("Settings", SETTINGS_PAGES[page].1));
         column = match page {
             0 => column.child(theme_picker).child(shell),
             1 => column.child(self.console_setup(cx)),

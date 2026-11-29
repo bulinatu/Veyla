@@ -291,12 +291,12 @@ impl Root {
         &self,
         key: &'static str,
         label: &'static str,
-        hint: &'static str,
+        hint: &str,
         options: &[(i64, &'static str)],
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let control = self.seg_int(key, options, cx);
-        widgets::row(label, hint, control)
+        widgets::row(label, hint.to_string(), control)
     }
 
     pub fn stepper(
