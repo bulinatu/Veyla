@@ -22,7 +22,7 @@ index e90ecea4..1c7ee987 100644
  
  	ChiakiTarget target;
 diff --git a/lib/include/chiaki/takion.h b/lib/include/chiaki/takion.h
-index d1cd4f9a..4e64cdb5 100644
+index b8e4415c..4e64cdb5 100644
 --- a/lib/include/chiaki/takion.h
 +++ b/lib/include/chiaki/takion.h
 @@ -117,6 +117,9 @@ typedef struct chiaki_takion_connect_info_t
@@ -35,6 +35,20 @@ index d1cd4f9a..4e64cdb5 100644
  } ChiakiTakionConnectInfo;
  
  
+@@ -268,6 +271,13 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_v9_av_packet_parse(ChiakiTakionAVPac
+ 
+ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_v12_av_packet_parse(ChiakiTakionAVPacket *packet, ChiakiKeyState *key_state, uint8_t *buf, size_t buf_size);
+ 
++// Experimental Takion 20 layout (slice descriptors, wider packet id). Only
++// selected when BRP_TAKION20 is set; v12 remains the default.
++#define CHIAKI_TAKION_V20_AV_HEADER_SIZE_VIDEO 0x1c
++#define CHIAKI_TAKION_V20_AV_HEADER_SIZE_AUDIO 0x1b
++
++CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_v20_av_packet_parse(ChiakiTakionAVPacket *packet, ChiakiKeyState *key_state, uint8_t *buf, size_t buf_size);
++
+ #define CHIAKI_TAKION_V7_AV_HEADER_SIZE_BASE					0x12
+ #define CHIAKI_TAKION_V7_AV_HEADER_SIZE_VIDEO_ADD				0x3
+ #define CHIAKI_TAKION_V7_AV_HEADER_SIZE_NALU_INFO_STRUCTS_ADD	0x3
 diff --git a/lib/src/congestioncontrol.c b/lib/src/congestioncontrol.c
 index 64095287..e69281e9 100644
 --- a/lib/src/congestioncontrol.c
@@ -64,8 +78,144 @@ index 64095287..e69281e9 100644
  		packet.received = (uint16_t)received;
  		packet.lost = (uint16_t)lost;
  		CHIAKI_LOGV(control->takion->log, "Sending Congestion Control Packet, received: %u, lost: %u",
+diff --git a/lib/src/ctrl.c b/lib/src/ctrl.c
+index 7b1ce49d..247a4603 100644
+--- a/lib/src/ctrl.c
++++ b/lib/src/ctrl.c
+@@ -724,7 +724,7 @@ static ChiakiErrorCode ctrl_message_send(ChiakiCtrl *ctrl, uint16_t type, const
+ 	if(ctrl->session->rudp)
+ 	{
+ 		uint8_t buf_size = 8 + payload_size;
+-		uint8_t buf[buf_size];
++		uint8_t buf[256];
+ 		memcpy(buf, header, 8);
+ 		if(enc)
+ 			memcpy(buf + 8, enc, payload_size);
+@@ -1224,7 +1224,7 @@ static ChiakiErrorCode ctrl_connect(ChiakiCtrl *ctrl)
+ 			goto error;
+ 		}
+ 		size_t init_response_size = message.data_size - 8;
+-		uint8_t init_response[init_response_size];
++		uint8_t init_response[2048]; if(init_response_size > sizeof(init_response)) init_response_size = sizeof(init_response);
+ 		memcpy(init_response, message.data + 8, init_response_size);
+ 		chiaki_rudp_message_pointers_free(&message);
+ 		err = chiaki_rudp_send_recv(session->rudp, &message, init_response, init_response_size, 0, COOKIE_REQUEST, COOKIE_RESPONSE, 2, 3);
+diff --git a/lib/src/regist.c b/lib/src/regist.c
+index caac1725..2b093dd4 100644
+--- a/lib/src/regist.c
++++ b/lib/src/regist.c
+@@ -288,7 +288,7 @@ static void *regist_thread_func(void *user)
+ 			goto fail;
+ 		}
+ 		size_t init_response_size = message.data_size - 8;
+-		uint8_t init_response[init_response_size];
++		uint8_t init_response[2048]; if(init_response_size > sizeof(init_response)) { chiaki_rudp_message_pointers_free(&message); err = CHIAKI_ERR_BUF_TOO_SMALL; goto fail; }
+ 		memcpy(init_response, message.data + 8, init_response_size);
+ 		chiaki_rudp_message_pointers_free(&message);
+ 		err = chiaki_rudp_send_recv(regist->info.rudp, &message, init_response, init_response_size, 0, COOKIE_REQUEST, COOKIE_RESPONSE, 2, 3);
+diff --git a/lib/src/remote/rudp.c b/lib/src/remote/rudp.c
+index d2b9c229..65b5d6cc 100644
+--- a/lib/src/remote/rudp.c
++++ b/lib/src/remote/rudp.c
+@@ -89,7 +89,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_rudp_send_init_message(RudpInstance *rudp)
+     message.type = INIT_REQUEST;
+     message.subMessage = NULL;
+     message.data_size = 14;
+-    uint8_t data[message.data_size];
++    uint8_t data[64];
+     size_t alloc_size = 8 + message.data_size;
+     uint8_t *serialized_msg = malloc(alloc_size * sizeof(uint8_t));
+     if(!serialized_msg)
+@@ -128,7 +128,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_rudp_send_cookie_message(RudpInstance *rudp
+     }
+     size_t msg_size = 0;
+     message.size = (0xC << 12) | alloc_size;
+-    uint8_t data[message.data_size];
++    uint8_t data[64];
+     const uint8_t after_header[0x2] = { 0x05, 0x82 };
+     const uint8_t after_counter[0x6] = { 0x0B, 0x01, 0x01, 0x00, 0x01, 0x00 };
+     *(chiaki_unaligned_uint16_t *)(data) = htons(local_counter);
+@@ -151,7 +151,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_rudp_send_session_message(RudpInstance *rud
+     subMessage.subMessage = NULL;
+     subMessage.data_size = 2 + session_msg_size;
+     subMessage.size = (0xC << 12) | (8 + subMessage.data_size);
+-    uint8_t subdata[subMessage.data_size];
++    uint8_t subdata[2048]; if(subMessage.data_size > sizeof(subdata)) return CHIAKI_ERR_BUF_TOO_SMALL;
+     *(chiaki_unaligned_uint16_t *)(subdata) = htons(local_counter);
+     memcpy(subdata + 2, session_msg, session_msg_size);
+     subMessage.data = subdata;
+@@ -169,7 +169,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_rudp_send_session_message(RudpInstance *rud
+     }
+     size_t msg_size = 0;
+     message.size = (0xC << 12) | (8 + message.data_size);
+-    uint8_t data[message.data_size];
++    uint8_t data[64];
+     *(chiaki_unaligned_uint16_t *)(data) = htons(local_counter);
+     *(chiaki_unaligned_uint16_t *)(data + 2) = htons(remote_counter);
+     message.data = data;
+@@ -195,7 +195,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_rudp_send_ack_message(RudpInstance *rudp, u
+     }
+     size_t msg_size = 0;
+     message.size = (0xC << 12) | alloc_size;
+-    uint8_t data[message.data_size];
++    uint8_t data[64];
+     const uint8_t after_counters[0x2] = { 0x00, 0x92 };
+     *(chiaki_unaligned_uint16_t *)(data) = htons(counter);
+     *(chiaki_unaligned_uint16_t *)(data + 2) = htons(remote_counter);
+@@ -224,7 +224,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_rudp_send_ctrl_message(RudpInstance *rudp,
+     }
+     size_t msg_size = 0;
+     message.size = (0xC << 12) | alloc_size;
+-    uint8_t data[message.data_size];
++    uint8_t data[64];
+     *(chiaki_unaligned_uint16_t *)(data) = htons(counter);
+     memcpy(data + 2, ctrl_message, ctrl_message_size);
+     message.data = data;
+@@ -256,9 +256,9 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_rudp_send_switch_to_stream_connection_messa
+     }
+     size_t msg_size = 0;
+     message.size = (0xC << 12) | alloc_size;
+-    uint8_t data[message.data_size];
++    uint8_t data[64];
+     const size_t buf_size = 16;
+-    uint8_t buf[buf_size];
++    uint8_t buf[16];
+     const uint8_t before_buf[8] = { 0x00, 0x00, 0x00, 0x10, 0x00, 0x0D, 0x00, 0x00 };
+     chiaki_random_bytes_crypt(buf, buf_size);
+     *(chiaki_unaligned_uint16_t *)(data) = htons(counter);
+@@ -393,7 +393,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_rudp_send_raw(RudpInstance *rudp, uint8_t *
+ 
+ CHIAKI_EXPORT ChiakiErrorCode chiaki_rudp_select_recv(RudpInstance *rudp, size_t buf_size,  RudpMessage *message)
+ {
+-    uint8_t buf[buf_size]; 
++    uint8_t buf[2048]; if(buf_size > sizeof(buf)) buf_size = sizeof(buf); 
+ 	ChiakiErrorCode err = chiaki_stop_pipe_select_single(&rudp->stop_pipe, rudp->sock, false, RUDP_EXPECT_TIMEOUT_MS);
+ 	if(err == CHIAKI_ERR_TIMEOUT || err == CHIAKI_ERR_CANCELED)
+ 		return err;
+@@ -422,7 +422,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_rudp_select_recv(RudpInstance *rudp, size_t
+ 
+ CHIAKI_EXPORT ChiakiErrorCode chiaki_rudp_recv_only(RudpInstance *rudp, size_t buf_size,  RudpMessage *message)
+ {
+-    uint8_t buf[buf_size];
++    uint8_t buf[2048]; if(buf_size > sizeof(buf)) buf_size = sizeof(buf);
+ 	CHIAKI_SSIZET_TYPE received_sz = recv(rudp->sock, (CHIAKI_SOCKET_BUF_TYPE) buf, buf_size, 0);
+ 	if(received_sz <= 8)
+ 	{
+diff --git a/lib/src/rpcrypt.c b/lib/src/rpcrypt.c
+index 9ea8718b..3c9b5591 100644
+--- a/lib/src/rpcrypt.c
++++ b/lib/src/rpcrypt.c
+@@ -2271,7 +2271,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_rpcrypt_generate_iv(ChiakiRPCrypt *rpcrypt,
+ 	buf[CHIAKI_RPCRYPT_KEY_SIZE + 6] = (uint8_t)((counter >> 0x08) & 0xff);
+ 	buf[CHIAKI_RPCRYPT_KEY_SIZE + 7] = (uint8_t)((counter >> 0x00) & 0xff);
+ 
+-	uint8_t hmac[CHIAKI_RPCRYPT_KEY_SIZE];
++	uint8_t hmac[32];
+ 	unsigned int hmac_len = 0;
+ 
+ 
 diff --git a/lib/src/senkusha.c b/lib/src/senkusha.c
-index f0544d0a..49bfc30b 100644
+index 05b45178..49bfc30b 100644
 --- a/lib/src/senkusha.c
 +++ b/lib/src/senkusha.c
 @@ -156,6 +156,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_senkusha_run(ChiakiSenkusha *senkusha, uint
@@ -76,8 +226,28 @@ index f0544d0a..49bfc30b 100644
  
  	takion_info.cb = senkusha_takion_cb;
  	takion_info.cb_user = senkusha;
+@@ -781,6 +782,10 @@ static ChiakiErrorCode senkusha_set_version(ChiakiSenkusha *senkusha)
+ 	List versions;
+ 	versions.items[0] = 9;
+ 	versions.num_items = 1;
++	if(getenv("BRP_TAKION20"))
++	{
++		versions.items[versions.num_items++] = 20;
++	}
+ 	msg.type = tkproto_TakionMessage_PayloadType_TAKIONPROTOCOLREQUEST;
+ 	msg.has_takion_protocol_request = true;
+ 	msg.takion_protocol_request.supported_takion_versions.arg = &versions;
+@@ -808,7 +813,7 @@ static ChiakiErrorCode senkusha_send_big(ChiakiSenkusha *senkusha)
+ 
+ 	msg.type = tkproto_TakionMessage_PayloadType_BIG;
+ 	msg.has_big_payload = true;
+-	msg.big_payload.client_version = 9;
++	msg.big_payload.client_version = getenv("BRP_TAKION20") ? 20 : 9;
+ 	msg.big_payload.session_key.arg = "";
+ 	msg.big_payload.session_key.funcs.encode = chiaki_pb_encode_string;
+ 	msg.big_payload.launch_spec.arg = "";
 diff --git a/lib/src/session.c b/lib/src/session.c
-index 2a5601a7..3667ca67 100644
+index 41c6bbf0..3667ca67 100644
 --- a/lib/src/session.c
 +++ b/lib/src/session.c
 @@ -261,6 +261,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_session_init(ChiakiSession *session, Chiaki
@@ -88,20 +258,31 @@ index 2a5601a7..3667ca67 100644
  	session->connect_info.enable_keyboard = connect_info->enable_keyboard;
  	session->connect_info.enable_dualsense = connect_info->enable_dualsense;
  	session->connect_info.enable_idr_on_fec_failure = connect_info->enable_idr_on_fec_failure;
+@@ -772,7 +773,7 @@ static ChiakiErrorCode session_thread_request_session(ChiakiSession *session, Ch
+ 			return err;
+ 		}
+ 		size_t init_response_size = message.data_size - 8;
+-		uint8_t init_response[init_response_size];
++		uint8_t init_response[2048]; if(init_response_size > sizeof(init_response)) init_response_size = sizeof(init_response);
+ 		memcpy(init_response, message.data + 8, init_response_size);
+ 		chiaki_rudp_message_pointers_free(&message);
+ 		err = chiaki_rudp_send_recv(session->rudp, &message, init_response, init_response_size, 0, COOKIE_REQUEST, COOKIE_RESPONSE, 2, 3);
 diff --git a/lib/src/streamconnection.c b/lib/src/streamconnection.c
-index 3bc42b69..c9ba3ad2 100644
+index afa1a60a..c9ba3ad2 100644
 --- a/lib/src/streamconnection.c
 +++ b/lib/src/streamconnection.c
-@@ -168,6 +168,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_run(ChiakiStreamConnectio
+@@ -166,6 +166,9 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_run(ChiakiStreamConnectio
+ 	takion_info.enable_crypt = true;
+ 	takion_info.enable_dualsense = session->connect_info.enable_dualsense;
  	takion_info.protocol_version = chiaki_target_is_ps5(session->target) ? 12 : 9;
- 	if(getenv("BRP_TAKION20"))
- 		takion_info.protocol_version = 20;
++	if(getenv("BRP_TAKION20"))
++		takion_info.protocol_version = 20;
 +	takion_info.receive_window = session->connect_info.receive_window;
  
  	takion_info.cb = stream_connection_takion_cb;
  	takion_info.cb_user = stream_connection;
 diff --git a/lib/src/takion.c b/lib/src/takion.c
-index 8e6dcea5..da46540b 100644
+index 99160099..da46540b 100644
 --- a/lib/src/takion.c
 +++ b/lib/src/takion.c
 @@ -38,7 +38,10 @@
@@ -116,7 +297,17 @@ index 8e6dcea5..da46540b 100644
  #define TAKION_OUTBOUND_STREAMS 0x64
  #define TAKION_INBOUND_STREAMS 0x64
  
-@@ -225,7 +228,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_connect(ChiakiTakion *takion, Chiaki
+@@ -209,6 +212,9 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_connect(ChiakiTakion *takion, Chiaki
+ 		case 12:
+ 			takion->av_packet_parse = chiaki_takion_v12_av_packet_parse;
+ 			break;
++		case 20:
++			takion->av_packet_parse = chiaki_takion_v20_av_packet_parse;
++			break;
+ 		default:
+ 			CHIAKI_LOGE(takion->log, "Unknown Takion Protocol Version %u", (unsigned int)takion->version);
+ 			return CHIAKI_ERR_INVALID_DATA;
+@@ -222,7 +228,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_connect(ChiakiTakion *takion, Chiaki
  	takion->gkcrypt_remote = NULL;
  	takion->cb = info->cb;
  	takion->cb_user = info->cb_user;
@@ -125,7 +316,7 @@ index 8e6dcea5..da46540b 100644
  
  	takion->tag_local = chiaki_random_32(); // 0x4823
  	takion->seq_num_local = takion->tag_local;
-@@ -868,7 +871,7 @@ static ChiakiErrorCode takion_handshake(ChiakiTakion *takion, uint32_t *seq_num_
+@@ -865,7 +871,7 @@ static ChiakiErrorCode takion_handshake(ChiakiTakion *takion, uint32_t *seq_num_
  
  	TakionMessagePayloadInit init_payload;
  	init_payload.tag = takion->tag_local;
@@ -134,3 +325,89 @@ index 8e6dcea5..da46540b 100644
  	init_payload.outbound_streams = TAKION_OUTBOUND_STREAMS;
  	init_payload.inbound_streams = TAKION_INBOUND_STREAMS;
  	init_payload.initial_seq_num = takion->seq_num_local;
+@@ -1857,6 +1863,85 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_v12_av_packet_parse(ChiakiTakionAVPa
+ 	return av_packet_parse(true, packet, key_state, buf, buf_size);
+ }
+ 
++// Takion 20 A/V header, mapped from the wire format used by the newer PS5
++// clients: a 32-bit packet id at +4, 16-bit frame id at +10, the unit dword at
++// +12, an 8-bit codec, key position at +21 and a slice descriptor at +28
++// (video) / +27 (audio) when buf[0] bit 4 is set. Experimental: the feedback
++// path still uses the v12 layout, so BRP_TAKION20 is for video validation.
++CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_v20_av_packet_parse(ChiakiTakionAVPacket *packet, ChiakiKeyState *key_state, uint8_t *buf, size_t buf_size)
++{
++	memset(packet, 0, sizeof(ChiakiTakionAVPacket));
++	if(buf_size < 2)
++		return CHIAKI_ERR_BUF_TOO_SMALL;
++
++	uint8_t base_type = buf[0] & TAKION_PACKET_BASE_TYPE_MASK;
++	if(base_type != TAKION_PACKET_TYPE_VIDEO && base_type != TAKION_PACKET_TYPE_AUDIO)
++		return CHIAKI_ERR_INVALID_DATA;
++
++	packet->is_video = base_type == TAKION_PACKET_TYPE_VIDEO;
++	packet->uses_nalu_info_structs = ((buf[0] >> 4) & 1) != 0;
++
++	uint8_t *av = buf + 1;
++	size_t av_size = buf_size - 1;
++	size_t header_size = packet->is_video
++		? CHIAKI_TAKION_V20_AV_HEADER_SIZE_VIDEO
++		: CHIAKI_TAKION_V20_AV_HEADER_SIZE_AUDIO;
++	if(av_size < header_size + 1)
++		return CHIAKI_ERR_BUF_TOO_SMALL;
++
++	uint32_t packet_index = ntohl(*((chiaki_unaligned_uint32_t *)(av + 4)));
++	packet->packet_index = (ChiakiSeqNum16)packet_index;
++	packet->frame_index = ntohs(*((chiaki_unaligned_uint16_t *)(av + 10)));
++	uint32_t dword = ntohl(*((chiaki_unaligned_uint32_t *)(av + 12)));
++
++	if(packet->is_video)
++	{
++		packet->unit_index = (uint16_t)((dword >> 0x15) & 0x7ff);
++		packet->units_in_frame_total = (uint16_t)(((dword >> 0xa) & 0x7ff) + 1);
++		packet->units_in_frame_fec = (uint16_t)(dword & 0x3ff);
++	}
++	else
++	{
++		packet->unit_index = (uint16_t)((dword >> 0x18) & 0xff);
++		packet->units_in_frame_total = (uint16_t)(((dword >> 0x10) & 0xff) + 1);
++	}
++
++	packet->codec = av[16];
++	uint32_t key_pos = ntohl(*((chiaki_unaligned_uint32_t *)(av + 21)));
++	packet->key_pos = chiaki_key_state_request_pos(key_state, key_pos, true);
++
++	if(packet->is_video)
++	{
++		packet->word_at_0x18 = ntohs(*((chiaki_unaligned_uint16_t *)(av + 25)));
++		packet->adaptive_stream_index = (uint8_t)(av[27] >> 5);
++		packet->byte_at_0x2c = av[28];
++	}
++
++	av += header_size;
++	av_size -= header_size;
++	if(packet->uses_nalu_info_structs)
++	{
++		av += 3;
++		av_size -= 3;
++	}
++	if(!packet->is_video)
++	{
++		packet->is_haptics = *av == 0x02;
++		// Audio reports unit size + source/FEC counts packed like v12, but the
++		// counts are implied by the payload length in v20.
++		uint8_t unit_size = packet->units_in_frame_total > 0
++			? (uint8_t)(av_size / packet->units_in_frame_total) : 0;
++		uint8_t sources = packet->units_in_frame_total > 0 ? 1 : 0;
++		uint8_t fec = packet->units_in_frame_total > sources
++			? (uint8_t)(packet->units_in_frame_total - sources) : 0;
++		packet->units_in_frame_fec = (uint16_t)((unit_size << 8) | ((fec & 0xf) << 4) | (sources & 0xf));
++	}
++
++	packet->data = av;
++	packet->data_size = av_size;
++	return CHIAKI_ERR_SUCCESS;
++}
++
+ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_v7_av_packet_format_header(uint8_t *buf, size_t buf_size, size_t *header_size_out, ChiakiTakionAVPacket *packet)
+ {
+ 	size_t header_size = CHIAKI_TAKION_V7_AV_HEADER_SIZE_BASE;
