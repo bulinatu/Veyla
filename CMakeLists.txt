@@ -12,6 +12,37 @@ if (NOT WIN32)
     message(FATAL_ERROR "BetterRemotePlay is Windows-first; port the presenter before other platforms.")
 endif()
 
+# --- NVIDIA NGX / DLSS SDK headers -----------------------------------------
+# DLSS SR, DLAA and DLSS Frame Generation are compiled into brp_media. NVIDIA's
+# NGX headers are proprietary and are not redistributed by this repository.
+# Point NGX_SDK_INC at the include directory of the pinned DLSS SDK
+# (NVIDIA/DLSS v310.9.16, NGX API 1.5.0). The legacy in-tree path is accepted
+# while the headers are still tracked; set NGX_SDK_INC for a clean/release
+# build.
+set(NGX_SDK_INC "" CACHE PATH "NVIDIA NGX/DLSS SDK include directory (contains nvsdk_ngx.h)")
+if(NGX_SDK_INC)
+    set(BRP_NGX_INCLUDE "${NGX_SDK_INC}")
+elseif(EXISTS "${CMAKE_SOURCE_DIR}/third_party/nvidia-ngx/include/nvsdk_ngx.h")
+    set(BRP_NGX_INCLUDE "${CMAKE_SOURCE_DIR}/third_party/nvidia-ngx/include")
+    message(WARNING
+        "Using the tracked NVIDIA NGX headers. They are proprietary and must "
+        "not be redistributed; set -DNGX_SDK_INC=<DLSS-SDK>/include for a "
+        "release build.")
+else()
+    set(BRP_NGX_INCLUDE "")
+endif()
+if(BRP_NGX_INCLUDE)
+    get_filename_component(BRP_NGX_INCLUDE "${BRP_NGX_INCLUDE}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
+endif()
+if(NOT EXISTS "${BRP_NGX_INCLUDE}/nvsdk_ngx.h")
+    message(FATAL_ERROR
+        "NVIDIA NGX/DLSS SDK headers were not found.\n"
+        "Set -DNGX_SDK_INC=<path-to-DLSS-SDK>/include (NGX API 1.5.0, "
+        "DLSS SDK 310.9.16). The headers are proprietary and are not "
+        "redistributed by this repository. See docs/build-reproducibility.md.")
+endif()
+message(STATUS "NVIDIA NGX headers: ${BRP_NGX_INCLUDE}")
+
 add_library(brp_media STATIC
     src/platform/win32_window.cpp
     src/media/pipeline.cpp
@@ -35,7 +66,7 @@ target_include_directories(brp_media PRIVATE
     third_party/amd-fsr/api/include
     third_party/amd-fsr/upscalers/include
     third_party/amd-fsr/framegeneration/include
-    third_party/nvidia-ngx/include)
+    "${BRP_NGX_INCLUDE}")
 target_compile_definitions(brp_media PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
 target_link_libraries(brp_media PUBLIC d3d11 dxgi d3dcompiler d3d12 dwmapi)
 
@@ -53,7 +84,7 @@ target_link_options(dx12_video_probe PRIVATE /DEBUG)
 
 add_executable(dx12_dlss_probe tools/dx12_dlss_probe/main.cpp)
 target_link_libraries(dx12_dlss_probe PRIVATE brp_media)
-target_include_directories(dx12_dlss_probe PRIVATE third_party/nvidia-ngx/include)
+target_include_directories(dx12_dlss_probe PRIVATE "${BRP_NGX_INCLUDE}")
 target_compile_options(dx12_dlss_probe PRIVATE /Zi)
 target_link_options(dx12_dlss_probe PRIVATE /DEBUG)
 
@@ -105,24 +136,23 @@ target_compile_options(dlss_sr_module_probe PRIVATE /Zi)
 target_link_options(dlss_sr_module_probe PRIVATE /DEBUG)
 
 
-# Diagnostic only: DLSSNR signed-snippet host probe. Needs the NGX SDK headers;
-# disabled unless NGX_SDK_INC points at a folder containing nvsdk_ngx.h.
-set(NGX_SDK_INC "" CACHE PATH "NGX SDK include directory (nvsdk_ngx.h)")
-if(NGX_SDK_INC AND EXISTS "${NGX_SDK_INC}/nvsdk_ngx.h")
+# Diagnostic only: DLSSNR signed-snippet host probes. They are built only when
+# NGX_SDK_INC is explicitly supplied, not for the legacy in-tree header path.
+if(NGX_SDK_INC)
     add_executable(dlssnr_probe tools/dlssnr_probe/main.cpp)
-    target_include_directories(dlssnr_probe PRIVATE "${NGX_SDK_INC}")
+    target_include_directories(dlssnr_probe PRIVATE "${BRP_NGX_INCLUDE}")
     target_link_libraries(dlssnr_probe PRIVATE d3d11 d3d12 dxgi)
     target_compile_options(dlssnr_probe PRIVATE /Zi)
     target_link_options(dlssnr_probe PRIVATE /DEBUG)
 
     add_executable(dlss_sr_probe tools/dlss_sr_probe/main.cpp)
-    target_include_directories(dlss_sr_probe PRIVATE "${NGX_SDK_INC}")
+    target_include_directories(dlss_sr_probe PRIVATE "${BRP_NGX_INCLUDE}")
     target_link_libraries(dlss_sr_probe PRIVATE d3d11 dxgi)
     target_compile_options(dlss_sr_probe PRIVATE /Zi)
     target_link_options(dlss_sr_probe PRIVATE /DEBUG)
 
     add_executable(dlss_sr_d3d12_probe tools/dlss_sr_d3d12_probe/main.cpp)
-    target_include_directories(dlss_sr_d3d12_probe PRIVATE "${NGX_SDK_INC}")
+    target_include_directories(dlss_sr_d3d12_probe PRIVATE "${BRP_NGX_INCLUDE}")
     target_link_libraries(dlss_sr_d3d12_probe PRIVATE d3d11 d3d12 dxgi)
     target_compile_options(dlss_sr_d3d12_probe PRIVATE /Zi)
     target_link_options(dlss_sr_d3d12_probe PRIVATE /DEBUG)
@@ -203,12 +233,34 @@ file(WRITE "${CMAKE_BINARY_DIR}/chiaki-gen/chiaki/config.h"
 ")
 
 set(CHIAKI_ROOT "${CMAKE_SOURCE_DIR}/vendor/chiaki-ng")
+foreach(_chiaki_dep
+        lib/src/session.c
+        third-party/nanopb/pb.h
+        third-party/jerasure/include/jerasure.h
+        third-party/gf-complete/include/gf_complete.h)
+    if(NOT EXISTS "${CHIAKI_ROOT}/${_chiaki_dep}")
+        message(FATAL_ERROR
+            "chiaki-ng is not initialized: missing ${CHIAKI_ROOT}/${_chiaki_dep}.\n"
+            "Run: git submodule update --init --depth 1\n"
+            "Then: git -C vendor/chiaki-ng submodule update --init --depth 1 "
+            "third-party/nanopb third-party/jerasure third-party/gf-complete")
+    endif()
+endforeach()
 
 # The transport core is a submodule; our changes to it are tracked as a patch
 # so a clean checkout + `git submodule update` can reproduce the exact binary.
 # The patch is applied at configure time only when it is not already present.
 set(BRP_CHIAKI_PATCH "${CMAKE_SOURCE_DIR}/patches/chiaki-ng-veyla-beta20.patch")
-if (EXISTS "${BRP_CHIAKI_PATCH}" AND EXISTS "${CHIAKI_ROOT}/.git")
+if(NOT EXISTS "${BRP_CHIAKI_PATCH}")
+    message(FATAL_ERROR
+        "Required chiaki-ng patch is missing: ${BRP_CHIAKI_PATCH}")
+endif()
+if(NOT EXISTS "${CHIAKI_ROOT}/.git")
+    message(FATAL_ERROR
+        "vendor/chiaki-ng must be a git submodule so the tracked patch can "
+        "be applied. Run: git submodule update --init --depth 1")
+endif()
+if (EXISTS "${CHIAKI_ROOT}/.git")
     execute_process(
         COMMAND git -C "${CHIAKI_ROOT}" apply --reverse --check "${BRP_CHIAKI_PATCH}"
         RESULT_VARIABLE BRP_CHIAKI_PATCH_ALREADY
@@ -230,10 +282,19 @@ if (EXISTS "${BRP_CHIAKI_PATCH}" AND EXISTS "${CHIAKI_ROOT}/.git")
             message(FATAL_ERROR
                 "vendor/chiaki-ng has local changes that do not match "
                 "${BRP_CHIAKI_PATCH}. Reset the submodule to commit "
-                "941717ce7193b19c2a7b8204ba3c649f8960fae2 and reconfigure.")
+                "43728af2e639fecb8a7af1cd68c29820a40de973 and reconfigure.")
         endif()
     endif()
 endif()
+
+foreach(_takion_file takion.pb.c takion.pb.h)
+    if(NOT EXISTS "${CMAKE_SOURCE_DIR}/generated/takion/${_takion_file}")
+        message(FATAL_ERROR
+            "generated/takion/${_takion_file} is missing. Restore the "
+            "checked-in generated Takion sources; see "
+            "generated/takion/README.md.")
+    endif()
+endforeach()
 
 add_library(brp_session STATIC
     ${CHIAKI_ROOT}/lib/src/common.c
@@ -268,7 +329,8 @@ add_library(brp_session STATIC
     ${CHIAKI_ROOT}/lib/src/launchspec.c
     ${CHIAKI_ROOT}/lib/src/discovery.c
     ${CHIAKI_ROOT}/lib/src/discoveryservice.c
-    ${CMAKE_SOURCE_DIR}/build/gen/takion.pb.c    ${CHIAKI_ROOT}/lib/src/feedback.c
+    ${CMAKE_SOURCE_DIR}/generated/takion/takion.pb.c
+    ${CHIAKI_ROOT}/lib/src/feedback.c
     ${CHIAKI_ROOT}/lib/src/feedbacksender.c
     ${CHIAKI_ROOT}/lib/src/controller.c
     ${CHIAKI_ROOT}/lib/src/orientation.c
@@ -283,7 +345,7 @@ target_include_directories(brp_session PUBLIC
     "${CHIAKI_ROOT}/lib/include"
     "${CHIAKI_ROOT}/lib/src"
     "${CMAKE_BINARY_DIR}/chiaki-gen"
-    "${CMAKE_SOURCE_DIR}/build/gen"
+    "${CMAKE_SOURCE_DIR}/generated/takion"
     src
 )
 target_compile_definitions(brp_session PUBLIC CHIAKI_LIB_ENABLE_MBEDTLS)
@@ -321,28 +383,59 @@ else()
 endif()
 
 # --- Decode path (libavcodec) ---------------------------------------------
-set(FFMPEG_ROOT "${CMAKE_SOURCE_DIR}/third_party/ffmpeg")
-if(EXISTS "${FFMPEG_ROOT}/lib/avcodec.lib")
-    add_library(brp_decode STATIC src/media/decoder.cpp)
-    target_include_directories(brp_decode PUBLIC src "${FFMPEG_ROOT}/include")
-    target_link_libraries(brp_decode PUBLIC
-        "${FFMPEG_ROOT}/lib/avcodec.lib"
-        "${FFMPEG_ROOT}/lib/avformat.lib"
-        "${FFMPEG_ROOT}/lib/avutil.lib"
-        "${FFMPEG_ROOT}/lib/swscale.lib"
-        "${FFMPEG_ROOT}/lib/swresample.lib"
-        d3d11)
-    add_executable(decode_probe tools/decode_probe/main.cpp)
-    target_link_libraries(decode_probe PRIVATE brp_decode)
-    add_executable(scale_probe tools/scale_probe/main.cpp)
-    target_link_libraries(scale_probe PRIVATE brp_decode)
-    add_executable(mv_dump tools/mv_dump/main.cpp)
-    target_link_libraries(mv_dump PRIVATE brp_decode)
-    add_custom_command(TARGET decode_probe POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_directory "${FFMPEG_ROOT}/bin" "$<TARGET_FILE_DIR:decode_probe>")
-    add_custom_command(TARGET mv_dump POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_directory "${FFMPEG_ROOT}/bin" "$<TARGET_FILE_DIR:mv_dump>")
+# The FFmpeg shared SDK is external and gitignored. It must be provisioned
+# explicitly; never fall back to a system installation or PATH.
+set(FFMPEG_ROOT "${CMAKE_SOURCE_DIR}/third_party/ffmpeg" CACHE PATH "FFmpeg shared SDK root (include/, lib/, bin/)")
+if(NOT FFMPEG_ROOT)
+    set(FFMPEG_ROOT "${CMAKE_SOURCE_DIR}/third_party/ffmpeg")
 endif()
+get_filename_component(FFMPEG_ROOT "${FFMPEG_ROOT}" ABSOLUTE BASE_DIR "${CMAKE_SOURCE_DIR}")
+foreach(_ffmpeg_file
+        include/libavcodec/avcodec.h
+        include/libavformat/avformat.h
+        include/libavutil/avutil.h
+        include/libavutil/hwcontext_d3d11va.h
+        include/libswscale/swscale.h
+        include/libswresample/swresample.h
+        lib/avcodec.lib
+        lib/avformat.lib
+        lib/avutil.lib
+        lib/swscale.lib
+        lib/swresample.lib
+        bin/avcodec-63.dll
+        bin/avformat-63.dll
+        bin/avutil-61.dll
+        bin/swscale-10.dll
+        bin/swresample-7.dll)
+    if(NOT EXISTS "${FFMPEG_ROOT}/${_ffmpeg_file}")
+        message(FATAL_ERROR
+            "FFmpeg shared SDK is missing ${FFMPEG_ROOT}/${_ffmpeg_file}.\n"
+            "Provision the pinned FFmpeg 9.1 shared SDK, or pass "
+            "-DFFMPEG_ROOT=<path>. See docs/build-reproducibility.md. "
+            "Do not use a system/global FFmpeg.")
+    endif()
+endforeach()
+message(STATUS "FFmpeg SDK: ${FFMPEG_ROOT}")
+
+add_library(brp_decode STATIC src/media/decoder.cpp)
+target_include_directories(brp_decode PUBLIC src "${FFMPEG_ROOT}/include")
+target_link_libraries(brp_decode PUBLIC
+    "${FFMPEG_ROOT}/lib/avcodec.lib"
+    "${FFMPEG_ROOT}/lib/avformat.lib"
+    "${FFMPEG_ROOT}/lib/avutil.lib"
+    "${FFMPEG_ROOT}/lib/swscale.lib"
+    "${FFMPEG_ROOT}/lib/swresample.lib"
+    d3d11)
+add_executable(decode_probe tools/decode_probe/main.cpp)
+target_link_libraries(decode_probe PRIVATE brp_decode)
+add_executable(scale_probe tools/scale_probe/main.cpp)
+target_link_libraries(scale_probe PRIVATE brp_decode)
+add_executable(mv_dump tools/mv_dump/main.cpp)
+target_link_libraries(mv_dump PRIVATE brp_decode)
+add_custom_command(TARGET decode_probe POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${FFMPEG_ROOT}/bin" "$<TARGET_FILE_DIR:decode_probe>")
+add_custom_command(TARGET mv_dump POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_directory "${FFMPEG_ROOT}/bin" "$<TARGET_FILE_DIR:mv_dump>")
 
 # --- chiaki streaming dependencies (nanopb runtime, jerasure, gf-complete) ---
 target_include_directories(brp_session PUBLIC
