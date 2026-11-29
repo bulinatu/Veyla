@@ -111,9 +111,26 @@ powershell -File tools\build_ui.ps1
 powershell -File tools\package_release.ps1
 ```
 
-You need Visual Studio 2022 (C++20), CMake 3.25+, Rust (stable) and Python 3
-for the icon generator. `vendor/chiaki-ng` is a submodule - clone with
-`--recursive`.
+You need Visual Studio 2022 (C++20), CMake 3.25+, Rust (stable), Python 3 for
+the icon generator, the external FFmpeg 9.1 shared SDK, and the NVIDIA
+NGX/DLSS SDK headers. The pinned versions, SHA256 values and exact layout are
+in [`docs/build-reproducibility.md`](docs/build-reproducibility.md); the full
+dependency/licence manifest is
+[`docs/dependency-manifest.md`](docs/dependency-manifest.md). CMake stops with
+an explicit error if the configured SDK path is missing or incomplete, and it
+never falls back to a system-wide installation.
+
+```powershell
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release `
+  -DFFMPEG_ROOT="$PWD\third_party\ffmpeg" `
+  -DNGX_SDK_INC="$env:TEMP\DLSS-310.9.16\include"
+```
+
+`vendor/chiaki-ng` is a submodule - initialize it, initialize its
+`third-party/nanopb`, `third-party/jerasure` and `third-party/gf-complete`
+submodules, and let CMake apply the tracked patch; do not use a dirty local
+submodule. The NGX headers are proprietary and are not redistributed; do not
+publish source or a build tree that contains them.
 
 ## Known limits
 

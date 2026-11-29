@@ -1,0 +1,6 @@
+# Applied inside the chiaki-ng submodule; CRLF conversion breaks git apply.
+*.patch text eol=lf
+
+# Checked-in generated sources are hashed in generated/takion/README.md.
+generated/takion/*.c text eol=lf
+generated/takion/*.h text eol=lf
