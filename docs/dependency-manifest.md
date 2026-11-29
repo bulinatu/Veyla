@@ -1,13 +1,15 @@
 # Dependency manifest
 
-**Status: HOLD.** This records the Windows Release prerequisites; no clean-clone
-build has been run. No dependency is silently fetched from a developer machine.
+**Status: HOLD.** This records the Windows Release prerequisites. A clean-clone
+Release configuration, engine build, and direct-Cargo UI build passed at commit
+`3efc438b55e864f47b9d58784fdcaa1d74ec01f2`; packaging and publication have not
+occurred. No dependency is silently fetched from a developer machine.
 
 | Dependency | Version | Source / pin | SHA256 | Expected location | License / redistribution | Provisioning | If unavailable |
 |---|---|---|---|---|---|---|---|
 | chiaki-ng | upstream `43728af2e639fecb8a7af1cd68c29820a40de973` + cumulative Veyla patch | `https://github.com/chiaki-ng/chiaki-ng.git`; `patches/chiaki-ng-veyla-beta20.patch` | patch `9692CC1CA541BCAA2A5CBF3A2278C91DD1ADCD611F7ABB8DCB2DB70818EFF634` | `vendor/chiaki-ng` submodule | AGPL-3.0-only-OpenSSL | submodule + CMake patch | configure/build fails |
 | chiaki-ng build submodules | nanopb 0.4.9.2 `160d4f09e5fabb2b66aa2dea32d4f38ace2c4b3f`; jerasure `505ccb4bc69eee8d7ea40a6089a056b99671134f`; gf-complete `fa54a4670a5705c84abf6c24b92b0cd479625478` | nested gitlinks in `https://github.com/chiaki-ng/chiaki-ng.git` | commit pins | `vendor/chiaki-ng/third-party/{nanopb,jerasure,gf-complete}` | nanopb zlib; jerasure/gf-complete BSD-style | `git -C vendor/chiaki-ng submodule update --init --depth 1 ...` | configure/build fails |
-| mbedTLS | 2.28.10, commit `f2f9399769ac5dafb75d9da7f6895b7b0da50efd` | `https://github.com/Mbed-TLS/mbedtls.git` via FetchContent | not pinned separately; commit pin | build `_deps` | Apache-2.0 | CMake FetchContent | configure/build fails |
+| mbedTLS | 2.28.10; annotated tag object `f2f9399769ac5dafb75d9da7f6895b7b0da50efd` (`v2.28.10`), peeled commit `2fc8413bfcb51354c8e679141b17b3f1a5942561` | `https://github.com/Mbed-TLS/mbedtls.git` via FetchContent | CMake `GIT_TAG` pins the tag object; resolved commit is `2fc8413...` | build `_deps` | Apache-2.0 | CMake FetchContent | configure/build fails |
 | FFmpeg shared SDK | 9.1, `ffmpeg-9.1-full_build-shared.zip`, 104,990,867 bytes; avcodec 63.24.100, avutil 61.19.100 | `https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-full_build-shared.zip` (GitHub release asset digest; winget `Gyan.FFmpeg.Shared` 9.1) | `D010A19B78D5EAE62DCA8D4C7F195ACD56DAE8ED6FB85F72821EDD9437DA2898` | `third_party/ffmpeg/{include,lib,bin}`, override with `FFMPEG_ROOT` | **GPLv3** (Gyan full build); redistribution requires compliance review | user-supplied SDK, SHA256-verified; CMake validates headers/libs/DLLs | configure fails with a precise missing-file error |
 | NVIDIA NGX/DLSS SDK headers | DLSS SDK 310.9.16, NGX API 1.5.0 (`NVSDK_NGX_VERSION_API_MACRO 0x15`), copyright 2018-2025 | `https://github.com/NVIDIA/DLSS` tag `v310.9.16`, commit `9981c6350dc58c0ce21f024fd65e31e851c31689`; file hashes in `docs/build-reproducibility.md` | six pinned header hashes; license `D4216E39EBEF5F9B50A6712EBB37BEEB5379862A67733A9999C651F21592AAF0` | external `NGX_SDK_INC`; legacy `third_party/nvidia-ngx/include` while tracked | **NVIDIA RTX SDKs License** (v. 2024-03-14), proprietary; object-code distribution only | user-supplied/pinned NVIDIA SDK; CMake checks header presence | configure fails with a clear message; DLSS code remains compiled in |
 | NVIDIA Optical Flow headers | 2018-2024 | tracked in repo | per-file hashes not recorded | `third_party/nvidia-of` | MIT | tracked | NVOF compile path unavailable |
@@ -30,6 +32,13 @@ nanopb `0.4.9.3`; the exact hashes and regeneration command are in
 `generated/takion/README.md`. The generated code derives from chiaki-ng's
 AGPL-3.0-only-OpenSSL proto. The previously used gitignored `build/gen` path is
 no longer referenced by CMake.
+
+## mbedTLS pin form
+
+CMake pins the annotated tag object
+`f2f9399769ac5dafb75d9da7f6895b7b0da50efd` (`v2.28.10`). FetchContent peels it
+to commit `2fc8413bfcb51354c8e679141b17b3f1a5942561`. The tag object is not a
+commit; the pinned dependency itself is unchanged.
 
 ## FFmpeg provisioning recommendation
 

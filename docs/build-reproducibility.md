@@ -132,8 +132,12 @@ Provisioning (official NVIDIA repository, headers only):
 ```powershell
 git clone --depth 1 --branch v310.9.16 --filter=blob:none --sparse `
   https://github.com/NVIDIA/DLSS.git "$env:TEMP\DLSS-310.9.16"
-git -C "$env:TEMP\DLSS-310.9.16" sparse-checkout set include LICENSE.txt
+git -C "$env:TEMP\DLSS-310.9.16" sparse-checkout set --no-cone `
+  "/include/" "/LICENSE.txt"
 ```
+
+`--no-cone` and the leading slashes are required for the single-file
+`LICENSE.txt` pattern; cone mode rejects it as a non-directory.
 
 Then configure with
 `-DNGX_SDK_INC="$env:TEMP\DLSS-310.9.16\include"`. Alternatively, install the
@@ -184,5 +188,9 @@ by this repository.
 6. CMake Release configure; it applies the tracked Chiaki patch.
 7. Optional NVIDIA/AMD runtime DLLs only for the corresponding features.
 
-No clean-clone build is claimed by this document; it records the prerequisites
-and the source-level repair.
+A clean-clone Release build at
+`3efc438b55e864f47b9d58784fdcaa1d74ec01f2` passed configuration, native engine
+compilation, and direct-Cargo UI compilation. This document records the
+prerequisites and source-level repair; runtime validation is separate.
+Non-fatal warnings from that build are triaged in
+[`docs/clean-build-warnings.md`](clean-build-warnings.md).
