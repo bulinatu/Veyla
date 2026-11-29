@@ -117,6 +117,9 @@ $fg = Join-Path $native "fg"
 $fgDest = Join-Path $nrNative "fg"
 New-Item -ItemType Directory -Path $fgDest -Force | Out-Null
 Copy-Required (Join-Path $fg "winmm.dll") $fgDest
+# The engine already imports the system winmm.dll, so the proxy is mapped from
+# a uniquely named copy. It still resolves dlssg_sm86 next to itself.
+Copy-Required (Join-Path $fg "winmm.dll") (Join-Path $fgDest "veyla_fg_proxy.dll")
 Copy-Required (Join-Path $fg "dlssg_sm86.ini") $fgDest
 
 $sm86 = Join-Path $fg "dlssg_sm86"
@@ -153,9 +156,33 @@ foreach ($dll in @("vcruntime140.dll", "vcruntime140_1.dll", "vcruntime140_threa
 
 # --- readme -----------------------------------------------------------------
 $readme = @"
-Veyla 3.0.0 beta 16 - standalone build
+Veyla 3.0.0 beta 18 - standalone build
 =======================================
 
+What changed in 3.0.0 beta 18
+-----------------------------
+- The dock, the selected dock tile and the selected sub-menu pill now use the
+  same dark card surface as the rest of the shell: a theme-tinted translucent
+  slab, a hairline neutral border, no accent fill and no glow.
+- The shape, proportions, spacing and animation are unchanged.
+- Everything from beta 17 is included.
+
+What changed in 3.0.0 beta 17
+-----------------------------
+- AMD FSR upscaling is now a first-class path: FSR 4.1.2 / 3.1.6, a real render
+  scale, the full quality ladder, FSR output and RCAS sharpening. The backend
+  selector offers Auto, DLSS, FSR 4 and FSR 3.
+- FSR Frame Generation runs at 2x in its own DX12 context, paired only with FSR
+  upscaling. DLSS-G and FSR-G never mix.
+- DLSS-G now presents the generated frame before the real frame it leads to and
+  shares one output clock at 1/(N+1). This removes the backward step that made
+  frame generation feel worse than none and cuts present jitter.
+- 30 fps games in a 60 Hz stream are cleaned up: near-duplicate frames are
+  trimmed, slow motion stays motion, and visible drops are reduced.
+- The dock is rebuilt with sub-menus above it for Video and Settings, a smooth
+  S-curve shape and a quicker, cleaner animation.
+- 2x frame generation remains the lowest-latency choice; the real+generated
+  cadence runs at 16.7 ms for a 60 fps output.
 What changed in 3.0.0 beta 16
 -----------------------------
 - Generated frames now sit at the right phase. The 2x frame was scheduled on
@@ -170,10 +197,7 @@ What changed in 3.0.0 beta 16
   generator instead of blending two shots.
 - Native 3x-6x is enabled on RTX 50 (DLSS 4.5 Multi Frame Generation). Other
   GPUs stay at 2x and the multiplier selector only offers what the GPU can do.
-  4x is the even cadence for 60 fps on a 240 Hz display; 5x/6x are for a
-  faster display or a lower source rate.
-- The `dlssg:` line also reports presented/dropped/late generated frames, so a
-  pacing problem is visible without guessing.
+- The `dlssg:` line also reports presented/dropped/late generated frames.
 
 What changed in 3.0.0 beta 15
 -----------------------------
@@ -327,8 +351,9 @@ What changed in 3.0.0 beta 4
 - Old settings files and profiles that carry a mixed pair (for example FSR SR
   with DLSS-G) are cleaned on load: the generator is dropped and the picture
   stays on Super Resolution.
-- FSR-G is not wired yet. With FSR selected the only choice is off; the FSR-G
-  entry stays visible and blocked so the pairing is explicit.
+- FSR-G now runs in its own DX12 context at 2x, paired only with FSR
+  upscaling. It uses the global motion estimate for pans and FSR optical flow
+  when no reliable vector exists; it never touches NGX or the DLSS-G proxy.
 - The beta 3 picture fix is included: native DLSS-G offscreen output remains
   disabled, so the Watch window cannot go black with audio.
 

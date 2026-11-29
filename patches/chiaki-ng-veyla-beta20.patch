@@ -1,0 +1,136 @@
+diff --git a/lib/include/chiaki/session.h b/lib/include/chiaki/session.h
+index e90ecea4..1c7ee987 100644
+--- a/lib/include/chiaki/session.h
++++ b/lib/include/chiaki/session.h
+@@ -89,6 +89,10 @@ typedef struct chiaki_connect_info_t
+ 	uint8_t psn_account_id[CHIAKI_PSN_ACCOUNT_ID_SIZE];
+ 	double packet_loss_max;
+ 	bool enable_idr_on_fec_failure;
++	// Advertised Takion receive window/SO_RCVBUF, in bytes. 0 keeps chiaki's
++	// built-in default. The client computes this from the requested bitrate so
++	// a Wi-Fi burst gets ~160 ms of slack instead of the old fixed 10 ms.
++	uint32_t receive_window;
+ } ChiakiConnectInfo;
+ 
+ 
+@@ -227,6 +231,7 @@ typedef struct chiaki_session_t
+ 		bool enable_dualsense;
+ 		uint8_t psn_account_id[CHIAKI_PSN_ACCOUNT_ID_SIZE];
+ 		bool enable_idr_on_fec_failure;
++		uint32_t receive_window;
+ 	} connect_info;
+ 
+ 	ChiakiTarget target;
+diff --git a/lib/include/chiaki/takion.h b/lib/include/chiaki/takion.h
+index d1cd4f9a..4e64cdb5 100644
+--- a/lib/include/chiaki/takion.h
++++ b/lib/include/chiaki/takion.h
+@@ -117,6 +117,9 @@ typedef struct chiaki_takion_connect_info_t
+ 	bool enable_dualsense;
+ 	uint8_t protocol_version;
+ 	bool close_socket; // close socket when finishing takion
++	// 0 = use chiaki's built-in default. Otherwise this is both the advertised
++	// a_rwnd and SO_RCVBUF.
++	uint32_t receive_window;
+ } ChiakiTakionConnectInfo;
+ 
+ 
+diff --git a/lib/src/congestioncontrol.c b/lib/src/congestioncontrol.c
+index 64095287..e69281e9 100644
+--- a/lib/src/congestioncontrol.c
++++ b/lib/src/congestioncontrol.c
+@@ -24,14 +24,21 @@ static void *congestion_control_thread_func(void *user)
+ 		chiaki_packet_stats_get(control->stats, true, &received, &lost);
+ 		ChiakiTakionCongestionPacket packet = { 0 };
+ 		uint64_t total = received + lost;
+-		control->packet_loss = total > 0 ? (double)lost / total : 0;
++		const double instant = total > 0 ? (double)lost / total : 0.0;
++		// A single 200 ms burst must not make the console cut the encoder
++		// bitrate to near zero and then ramp it back for several seconds.
++		// Report a short EWMA: one 20 % interval contributes 4 % (below the
++		// clamp), while sustained loss reaches packet_loss_max within 400 ms
++		// and is acted on.
++		control->packet_loss = control->packet_loss * 0.8 + instant * 0.2;
+ 		if(control->packet_loss > control->packet_loss_max)
+ 		{
+ 			CHIAKI_LOGD(control->takion->log, "Clamping reported packet loss: measured=%.1f%% reported_max=%.1f%%",
+ 				control->packet_loss * 100.0, control->packet_loss_max * 100.0);
+-			lost = total * control->packet_loss_max;
+-			received = total - lost;
++			control->packet_loss = control->packet_loss_max;
+ 		}
++		lost = total * control->packet_loss;
++		received = total - lost;
+ 		packet.received = (uint16_t)received;
+ 		packet.lost = (uint16_t)lost;
+ 		CHIAKI_LOGV(control->takion->log, "Sending Congestion Control Packet, received: %u, lost: %u",
+diff --git a/lib/src/senkusha.c b/lib/src/senkusha.c
+index f0544d0a..49bfc30b 100644
+--- a/lib/src/senkusha.c
++++ b/lib/src/senkusha.c
+@@ -156,6 +156,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_senkusha_run(ChiakiSenkusha *senkusha, uint
+ 	takion_info.disable_audio_video = false;
+ 	takion_info.enable_dualsense = session->connect_info.enable_dualsense;
+ 	takion_info.protocol_version = 7;
++	takion_info.receive_window = session->connect_info.receive_window;
+ 
+ 	takion_info.cb = senkusha_takion_cb;
+ 	takion_info.cb_user = senkusha;
+diff --git a/lib/src/session.c b/lib/src/session.c
+index 2a5601a7..3667ca67 100644
+--- a/lib/src/session.c
++++ b/lib/src/session.c
+@@ -261,6 +261,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_session_init(ChiakiSession *session, Chiaki
+ 		session->connect_info.video_profile = connect_info->video_profile;
+ 	session->connect_info.disable_audio_video = connect_info->audio_video_disabled;
+ 	session->connect_info.video_profile_auto_downgrade = connect_info->video_profile_auto_downgrade;
++	session->connect_info.receive_window = connect_info->receive_window;
+ 	session->connect_info.enable_keyboard = connect_info->enable_keyboard;
+ 	session->connect_info.enable_dualsense = connect_info->enable_dualsense;
+ 	session->connect_info.enable_idr_on_fec_failure = connect_info->enable_idr_on_fec_failure;
+diff --git a/lib/src/streamconnection.c b/lib/src/streamconnection.c
+index 3bc42b69..c9ba3ad2 100644
+--- a/lib/src/streamconnection.c
++++ b/lib/src/streamconnection.c
+@@ -168,6 +168,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_stream_connection_run(ChiakiStreamConnectio
+ 	takion_info.protocol_version = chiaki_target_is_ps5(session->target) ? 12 : 9;
+ 	if(getenv("BRP_TAKION20"))
+ 		takion_info.protocol_version = 20;
++	takion_info.receive_window = session->connect_info.receive_window;
+ 
+ 	takion_info.cb = stream_connection_takion_cb;
+ 	takion_info.cb_user = stream_connection;
+diff --git a/lib/src/takion.c b/lib/src/takion.c
+index 8e6dcea5..da46540b 100644
+--- a/lib/src/takion.c
++++ b/lib/src/takion.c
+@@ -38,7 +38,10 @@
+ 
+ // VERY similar to SCTP, see RFC 4960
+ 
+-#define TAKION_A_RWND 0x19000
++// Fallback only. The client passes a bitrate-sized window in
++// ChiakiConnectInfo::receive_window; 100 KB was ~10 ms at 75 Mbps and
++// overflowed on a single Wi-Fi jitter burst.
++#define TAKION_A_RWND 0x100000
+ #define TAKION_OUTBOUND_STREAMS 0x64
+ #define TAKION_INBOUND_STREAMS 0x64
+ 
+@@ -225,7 +228,7 @@ CHIAKI_EXPORT ChiakiErrorCode chiaki_takion_connect(ChiakiTakion *takion, Chiaki
+ 	takion->gkcrypt_remote = NULL;
+ 	takion->cb = info->cb;
+ 	takion->cb_user = info->cb_user;
+-	takion->a_rwnd = TAKION_A_RWND;
++	takion->a_rwnd = info->receive_window ? info->receive_window : TAKION_A_RWND;
+ 
+ 	takion->tag_local = chiaki_random_32(); // 0x4823
+ 	takion->seq_num_local = takion->tag_local;
+@@ -868,7 +871,7 @@ static ChiakiErrorCode takion_handshake(ChiakiTakion *takion, uint32_t *seq_num_
+ 
+ 	TakionMessagePayloadInit init_payload;
+ 	init_payload.tag = takion->tag_local;
+-	init_payload.a_rwnd = TAKION_A_RWND;
++	init_payload.a_rwnd = takion->a_rwnd;
+ 	init_payload.outbound_streams = TAKION_OUTBOUND_STREAMS;
+ 	init_payload.inbound_streams = TAKION_INBOUND_STREAMS;
+ 	init_payload.initial_seq_num = takion->seq_num_local;

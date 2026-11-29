@@ -62,6 +62,9 @@ if (-not (Test-Path -LiteralPath $zip)) {
 
 $notesText = if ($Notes.Trim().Length -gt 0) {
     $Notes
+} elseif (Test-Path -LiteralPath $notesPath) {
+    # Use the prepared release notes file, including its app-notes block.
+    Get-Content -LiteralPath $notesPath -Raw
 } else {
     "BetterRemotePlay $Version`n`n- See the commit history for details.`n"
 }
@@ -80,15 +83,18 @@ if ([string]::IsNullOrWhiteSpace($Title)) { $Title = "BetterRemotePlay $Version"
 $gh = Get-Command gh -ErrorAction SilentlyContinue
 if ($gh -and $Repo -and $env:GH_TOKEN -and -not $DryRun) {
     Write-Host "Creating the GitHub release ..."
-    & $gh.Source release create $tag $updateOut $zip `
-        --repo $Repo --title $Title --notes-file $notesPath
+    $ghArgs = @("release", "create", $tag, $updateOut, $zip,
+                "--repo", $Repo, "--title", $Title, "--notes-file", $notesPath)
+    if ($Version -match "-") { $ghArgs += "--prerelease" }
+    & $gh.Source @ghArgs
     if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }
     Write-Host "Published $tag on $Repo"
 } else {
     Write-Host ""
     Write-Host "Publish manually (tag $tag):"
     if ($Repo) {
-        Write-Host "  gh release create $tag `"$updateOut`" `"$zip`" --repo $Repo --title `"$Title`" --notes-file `"$notesPath`""
+        $preArg = if ($Version -match "-") { " --prerelease" } else { "" }
+        Write-Host "  gh release create $tag `"$updateOut`" `"$zip`" --repo $Repo --title `"$Title`" --notes-file `"$notesPath`"$preArg"
     } else {
         Write-Host "  1. Create the repository release with tag $tag"
         Write-Host "  2. Upload $([System.IO.Path]::GetFileName($updateOut)) as the update asset"

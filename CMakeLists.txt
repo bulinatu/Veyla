@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 project(BetterRemotePlay VERSION 3.0.0 LANGUAGES CXX)
 # The display/update string for the beta. The numeric project version stays
 # 3.0.0 so packaging and the delta keep the usual shape.
-set(BRP_APP_VERSION_STRING "3.0.0-beta16")
+set(BRP_APP_VERSION_STRING "3.0.0-beta20")
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -17,7 +17,9 @@ add_library(brp_media STATIC
     src/media/pipeline.cpp
     src/media/dx12_video.cpp
     src/media/amd_fsr.cpp
+    src/media/amd_fsr_fg.cpp
     src/media/nv_dlss_fg.cpp
+    src/media/fg_proxy.cpp
 src/media/ngx_state.cpp
     src/media/nv_of.cpp
     src/media/nv_vfx.cpp
@@ -61,7 +63,7 @@ target_compile_options(dx12_fsr_probe PRIVATE /Zi)
 target_link_options(dx12_fsr_probe PRIVATE /DEBUG)
 
 add_executable(dlssg_native_probe tools/dlssg_native_probe/main.cpp)
-target_link_libraries(dlssg_native_probe PRIVATE brp_media)
+target_link_libraries(dlssg_native_probe PRIVATE brp_media winmm)
 target_compile_options(dlssg_native_probe PRIVATE /Zi)
 target_link_options(dlssg_native_probe PRIVATE /DEBUG)
 
@@ -201,6 +203,37 @@ file(WRITE "${CMAKE_BINARY_DIR}/chiaki-gen/chiaki/config.h"
 ")
 
 set(CHIAKI_ROOT "${CMAKE_SOURCE_DIR}/vendor/chiaki-ng")
+
+# The transport core is a submodule; our changes to it are tracked as a patch
+# so a clean checkout + `git submodule update` can reproduce the exact binary.
+# The patch is applied at configure time only when it is not already present.
+set(BRP_CHIAKI_PATCH "${CMAKE_SOURCE_DIR}/patches/chiaki-ng-veyla-beta20.patch")
+if (EXISTS "${BRP_CHIAKI_PATCH}" AND EXISTS "${CHIAKI_ROOT}/.git")
+    execute_process(
+        COMMAND git -C "${CHIAKI_ROOT}" apply --reverse --check "${BRP_CHIAKI_PATCH}"
+        RESULT_VARIABLE BRP_CHIAKI_PATCH_ALREADY
+        OUTPUT_QUIET ERROR_QUIET)
+    if (NOT BRP_CHIAKI_PATCH_ALREADY EQUAL 0)
+        execute_process(
+            COMMAND git -C "${CHIAKI_ROOT}" apply --check "${BRP_CHIAKI_PATCH}"
+            RESULT_VARIABLE BRP_CHIAKI_PATCH_CHECK
+            OUTPUT_QUIET ERROR_QUIET)
+        if (BRP_CHIAKI_PATCH_CHECK EQUAL 0)
+            execute_process(
+                COMMAND git -C "${CHIAKI_ROOT}" apply "${BRP_CHIAKI_PATCH}"
+                RESULT_VARIABLE BRP_CHIAKI_PATCH_APPLY)
+            if (NOT BRP_CHIAKI_PATCH_APPLY EQUAL 0)
+                message(FATAL_ERROR "Failed to apply ${BRP_CHIAKI_PATCH}")
+            endif()
+            message(STATUS "Applied tracked chiaki-ng patch")
+        else()
+            message(FATAL_ERROR
+                "vendor/chiaki-ng has local changes that do not match "
+                "${BRP_CHIAKI_PATCH}. Reset the submodule to commit "
+                "941717ce7193b19c2a7b8204ba3c649f8960fae2 and reconfigure.")
+        endif()
+    endif()
+endif()
 
 add_library(brp_session STATIC
     ${CHIAKI_ROOT}/lib/src/common.c
