@@ -1,7 +1,8 @@
-// Smoke test: native in-process DLSS Frame Generation on D3D12, presented by
+﻿// Smoke test: native in-process DLSS Frame Generation on D3D12, presented by
 // the pure DX12 surface. No console, no input, no clicks.
 
 #include "media/dx12_video.h"
+#include "media/fg_proxy.h"
 #include "media/nv_dlss_fg.h"
 
 #include <windows.h>
@@ -11,7 +12,11 @@
 
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <intrin.h>
+#include <timeapi.h>
 #include <string>
 #include <thread>
 #include <vector>
@@ -22,6 +27,32 @@
 // }
 
 namespace {
+
+using ProxyInstallFn = int(__fastcall*)(HMODULE, void*, unsigned char);
+
+static int CallProxyInstall(void* fn, HMODULE backend, void* context) {
+    try {
+        return reinterpret_cast<ProxyInstallFn>(fn)(backend, context, 0);
+    } catch (const std::exception& e) {
+        std::printf("forced backend exception: %s\n", e.what());
+        return -2;
+    } catch (...) {
+        std::printf("forced backend unknown exception\n");
+        return -3;
+    }
+}
+
+extern "C" void NgxErrorProbe(const char* file, unsigned line, const char* func,
+                              const char* format, ...) {
+    const uintptr_t sp =
+        reinterpret_cast<uintptr_t>(_AddressOfReturnAddress());
+    const char* category = *reinterpret_cast<const char**>(sp + 8 + 0x20);
+    const char* name = *reinterpret_cast<const char**>(sp + 8 + 0x28);
+    std::fprintf(stderr, "[ngxerr] %s:%u %s fmt=%s category=%s name=%s\n",
+                 file ? file : "", line, func ? func : "",
+                 format ? format : "", category ? category : "",
+                 name ? name : "");
+}
 
 LRESULT CALLBACK WindowProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     if (msg == WM_DESTROY) {
@@ -61,13 +92,99 @@ std::vector<std::uint8_t> Frame(int width, int height, int tick) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // The app-local proxy is mapped through the static winmm import before
+    // main. Give its DllMain init-once a full second before the first winmm
+    // call, so this thread cannot observe the init as pending and skip it.
+    ::Sleep(1000);
+    ::timeBeginPeriod(1);
+    // Diagnostic: some proxy builds initialize the backend on the first call
+    // through a forwarded winmm export. Hammer that entry point and watch for
+    // the backend module before touching NGX.
+    for (int i = 0; i < 200; ++i) {
+        ::timeBeginPeriod(1);
+        if (::GetModuleHandleW(L"sm86_backend.dll") != nullptr) {
+            std::printf("backend ready after %d winmm calls\n", i + 1);
+            break;
+        }
+        ::Sleep(50);
+    }
+    {
+        wchar_t path[MAX_PATH] = {};
+        HMODULE winmm = ::GetModuleHandleW(L"winmm.dll");
+        if (winmm) {
+            ::GetModuleFileNameW(winmm, path, MAX_PATH);
+        }
+        int role = -1;
+        if (winmm) {
+            using RoleFn = int (*)();
+            if (auto role_fn = reinterpret_cast<RoleFn>(
+                    ::GetProcAddress(winmm, "DlssgProxy_Role"))) {
+                role = role_fn();
+            }
+        }
+        std::printf("winmm: %ls role=%d\n", path, role);
+    }
+
     const std::wstring feature_dir =
         argc > 1 ? std::wstring(argv[1], argv[1] + std::strlen(argv[1]))
-                 : L"C:\\Users\\Cosmin\\Desktop\\BetterRemotePlay\\dist\\Veyla\\nr\\native";
+                 : L"nr\\native";
     const int multiplier = argc > 2 ? std::atoi(argv[2]) : 2;
     const bool shared_mode = argc > 3 && std::string(argv[3]) == "shared";
     const bool zero_motion = argc > 4 && std::string(argv[4]) == "zero";
     const bool no_interp = argc > 5 && std::string(argv[5]) == "nointerp";
+
+    // The proxy has to see the D3D/DXGI/NVAPI loads, not just NGX: map it
+    // before any graphics device exists.
+    std::string proxy_detail;
+    if (brp::media::LoadDlssgProxy(feature_dir, proxy_detail)) {
+        std::printf("MFG proxy loaded (up to 6x)\n");
+    } else {
+        std::printf("MFG proxy not loaded: %s\n", proxy_detail.c_str());
+    }
+    if (std::getenv("VEYLA_FG_PROXY_WAIT") != nullptr) {
+        ::Sleep(15000);
+    }
+
+    // Force the proxy's own backend installer. The proxy's DllMain sometimes
+    // returns without loading sm86_backend.dll; this internal entry point
+    // (RVA 0x327D0 in the bundled 0.4.2 winmm.dll) loads, validates and
+    // installs the backend. rdx is unused by that function; r8b=1 selects the
+    // normal install path.
+    if (std::getenv("VEYLA_FORCE_ONCE") != nullptr) {
+        if (HMODULE winmm = ::GetModuleHandleW(L"winmm.dll")) {
+            if (::GetModuleHandleW(L"sm86_backend.dll") == nullptr) {
+                auto* once = reinterpret_cast<unsigned char*>(winmm) + 0xD9600;
+                DWORD old = 0;
+                if (::VirtualProtect(once, 8, PAGE_READWRITE, &old)) {
+                    *reinterpret_cast<unsigned long long*>(once) = 0;
+                    ::VirtualProtect(once, 8, old, &old);
+                }
+                using InitProxyFn = void (*)();
+                auto init = reinterpret_cast<InitProxyFn>(
+                    reinterpret_cast<unsigned char*>(winmm) + 0x3B7D0);
+                init();
+                ::Sleep(1000);
+                std::printf("forced once backend=%p\n",
+                            ::GetModuleHandleW(L"sm86_backend.dll"));
+            }
+        }
+    }
+
+    if (std::getenv("VEYLA_PRIME_RUNTIME") != nullptr) {
+        if (HMODULE winmm = ::GetModuleHandleW(L"winmm.dll")) {
+            wchar_t proxy_path[MAX_PATH] = {};
+            ::GetModuleFileNameW(winmm, proxy_path, MAX_PATH);
+            const std::filesystem::path runtime =
+                std::filesystem::path(proxy_path).parent_path() /
+                L"dlssg_sm86" / L"runtime" / L"nvngx_dlssg.dll";
+            HMODULE rt = ::LoadLibraryExW(runtime.c_str(), nullptr,
+                                          LOAD_WITH_ALTERED_SEARCH_PATH);
+            ::Sleep(500);
+            std::printf("primed runtime=%p backend=%p err=%lu\n", rt,
+                        ::GetModuleHandleW(L"sm86_backend.dll"),
+                        ::GetLastError());
+        }
+    }
 
     Microsoft::WRL::ComPtr<ID3D11Device> d3d11;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
@@ -81,9 +198,39 @@ int main(int argc, char** argv) {
 
     brp::media::NvDlssFg fg;
     std::string detail;
-    if (!fg.Start(d3d11.Get(), feature_dir, 1920, 1080, multiplier, detail)) {
-        std::fprintf(stderr, "Start: %s\n", detail.c_str());
+    bool fg_started = false;
+    for (int attempt = 0; attempt < 40 && !fg_started; ++attempt) {
+        if (attempt > 0) {
+            ::Sleep(500);
+        }
+        detail.clear();
+        fg_started =
+            fg.Start(d3d11.Get(), feature_dir, 1920, 1080, multiplier, detail);
+        if (!fg_started) {
+            std::fprintf(stderr, "Start attempt %d: %s\n", attempt + 1,
+                         detail.c_str());
+        }
+    }
+    if (!fg_started) {
         return 2;
+    }
+
+    // Temporary diagnostic: the 310.9 validator reports only a generic
+    // MissingInput. Replace its logger with one that prints the resource name
+    // passed as the second stack argument.
+    if (HMODULE rt = ::GetModuleHandleW(L"nvngx_dlssg.dll")) {
+        auto logger = reinterpret_cast<void*>(&NgxErrorProbe);
+        BYTE* target = reinterpret_cast<BYTE*>(rt) + 0xD910;
+        DWORD old = 0;
+        if (::VirtualProtect(target, 16, PAGE_EXECUTE_READWRITE, &old)) {
+            BYTE patch[12] = {0x48, 0xB8};
+            std::memcpy(patch + 2, &logger, 8);
+            patch[10] = 0xFF;
+            patch[11] = 0xE0;
+            std::memcpy(target, patch, sizeof(patch));
+            ::VirtualProtect(target, 16, old, &old);
+            std::printf("NGX error logger hooked\n");
+        }
     }
     std::printf("DLSS-G started: %dx, generated %d%s\n", fg.requested_multiplier(),
                 fg.actual_generated(), shared_mode ? " (shared input)" : "");
@@ -190,6 +337,7 @@ int main(int argc, char** argv) {
             }
             continue;
         }
+        int generated_index = 0;
         for (const auto& frame : fg.Frames()) {
             if (!frame.shared) {
                 continue;
@@ -200,14 +348,17 @@ int main(int argc, char** argv) {
                 break;
             }
             if (!frame.generated && tick == 59) {
-                video.CaptureToBmp(
-                    "C:\\Users\\Cosmin\\AppData\\Local\\Temp\\opencode\\dlssg_native_probe_prev.bmp");
+                video.CaptureToBmp("dlssg_native_probe_prev.bmp");
             }
             if (tick == 60 && !frame.generated) {
-                video.CaptureToBmp("C:\\Users\\Cosmin\\AppData\\Local\\Temp\\opencode\\dlssg_native_probe.bmp");
+                video.CaptureToBmp("dlssg_native_probe.bmp");
             }
             if (tick == 60 && frame.generated) {
-                video.CaptureToBmp("C:\\Users\\Cosmin\\AppData\\Local\\Temp\\opencode\\dlssg_native_probe_gen.bmp");
+                char path[80] = {};
+                std::snprintf(path, sizeof(path),
+                              "dlssg_native_probe_gen_%d.bmp", generated_index);
+                video.CaptureToBmp(path);
+                ++generated_index;
             }
             if (!video.Present(false)) {
                 std::fprintf(stderr, "Present failed\n");

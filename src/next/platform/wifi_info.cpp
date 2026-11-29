@@ -172,8 +172,25 @@ void ParseNetsh(const std::string& text, WifiInfo& info) {
             key.find("canal") != std::string::npos) {
             info.channel = std::atoi(value.c_str());
         }
-        if (value.find("connected") != std::string::npos ||
-            value.find("conectat") != std::string::npos) {
+        // "disconnected" contains "connected", and "deconectat" contains
+        // "conectat"; the old substring test reported a disconnected adapter
+        // as connected.
+        std::string lower = value;
+        for (char& ch : lower) {
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        }
+        const bool disconnected =
+            lower.find("disconnect") != std::string::npos ||
+            lower.find("deconect") != std::string::npos ||
+            lower.find("getrennt") != std::string::npos ||
+            lower.find("déconnect") != std::string::npos ||
+            lower.find("desconect") != std::string::npos;
+        if (!disconnected &&
+            (lower.find("connected") != std::string::npos ||
+             lower.find("conectat") != std::string::npos ||
+             lower.find("verbunden") != std::string::npos ||
+             lower.find("connecté") != std::string::npos ||
+             lower.find("conectado") != std::string::npos)) {
             info.connected = true;
         }
     }
@@ -209,14 +226,56 @@ void FillAdapterFallback(WifiInfo& info) {
         if (info.adapter.empty()) {
             info.adapter = NarrowUtf8(adapter->Description);
         }
-        if (info.rx_rate_kbps == 0 && adapter->TransmitLinkSpeed > 0) {
-            info.rx_rate_kbps = static_cast<int>(adapter->TransmitLinkSpeed / 1000);
+        // An active 802.11 interface with an up link IS connected even when
+        // Win11 denies the WLAN association query because Location is off for
+        // desktop apps. Saying "not connected" there was actively misleading.
+        info.connected = true;
+        if (info.rx_rate_kbps == 0 && adapter->ReceiveLinkSpeed > 0) {
+            info.rx_rate_kbps = static_cast<int>(adapter->ReceiveLinkSpeed / 1000);
         }
         if (info.tx_rate_kbps == 0 && adapter->TransmitLinkSpeed > 0) {
             info.tx_rate_kbps = static_cast<int>(adapter->TransmitLinkSpeed / 1000);
         }
         if (info.source.empty()) {
             info.source = "ifentry";
+        }
+
+        MIB_IFROW row{};
+        row.dwIndex = adapter->IfIndex;
+        if (::GetIfEntry(&row) == NO_ERROR) {
+            if (info.rx_rate_kbps == 0 && row.dwSpeed > 0) {
+                info.rx_rate_kbps = static_cast<int>(row.dwSpeed / 1000);
+            }
+            if (info.tx_rate_kbps == 0 && row.dwSpeed > 0) {
+                info.tx_rate_kbps = static_cast<int>(row.dwSpeed / 1000);
+            }
+            info.rx_errors = row.dwInErrors;
+            info.tx_errors = row.dwOutErrors;
+            info.rx_discards = row.dwInDiscards;
+            info.tx_discards = row.dwOutDiscards;
+            // The counters are cumulative (32-bit NDIS counters; a 5 s window
+            // at 75 Mbps is far below the wrap point). Keep the previous
+            // sample so the log can show real throughput over the last 5 s: a
+            // stall caused by the radio looks completely different from a
+            // stall above the socket.
+            static std::mutex rate_mutex;
+            static DWORD prev_in = 0;
+            static DWORD prev_out = 0;
+            static ULONGLONG prev_ms = 0;
+            std::lock_guard<std::mutex> lock(rate_mutex);
+            const ULONGLONG now = ::GetTickCount64();
+            if (prev_ms != 0 && now > prev_ms) {
+                const DWORD in_delta = row.dwInOctets - prev_in;
+                const DWORD out_delta = row.dwOutOctets - prev_out;
+                const double seconds = static_cast<double>(now - prev_ms) / 1000.0;
+                info.rx_mbps =
+                    static_cast<double>(in_delta) * 8.0 / seconds / 1000000.0;
+                info.tx_mbps =
+                    static_cast<double>(out_delta) * 8.0 / seconds / 1000000.0;
+            }
+            prev_in = row.dwInOctets;
+            prev_out = row.dwOutOctets;
+            prev_ms = now;
         }
         break;
     }
@@ -312,6 +371,10 @@ WifiInfo ProbeWifi() {
 
     if (info.connected) {
         info.source = "wlanapi";
+        // Association data comes from WLAN, byte counters from NDIS. Keeping
+        // the two together is what makes a Wi-Fi stall distinguishable from a
+        // decoder stall in the log.
+        FillAdapterFallback(info);
     } else {
         if (info.error.empty()) {
             info.error = saw_connected ? "association query failed"
@@ -342,7 +405,7 @@ WifiInfo ProbeWifi() {
 }
 
 std::string FormatWifi(const WifiInfo& info) {
-    char text[640] = {};
+    char text[768] = {};
     if (!info.connected) {
         std::snprintf(text, sizeof(text),
                       "wifi: not connected (%s) adapter=\"%s\" link=%d/%dMbps "
@@ -353,14 +416,32 @@ std::string FormatWifi(const WifiInfo& info) {
                       info.source.empty() ? "?" : info.source.c_str());
         return text;
     }
+    const char* source = info.source.empty() ? "?" : info.source.c_str();
+    if (info.ssid.empty()) {
+        // Win11 denies WLAN association data unless Location is enabled for
+        // desktop apps. The adapter and live counters still prove whether the
+        // radio is moving bytes.
+        std::snprintf(
+            text, sizeof(text),
+            "wifi: adapter=\"%s\" link=%d/%dMbps live=%.1f/%.1fMbps "
+            "err=%llu/%llu disc=%llu/%llu (ssid/rssi need Windows Location) "
+            "source=%s",
+            info.adapter.c_str(), info.rx_rate_kbps / 1000,
+            info.tx_rate_kbps / 1000, info.rx_mbps, info.tx_mbps,
+            info.rx_errors, info.tx_errors, info.rx_discards, info.tx_discards,
+            source);
+        return text;
+    }
     std::snprintf(
         text, sizeof(text),
         "wifi: ssid=\"%s\" bssid=%s rssi=%ddBm signal=%d%% rx=%dMbps tx=%dMbps "
-        "ch=%d band=%s phy=%s adapter=\"%s\" source=%s",
+        "live=%.1f/%.1fMbps err=%llu/%llu disc=%llu/%llu ch=%d band=%s phy=%s "
+        "adapter=\"%s\" source=%s",
         info.ssid.c_str(), info.bssid.c_str(), info.rssi_dbm, info.signal_percent,
-        info.rx_rate_kbps / 1000, info.tx_rate_kbps / 1000, info.channel,
-        info.band.empty() ? "?" : info.band.c_str(), info.phy.c_str(),
-        info.adapter.c_str(), info.source.empty() ? "?" : info.source.c_str());
+        info.rx_rate_kbps / 1000, info.tx_rate_kbps / 1000, info.rx_mbps,
+        info.tx_mbps, info.rx_errors, info.tx_errors, info.rx_discards,
+        info.tx_discards, info.channel, info.band.empty() ? "?" : info.band.c_str(),
+        info.phy.c_str(), info.adapter.c_str(), source);
     return text;
 }
 

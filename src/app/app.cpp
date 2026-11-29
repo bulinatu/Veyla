@@ -2461,8 +2461,6 @@ std::wstring App::FindNrRuntime() const {
     if (const char* env = std::getenv("BRP_NR_ROOT")) {
         candidates.push_back(fs::path(env) / "native");
     }
-    candidates.push_back(
-        fs::path("C:\\Users\\Cosmin\\Desktop\\dlss5overlay\\neuralscreen-v2.6.0-full\\native"));
     for (const fs::path& dir : candidates) {
         if (fs::exists(dir / "nvngx.dll", ec) && !ec &&
             fs::exists(dir / "nvngx_dlssnr.dll", ec) && !ec) {

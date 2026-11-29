@@ -50,6 +50,10 @@ public:
 
     bool Present(bool vsync);
     bool WaitForFrame(DWORD timeout_ms);
+    // Drop opened NT handles after an upscaler/generator reinitializes. The
+    // numeric HANDLE value can be reused by the producer, and the old
+    // ID3D12Resource would then show a stale frame forever.
+    void ResetSharedCache() { ReleaseShared(); }
 
     // Debug: copies the just-drawn backbuffer to a 32-bit BMP. Call between a
     // Draw* call and Present.

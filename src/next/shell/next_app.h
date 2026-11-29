@@ -37,6 +37,7 @@ class Renderer;
 }
 namespace media {
 class AmdFsr;
+class AmdFsrFg;
 class NvDlssFg;
 class NvDlssSr;
 class NvDlssnr;
@@ -100,6 +101,8 @@ private:
     bool EnsureDlssSr(int input_width, int input_height);
     bool EnsureFsr(int input_width, int input_height);
     bool EnsureDlssFgDx12(int width, int height);
+    bool EnsureFsrFg(int width, int height);
+    void StopFsrFg();
     bool TickDlssFgDx12();
     bool EnsureDlssFg(int width, int height);
     void StopDlssFg();
@@ -121,6 +124,17 @@ private:
     float ContentWidth() const;
     float SidebarWidth() const;
     int RefreshHz() const;
+    // DLSS-G cannot present more frames than the panel can scan out. A 60 fps
+    // source on a 240 Hz panel caps at 4x; 30 fps caps at 6x. Anything above
+    // the cap is wasted work that only adds queueing delay.
+    int FgMultiplierCapFor(const AppSettings& settings, double content_fps = 0.0) const;
+    int FgMultiplierCap() const;
+    int EffectiveFgMultiplierFor(const AppSettings& settings,
+                                 double content_fps = 0.0,
+                                 bool live = false) const;
+    int EffectiveFgMultiplier() const;
+    int OutputFpsNow() const;
+    void UpdateAutoFgMultiplier();
     bool Apply();
     void RefreshProfiles();
     void Toast(const std::wstring& text, bool error = false);
@@ -190,6 +204,11 @@ private:
     // proportional-integral loop on the decoded queue depth keeps it at target.
     double playout_trim_ = 0.0;
     double playout_integral_ = 0.0;
+    double clock_drift_smoothed_ = 0.0;
+    bool clock_drift_init_ = false;
+    double clock_drift_unique_smoothed_ = 0.0;
+    bool clock_drift_unique_init_ = false;
+    double playout_error_since_ = -1.0;
     double playout_clock_ = -1.0;
     int playout_depth_ = 0;
     double probe_age_sum_ = 0.0;
@@ -219,23 +238,39 @@ private:
     int fsr_out_h_ = 0;
     int fsr_quality_ = -1;
     std::string fsr_provider_;
+    // Separate AMD frame-generation pipeline. It never shares NGX state with
+    // the NVIDIA DLSS-G object; the pacer only consumes the shared handles.
+    std::unique_ptr<brp::media::AmdFsrFg> fsr_fg_dx12_;
+    bool fsr_fg_failed_ = false;
+    int fsr_fg_w_ = 0;
+    int fsr_fg_h_ = 0;
+    bool fsr_fg_reset_ = true;
     std::unique_ptr<brp::media::NvDlssFg> dlss_fg_dx12_;
     bool fg_dx12_failed_ = false;
     int fg_dx12_w_ = 0;
+    // 0 = Auto in the settings file. Auto runs 4x on 30 fps content (120 fps)
+    // and 2x on 60 fps content (120 fps), so the panel rate is the same while
+    // 30 fps content gets the extra generated frames it needs.
+    int auto_fg_multiplier_ = 2;
+    int auto_fg_candidate_ = 0;
+    double auto_fg_candidate_since_ = -1.0;
     int fg_dx12_h_ = 0;
     bool fg_dx12_reset_ = true;
     struct FgPending {
         HANDLE shared = nullptr;
         bool generated = false;
         double due = 0.0;
+        int set = 0;
     };
     std::deque<FgPending> fg_pending_;
+    HANDLE fg_timer_ = nullptr;
     std::unique_ptr<brp::media::NvReflex> reflex_;
     int reflex_applied_ = -1;
     bool reflex_failed_ = false;
     void* reflex_device_ = nullptr;
     bool dlss_ready_ = false;
     bool dlss_failed_ = false;
+    int dlss_process_failures_ = 0;
     int dlss_in_w_ = 0;
     int dlss_in_h_ = 0;
     std::vector<std::uint8_t> sr_scaled_;
@@ -270,6 +305,7 @@ private:
     std::string link_type_ = "unknown";
     int link_ticks_ = 39;  // compute on the first status publish
     int stats_ticks_ = 0;  // presentation stats line every ~5 s at Debug
+    int latency_ticks_ = 0;
     double fg_process_ms_sum_ = 0.0;
     double fg_motion_ms_sum_ = 0.0;
     double fg_timing_start_ = 0.0;
@@ -283,6 +319,16 @@ private:
     int fg_due_presented_ = 0;
     int fg_due_dropped_ = 0;
     int fg_due_late_ = 0;
+    double fg_schedule_base_ = -1.0;
+    bool fg_anchor_pending_ = false;
+    double output_due_ = -1.0;
+    bool fg_queued_new_ = false;
+    int capture_seq_remaining_ = 0;
+    int capture_seq_index_ = 0;
+    double stream_source_fps_ = 0.0;
+    double stream_unique_fps_ = 0.0;
+    std::uint64_t last_unique_drops_ = 0;
+    double drop_boost_until_ = -1.0;
     WifiInfo wifi_;        // latest WLAN association, refreshed by the pad thread
     std::mutex wifi_mutex_;
     // Global screen-space motion for DLSS-G, estimated from consecutive frames.
@@ -291,7 +337,8 @@ private:
     int motion_w_ = 0;
     int motion_h_ = 0;
     void UpdateGlobalMotion(int width, int height, int out_width, int out_height,
-                            bool apply_vector);
+                            bool apply_vector, float* motion_out_x = nullptr,
+                            float* motion_out_y = nullptr);
     std::atomic<int> ping_ms_{-1};  // ICMP RTT to the console, every ~5 s
     double bridge_status_at_ = -1.0;
     bool publish_devices_ = false;
@@ -318,6 +365,10 @@ private:
 
     std::atomic<int> display_shown_{0};
     RollingStats video_intervals_{512};
+    RollingStats present_intervals_{512};
+    RollingStats frame_age_{512};
+    unsigned long long present_fail_ = 0;
+    double last_present_end_ = -1.0;
     RollingStats loop_intervals_{512};
     double last_video_shown_at_ = -1.0;
     double cadence_p50_ = 0.0;

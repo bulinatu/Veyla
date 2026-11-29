@@ -70,27 +70,117 @@ DecodeProbe g_decode_probe;
 // Cheap content signature: 64 rows x 64 columns of RGB. This is enough to
 // recognise a repeated console frame (a 30 fps game streamed at 60 fps), and
 // it costs a few microseconds instead of reading 8 MB.
-std::uint64_t SampleFrameHash(const std::uint8_t* rgba, int width, int height) {
+constexpr int kSampleSide = 64;
+constexpr int kSampleCount = kSampleSide * kSampleSide;
+
+void SampleFrameGray(const std::uint8_t* rgba, int width, int height,
+                     std::vector<std::uint8_t>& out) {
+    out.resize(kSampleCount);
     if (!rgba || width <= 0 || height <= 0) {
-        return 0;
+        std::fill(out.begin(), out.end(), 0);
+        return;
     }
-    std::uint64_t hash = 1469598103934665603ull;
-    const int rows = height < 64 ? height : 64;
-    const int step_x = (width / 64) > 1 ? (width / 64) : 1;
-    for (int row = 0; row < rows; ++row) {
-        const int y = row * height / rows;
-        const std::uint8_t* p = rgba + static_cast<std::size_t>(y) * width * 4;
-        for (int x = 0; x < width; x += step_x) {
-            const std::uint8_t* q = p + static_cast<std::size_t>(x) * 4;
-            hash ^= q[0];
-            hash *= 1099511628211ull;
-            hash ^= q[1];
-            hash *= 1099511628211ull;
-            hash ^= q[2];
-            hash *= 1099511628211ull;
+    // Ignore the outer 10%: HUD elements live there and many games animate the
+    // HUD at 60 fps while the world renders at 30. The centre is what the
+    // generator has to interpolate.
+    const int margin_x = width / 10;
+    const int margin_y = height / 10;
+    const int span_x = (std::max)(1, width - 2 * margin_x);
+    const int span_y = (std::max)(1, height - 2 * margin_y);
+    for (int y = 0; y < kSampleSide; ++y) {
+        const int sy = margin_y + y * span_y / kSampleSide;
+        const std::uint8_t* row =
+            rgba + static_cast<std::size_t>(sy) * width * 4;
+        for (int x = 0; x < kSampleSide; ++x) {
+            const int sx = margin_x + x * span_x / kSampleSide;
+            const std::uint8_t* p = row + static_cast<std::size_t>(sx) * 4;
+            out[static_cast<std::size_t>(y) * kSampleSide + x] =
+                static_cast<std::uint8_t>((77 * p[0] + 150 * p[1] + 29 * p[2]) >> 8);
         }
     }
-    return hash;
+}
+
+long long SadMilli(const std::vector<std::uint8_t>& a,
+                   const std::vector<std::uint8_t>& b, int dx, int dy) {
+    int x0 = (std::max)(0, dx);
+    int x1 = (std::min)(kSampleSide, kSampleSide + dx);
+    int y0 = (std::max)(0, dy);
+    int y1 = (std::min)(kSampleSide, kSampleSide + dy);
+    if (x1 <= x0 || y1 <= y0) {
+        return 1LL << 60;
+    }
+    long long sum = 0;
+    int count = 0;
+    for (int y = y0; y < y1; ++y) {
+        const int py = y - dy;
+        for (int x = x0; x < x1; ++x) {
+            const int px = x - dx;
+            sum += std::abs(static_cast<int>(
+                                a[static_cast<std::size_t>(y) * kSampleSide + x]) -
+                            static_cast<int>(
+                                b[static_cast<std::size_t>(py) * kSampleSide + px]));
+            ++count;
+        }
+    }
+    return count > 0 ? (sum * 1000) / count : (1LL << 60);
+}
+
+int ChangedSamples(const std::vector<std::uint8_t>& a,
+                   const std::vector<std::uint8_t>& b) {
+    int changed = 0;
+    for (int i = 0; i < kSampleCount; ++i) {
+        if (std::abs(static_cast<int>(a[static_cast<std::size_t>(i)]) -
+                     static_cast<int>(b[static_cast<std::size_t>(i)])) > 3) {
+            ++changed;
+        }
+    }
+    return changed;
+}
+
+// A 30 fps game inside a 60 fps stream repeats every second frame. Encoding
+// noise changes a few levels, so an exact hash sees 60 unique frames and the
+// pacer builds 120 fps pairs out of duplicated content. Compare a 64x64 grey
+// signature instead: identical content differs only in scattered samples,
+// while even a one-pixel pan is explained by a non-zero shift.
+bool SameContent(const std::vector<std::uint8_t>& current,
+                 const std::vector<std::uint8_t>& previous,
+                 long long& zero_out) {
+    zero_out = 0;
+    if (current.size() != kSampleCount || previous.size() != kSampleCount) {
+        return false;
+    }
+    const long long zero = SadMilli(current, previous, 0, 0);
+    zero_out = zero;
+    if (zero >= 450) {
+        return false;
+    }
+    long long best = zero;
+    int best_dx = 0;
+    int best_dy = 0;
+    for (int dy = -2; dy <= 2; ++dy) {
+        for (int dx = -2; dx <= 2; ++dx) {
+            if (dx == 0 && dy == 0) {
+                continue;
+            }
+            const long long score = SadMilli(current, previous, dx, dy);
+            if (score < best) {
+                best = score;
+                best_dx = dx;
+                best_dy = dy;
+            }
+        }
+    }
+    const bool shift_explains =
+        (best_dx != 0 || best_dy != 0) && best * 2 < zero;
+    const int changed = ChangedSamples(current, previous);
+    if (std::getenv("VEYLA_DUP_DEBUG") != nullptr) {
+        std::fprintf(stderr, "dup zero=%lld best=%lld shift=%d,%d changed=%d\n",
+                     zero, best, best_dx, best_dy, changed);
+    }
+    if (shift_explains) {
+        return false;
+    }
+    return changed * 50 < kSampleCount;
 }
 
 }  // namespace
@@ -98,6 +188,32 @@ std::uint64_t SampleFrameHash(const std::uint8_t* rgba, int width, int height) {
 
 Decoder::~Decoder() {
     Close();
+}
+
+bool Decoder::ClassifySample(const std::vector<std::uint8_t>& sample,
+                             bool& near_duplicate) {
+    near_duplicate = false;
+    if (!have_sample_) {
+        last_distinct_zero_ = 0;
+        last_was_duplicate_ = false;
+        return false;
+    }
+    long long zero = 0;
+    const bool similar = SameContent(sample, last_sample_, zero);
+    near_duplicate = similar;
+    bool duplicate = false;
+    if (near_duplicate && !last_was_duplicate_) {
+        // The repeat must be clearly closer than the last distinct pair. A
+        // slow 60 fps pan has every frame at roughly the same small distance;
+        // a 30 fps repeat is near-identical after a frame that moved.
+        duplicate = last_distinct_zero_ >= 450 ||
+                    zero * 3 < last_distinct_zero_ * 2;
+    }
+    if (!duplicate) {
+        last_distinct_zero_ = zero;
+    }
+    last_was_duplicate_ = duplicate;
+    return duplicate;
 }
 
 void Decoder::Close() {
@@ -132,6 +248,10 @@ void Decoder::Close() {
     hardware_ = false;
     need_keyframe_ = false;
     stream_index_ = -1;
+    last_sample_.clear();
+    have_sample_ = false;
+    last_distinct_zero_ = 0;
+    last_was_duplicate_ = false;
 }
 
 bool Decoder::InitCodec(const void* codec_ptr, const void* params_ptr, std::string& error) {
@@ -726,6 +846,11 @@ bool Decoder::ConvertWithVideoProcessor(const void* frame_ptr, DecodedFrame& out
         out.rgba.clear();
         out.content_hash = 0;
         out.duplicate = false;
+        out.near_duplicate = false;
+        have_sample_ = false;
+        last_sample_.clear();
+        last_distinct_zero_ = 0;
+    last_was_duplicate_ = false;
         out.gpu_view = vp_gpu_srv_[gpu_slot];
         out.gpu_shared = vp_gpu_handle_[gpu_slot];
         vp_gpu_slot_ = (gpu_slot + 1) & 1;
@@ -755,10 +880,12 @@ bool Decoder::ConvertWithVideoProcessor(const void* frame_ptr, DecodedFrame& out
                     src + static_cast<size_t>(mapped.RowPitch) * static_cast<size_t>(y), row);
     }
     immediate->Unmap(stage, 0);
-    out.content_hash = SampleFrameHash(out.rgba.data(), out_w, out_h);
-    out.duplicate = have_content_hash_ && out.content_hash == last_content_hash_;
-    last_content_hash_ = out.content_hash;
-    have_content_hash_ = true;
+    std::vector<std::uint8_t> sample;
+    SampleFrameGray(out.rgba.data(), out_w, out_h, sample);
+    out.content_hash = 0;
+    out.duplicate = ClassifySample(sample, out.near_duplicate);
+    last_sample_ = std::move(sample);
+    have_sample_ = true;
     out.width = out_w;
     out.height = out_h;
     out.pq = false;
@@ -871,10 +998,12 @@ bool Decoder::Convert(const void* frame_ptr, DecodedFrame& out) {
     sws_scale(Sws(scaler_), source->data, source->linesize, 0, source->height, dst, dst_linesize);
     out.gpu_view = nullptr;
     out.gpu_shared = nullptr;
-    out.content_hash = SampleFrameHash(out.rgba.data(), out.width, out.height);
-    out.duplicate = have_content_hash_ && out.content_hash == last_content_hash_;
-    last_content_hash_ = out.content_hash;
-    have_content_hash_ = true;
+    std::vector<std::uint8_t> sample;
+    SampleFrameGray(out.rgba.data(), out.width, out.height, sample);
+    out.content_hash = 0;
+    out.duplicate = ClassifySample(sample, out.near_duplicate);
+    last_sample_ = std::move(sample);
+    have_sample_ = true;
     width_ = out.width;
     height_ = out.height;
     ++frame_count_;

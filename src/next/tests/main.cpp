@@ -8,6 +8,7 @@
 #include "config/settings.h"
 #include "core/models.h"
 #include "diagnostics/metrics.h"
+#include "../../session/adaptive.h"
 #include "ui/theme.h"
 
 #include <chrono>
@@ -81,18 +82,18 @@ void TestSettings() {
     settings.Validate(warnings, errors);
     Expect(errors.empty(), "defaults validate");
 
-    // Production logging: diagnostic levels fall back to Info, and the shell's
-    // "warn" value must map to Warning (it used to fall back to Info).
+    // Logging is an explicit user choice; Debug/All (Trace) must survive load,
+    // and the shell's "warn" value must map to Warning.
     brp::next::AppSettings log_settings;
     brp::next::FlatMap log_flat = brp::next::SettingsToFlat(log_settings);
     log_flat["advanced.log_level"] = brp::next::FlatValue{"debug", false};
     brp::next::SettingsFromFlat(log_flat, log_settings);
-    Expect(log_settings.advanced.log_level == brp::next::LogLevel::Info,
-           "debug log level falls back to info");
+    Expect(log_settings.advanced.log_level == brp::next::LogLevel::Debug,
+           "debug log level is honoured");
     log_flat["advanced.log_level"] = brp::next::FlatValue{"trace", false};
     brp::next::SettingsFromFlat(log_flat, log_settings);
-    Expect(log_settings.advanced.log_level == brp::next::LogLevel::Info,
-           "trace log level falls back to info");
+    Expect(log_settings.advanced.log_level == brp::next::LogLevel::Trace,
+           "trace log level is honoured");
     log_flat["advanced.log_level"] = brp::next::FlatValue{"warn", false};
     brp::next::SettingsFromFlat(log_flat, log_settings);
     Expect(log_settings.advanced.log_level == brp::next::LogLevel::Warning,
@@ -126,6 +127,16 @@ void TestSettings() {
     mult_flat["ai.fg_multiplier"] = brp::next::FlatValue{"9", false};
     brp::next::SettingsFromFlat(mult_flat, mult_restored);
     Expect(mult_restored.ai.fg_multiplier == 6, "DLSS-G multiplier clamps to 6");
+    settings.ai.fg_multiplier = 0;
+    warnings.clear();
+    errors.clear();
+    settings.Validate(warnings, errors);
+    Expect(errors.empty(), "DLSS-G auto multiplier validates");
+    brp::next::FlatMap auto_flat = brp::next::SettingsToFlat(settings);
+    brp::next::AppSettings auto_restored;
+    brp::next::SettingsFromFlat(auto_flat, auto_restored);
+    Expect(auto_restored.ai.fg_multiplier == 0,
+           "DLSS-G auto multiplier round-trips");
 
     // Frame generation is paired with its own upscaler. A mixed pair is
     // dropped while loading, not handed to the engine.
@@ -378,6 +389,42 @@ void TestHost(const std::filesystem::path& root) {
     Expect(std::filesystem::exists(paths.log_file), "log file created");
 }
 
+void TestAdaptiveBuffers() {
+    using namespace brp::session;
+    std::cout << "Adaptive buffers\n";
+    Expect(ReceiveWindowBytes(10000) == 512u * 1024u,
+           "low bitrate uses the 512 KB Wi-Fi floor");
+    Expect(ReceiveWindowBytes(30000) == 600000u,
+           "30 Mbps sizes to ~160 ms");
+    Expect(ReceiveWindowBytes(75000) == 1500000u,
+           "75 Mbps sizes to ~160 ms");
+    Expect(ReceiveWindowBytes(1000000) == 4u * 1024u * 1024u,
+           "pathological bitrate caps at 4 MB");
+    Expect(ReceiveWindowBytes(0) == 512u * 1024u,
+           "unknown/zero bitrate still gets the floor");
+    const int rates[] = {10000, 30000, 50000, 75000, 100000, 200000};
+    bool monotonic = true;
+    for (int i = 1; i < 6; ++i) {
+        monotonic = monotonic &&
+                    ReceiveWindowBytes(rates[i]) >= ReceiveWindowBytes(rates[i - 1]);
+    }
+    Expect(monotonic, "window never shrinks as bitrate grows");
+    Expect(EncodedQueueFrames(60, false) == 18,
+           "60 fps keeps ~300 ms of compressed frames");
+    Expect(EncodedQueueFrames(30, false) == 9,
+           "30 fps keeps ~300 ms of compressed frames");
+    Expect(EncodedQueueFrames(120, false) == 18,
+           "120 fps follows the console's 60 fps stream cap");
+    Expect(EncodedQueueFrames(24, false) == 9,
+           "very low fps keeps the 30 fps queue");
+    Expect(EncodedQueueFrames(60, true) == 24,
+           "buffered mode adds headroom");
+    Expect(AdaptiveZeroBuffer(1) == 0,
+           "buffer 0 stays zero while the link is calm");
+    Expect(AdaptiveZeroBuffer(2) == 1,
+           "buffer 0 grows one frame after a loss/stall");
+}
+
 }  // namespace
 
 int main() {
@@ -392,6 +439,7 @@ int main() {
     TestTheme();
     TestHost(root);
     TestMetrics(root);
+    TestAdaptiveBuffers();
 
     std::error_code ec;
     std::filesystem::remove_all(root, ec);

@@ -2,6 +2,7 @@
 
 #include <chiaki/base64.h>
 #include <chiaki/common.h>
+#include <chiaki/thread.h>
 #include <chiaki/time.h>
 
 extern "C" {
@@ -37,6 +38,44 @@ void LogCallback(ChiakiLogLevel level, const char* msg, void* user) {
         default: break;
     }
     std::fprintf(stderr, "[stream:%s] %s\n", tag, msg);
+}
+
+// chiaki creates its own RTP/Takion threads with default priority. On a
+// hybrid CPU or a busy desktop, Windows can park the receive thread for tens
+// of milliseconds while the console keeps sending; the socket then overflows
+// and the session looks like packet loss even though the link is fine.
+// chiaki's affinity hook runs on the new thread, so it is the right place to
+// raise only the latency-critical workers.
+void BoostChiakiThread(ChiakiThreadName name, void* user) {
+    (void)user;
+#ifdef _WIN32
+    // Minimum priority that keeps the packet path scheduled without letting a
+    // helper thread outrank the decoder on a small CPU. The process itself is
+    // already ABOVE_NORMAL; these deltas are relative to that class.
+    const DWORD cores = ::GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    int priority = THREAD_PRIORITY_NORMAL;
+    switch (name) {
+        case CHIAKI_THREAD_NAME_TAKION:
+            // RTP receive is the one thread that must not be parked while the
+            // socket fills. Only large machines get the absolute highest
+            // class; 2-4 core systems stay above normal.
+            priority = cores >= 8 ? THREAD_PRIORITY_HIGHEST
+                                 : (cores >= 4 ? THREAD_PRIORITY_ABOVE_NORMAL
+                                               : THREAD_PRIORITY_NORMAL);
+            break;
+        case CHIAKI_THREAD_NAME_TAKION_SEND:
+        case CHIAKI_THREAD_NAME_RUDP_SEND:
+        case CHIAKI_THREAD_NAME_FEEDBACK:
+        case CHIAKI_THREAD_NAME_SESSION:
+        case CHIAKI_THREAD_NAME_CTRL:
+            priority = cores >= 4 ? THREAD_PRIORITY_ABOVE_NORMAL
+                                  : THREAD_PRIORITY_NORMAL;
+            break;
+        default:
+            break;
+    }
+    ::SetThreadPriority(::GetCurrentThread(), priority);
+#endif
 }
 
 uint32_t MapButtons(uint32_t buttons) {
@@ -114,6 +153,7 @@ bool Streaming::Start(const Profile& profile, int width, int height, int bitrate
 
     chiaki_log_init(&log_, CHIAKI_LOG_ERROR | CHIAKI_LOG_WARNING | CHIAKI_LOG_INFO, &LogCallback,
                     this);
+    chiaki_thread_set_affinity_cb(&BoostChiakiThread, nullptr);
 
     if (audio_) {
         std::string audio_error;
@@ -152,6 +192,11 @@ bool Streaming::Start(const Profile& profile, int width, int height, int bitrate
         info_.video_profile.height = static_cast<unsigned>(height);
     }
     info_.video_profile.bitrate = static_cast<unsigned>(bitrate);
+    // Scale the protocol receive window with the stream rate instead of
+    // baking in one machine's link characteristics. 160 ms covers Wi-Fi
+    // bursts and a scheduler delay; the floor keeps low-bitrate sessions
+    // robust, the cap prevents a stalled decoder from accumulating seconds.
+    info_.receive_window = ReceiveWindowBytes(bitrate);
     info_.video_profile.codec = CHIAKI_CODEC_H265;
     info_.video_profile_auto_downgrade = true;
     info_.enable_dualsense = true;
@@ -159,8 +204,18 @@ bool Streaming::Start(const Profile& profile, int width, int height, int bitrate
     info_.auto_regist = false;
     info_.packet_loss_max = 0.05;
     info_.enable_idr_on_fec_failure = true;
-    // Buffer 0 presents the newest frame, so a deep queue only adds delay.
-    max_video_queue_ = profile.frame_buffer > 0 ? 6 : 2;
+    // This queue holds compressed access units, not decoded frames. A bursty
+    // link (or a GPU hitch in the decoder/presenter) can deliver several
+    // frames before the decode thread gets a time slice; a two-frame queue
+    // dropped the oldest unit on every burst and asked the console for a new
+    // IDR. That turned a 40 ms hiccup into a one-second decoder reset.
+    //
+    // Size it by time, not by a stovepipe constant: ~300 ms of stream, with
+    // more slack when the user already asked for a frame buffer. The decode
+    // thread drains this in a few milliseconds per frame, so the extra depth
+    // only helps during a burst and does not add steady-state latency.
+    max_video_queue_ = EncodedQueueFrames(profile.fps, profile.frame_buffer > 0);
+    measured_content_fps_.store(std::clamp(profile.fps, 24, 120));
 
     std::vector<uint8_t> account(8, 0);
     size_t account_size = account.size();
@@ -221,8 +276,12 @@ bool Streaming::Start(const Profile& profile, int width, int height, int bitrate
     audio_frames_.store(0);
     buffer_target_.store(1);
     ordered_target_.store(1);
+    ordered_emergency_ = 0;
     ordered_mode_.store(false);
     buffer_drops_.store(0);
+    duplicate_drops_.store(0);
+    stats_unique_frames_.store(0);
+    unique_drop_total_.store(0);
     primed_ = false;
     last_drought_ = -100.0;
     last_recovery_ = 0.0;
@@ -239,6 +298,23 @@ bool Streaming::Start(const Profile& profile, int width, int height, int bitrate
     stats_arrival_us_.store(0);
     stats_arrival_count_.store(0);
     stats_arrival_outliers_.store(0);
+    stats_video_queue_drops_.store(0);
+    video_queue_depth_.store(0);
+    video_queue_peak_.store(0);
+    idr_requests_.store(0);
+    stats_idr_requests_.store(0);
+    stats_stale_unique_drops_.store(0);
+    stats_fresh_unique_drops_.store(0);
+    decoded_queue_peak_.store(0);
+    stats_max_dropped_age_us_.store(0);
+    stats_encode_wait_us_.store(0);
+    stats_encode_wait_count_.store(0);
+    stats_encode_wait_max_us_.store(0);
+    last_video_packet_ms_.store(0);
+    idr_pending_.store(false);
+    last_decoded_output_ms_ = 0;
+    last_idr_request_ms_ = 0;
+    idr_interval_ms_ = 500;
     have_last_decoded_ = false;
     {
         std::lock_guard<std::mutex> lock(frame_mutex_);
@@ -361,24 +437,39 @@ void Streaming::OnVideo(uint8_t* buf, size_t size, int32_t frames_lost) {
 
     // Keep this callback short: it runs on chiaki's RTP receive thread. The
     // decode (hw transfer + swscale) happens on DecodeThreadMain.
+    last_video_packet_ms_.store(::GetTickCount64(), std::memory_order_relaxed);
+    bool overflow = false;
     {
         std::lock_guard<std::mutex> lock(video_mutex_);
         if (!video_run_) {
             return;
         }
-        // Bound latency: if the decoder falls behind, drop the oldest encoded
-        // unit instead of building an ever-growing backlog. Dropping compressed
-        // data breaks the reference chain, so ask the console for a fresh IDR.
+        // Bound memory, not latency: this queue is compressed data and the
+        // decode thread drains it at ~2.4 ms/frame. Dropping a unit is a last
+        // resort for a genuinely stuck producer. Dropping compressed data
+        // breaks the reference chain, so the IDR request is raised as a flag
+        // and sent from the decode thread, never while holding this lock: the
+        // RTP thread must get back to recvfrom immediately.
         if (video_queue_.size() >= max_video_queue_) {
             video_queue_.pop_front();
             video_queue_drops_.fetch_add(1);
-            if (session_live_.load()) {
-                chiaki_session_request_idr(&session_);
-            }
+            stats_video_queue_drops_.fetch_add(1);
+            overflow = true;
         }
         EncodedUnit unit;
         unit.bytes.assign(buf, buf + size);
+        unit.enqueued_at = std::chrono::steady_clock::now();
         video_queue_.push_back(std::move(unit));
+        const int depth = static_cast<int>(video_queue_.size());
+        video_queue_depth_.store(depth, std::memory_order_relaxed);
+        int peak = video_queue_peak_.load(std::memory_order_relaxed);
+        while (depth > peak &&
+               !video_queue_peak_.compare_exchange_weak(peak, depth,
+                                                        std::memory_order_relaxed)) {
+        }
+    }
+    if (overflow) {
+        idr_pending_.store(true, std::memory_order_relaxed);
     }
     video_cv_.notify_one();
 }
@@ -390,6 +481,31 @@ void Streaming::DecodeThreadMain() {
     DWORD mmcss_index = 0;
     HANDLE mmcss = ::AvSetMmThreadCharacteristicsW(L"Games", &mmcss_index);
     ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    // IDR requests are network traffic and can block. They are raised by the
+    // RTP thread (queue overflow) or by the watchdog below, but sent here.
+    auto service_idr = [&](std::uint64_t now_ms) {
+        if (!idr_pending_.load(std::memory_order_relaxed) ||
+            now_ms - last_idr_request_ms_ < idr_interval_ms_) {
+            return;
+        }
+        // Back off while the console has not produced a frame since the last
+        // request. A broken reference sometimes takes a moment to repair;
+        // asking every 500 ms only floods the RTP path with IDR traffic.
+        if (last_idr_request_ms_ != 0 &&
+            last_decoded_output_ms_ <= last_idr_request_ms_) {
+            idr_interval_ms_ = std::min<std::uint32_t>(4000, idr_interval_ms_ * 2);
+        } else {
+            idr_interval_ms_ = 500;
+        }
+        idr_pending_.store(false, std::memory_order_relaxed);
+        last_idr_request_ms_ = now_ms;
+        if (!session_live_.load()) {
+            return;
+        }
+        chiaki_session_request_idr(&session_);
+        idr_requests_.fetch_add(1);
+        stats_idr_requests_.fetch_add(1);
+    };
     for (;;) {
         EncodedUnit unit;
         {
@@ -400,7 +516,30 @@ void Streaming::DecodeThreadMain() {
             }
             unit = std::move(video_queue_.front());
             video_queue_.pop_front();
+            video_queue_depth_.store(static_cast<int>(video_queue_.size()),
+                                     std::memory_order_relaxed);
         }
+        const std::uint64_t dequeue_ms = ::GetTickCount64();
+        if (unit.enqueued_at.time_since_epoch().count() != 0) {
+            const double wait_ms =
+                std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - unit.enqueued_at)
+                    .count();
+            // Ignore session-start/keyframe pathology; a real queue stall is
+            // reported by the stream stats and the stall classification.
+            if (wait_ms >= 0.0 && wait_ms < 5000.0) {
+                const long long wait_us =
+                    static_cast<long long>(std::llround(wait_ms * 1000.0));
+                stats_encode_wait_us_.fetch_add(wait_us);
+                stats_encode_wait_count_.fetch_add(1);
+                long long previous = stats_encode_wait_max_us_.load();
+                while (wait_us > previous &&
+                       !stats_encode_wait_max_us_.compare_exchange_weak(previous,
+                                                                         wait_us)) {
+                }
+            }
+        }
+        service_idr(dequeue_ms);
 
         const auto decode_start = std::chrono::steady_clock::now();
         if (!decoder_.Feed(unit.bytes.data(), unit.bytes.size())) {
@@ -412,6 +551,7 @@ void Streaming::DecodeThreadMain() {
 
         media::DecodedFrame frame;
         int decoded = 0;
+        int unique = 0;
         while (decoder_.Receive(frame)) {
             const auto arrived = std::chrono::steady_clock::now();
             if (have_last_decoded_) {
@@ -431,14 +571,33 @@ void Streaming::DecodeThreadMain() {
             }
             last_decoded_at_ = arrived;
             have_last_decoded_ = true;
-            frame.arrived_ms =
+            frame.decoded_ms =
                 std::chrono::duration<double, std::milli>(arrived.time_since_epoch()).count();
 
+            if (!frame.duplicate) {
+                ++unique;
+            }
             {
                 std::lock_guard<std::mutex> lock(frame_mutex_);
                 frames_.push_back(std::move(frame));
+                // 8 is the hard decoded-queue capacity. Measure after the trim:
+                // the previous code recorded the ninth push before dropping it,
+                // which read like a 9-frame buffer when the real cap is 8.
                 while (frames_.size() > 8) {
+                    if (frames_.front().duplicate || frames_.front().near_duplicate) {
+                        duplicate_drops_.fetch_add(1);
+                    } else {
+                        NoteUniqueDrop(frames_.front());
+                        buffer_drops_.fetch_add(1);
+                        unique_drop_total_.fetch_add(1);
+                    }
                     frames_.pop_front();
+                }
+                const int depth = static_cast<int>(frames_.size());
+                int peak = decoded_queue_peak_.load(std::memory_order_relaxed);
+                while (depth > peak &&
+                       !decoded_queue_peak_.compare_exchange_weak(
+                           peak, depth, std::memory_order_relaxed)) {
                 }
             }
             frame_cv_.notify_one();
@@ -460,6 +619,25 @@ void Streaming::DecodeThreadMain() {
             ++decoded;
         }
 
+        const std::uint64_t decoded_now = ::GetTickCount64();
+        if (decoded > 0) {
+            last_decoded_output_ms_ = decoded_now;
+        } else if (last_decoded_output_ms_ != 0 && session_live_.load()) {
+            // Packets are arriving but the decoder has produced nothing for a
+            // while: usually a broken reference after a dropped unit or a lost
+            // FEC block. Ask for a fresh IDR instead of waiting for the console
+            // to notice, but never storm it during a genuine network outage
+            // (no packets at all) and never more than once per 1.5 s.
+            const std::uint64_t last_packet =
+                last_video_packet_ms_.load(std::memory_order_relaxed);
+            if (decoded_now - last_decoded_output_ms_ > 400 && last_packet != 0 &&
+                decoded_now - last_packet < 250 &&
+                decoded_now - last_idr_request_ms_ > 1500) {
+                idr_pending_.store(true, std::memory_order_relaxed);
+            }
+        }
+        service_idr(::GetTickCount64());
+
         const long long decode_us = std::chrono::duration_cast<std::chrono::microseconds>(
                                         std::chrono::steady_clock::now() - decode_start)
                                         .count();
@@ -472,6 +650,7 @@ void Streaming::DecodeThreadMain() {
         if (decoded > 0) {
             frame_count_.fetch_add(decoded);
             stats_frames_.fetch_add(decoded);
+            stats_unique_frames_.fetch_add(unique);
             if (state_.load() != StreamState::Streaming) {
                 state_.store(StreamState::Streaming);
                 std::lock_guard<std::mutex> lock(mutex_);
@@ -765,8 +944,20 @@ bool Streaming::TakeNewestFrame(media::DecodedFrame& out) {
     }
     if (frames_.size() > 1) {
         const size_t dropped = frames_.size() - 1;
+        int unique = 0;
+        int duplicates = 0;
+        for (size_t i = 0; i < dropped; ++i) {
+            if (frames_[i].duplicate || frames_[i].near_duplicate) {
+                ++duplicates;
+            } else {
+                NoteUniqueDrop(frames_[i]);
+                ++unique;
+            }
+        }
         frames_.erase(frames_.begin(), frames_.begin() + dropped);
-        buffer_drops_.fetch_add(static_cast<int>(dropped));
+        buffer_drops_.fetch_add(unique);
+        duplicate_drops_.fetch_add(duplicates);
+        unique_drop_total_.fetch_add(static_cast<uint64_t>(unique));
         primed_ = false;
     }
     out = std::move(frames_.front());
@@ -801,12 +992,47 @@ bool Streaming::TakeFrameNow(media::DecodedFrame& out) {
     return true;
 }
 
+void Streaming::NoteUniqueDrop(const media::DecodedFrame& frame) {
+    const double now_ms =
+        std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    const double age_ms = now_ms - frame.decoded_ms;
+    if (age_ms < 0.0 || age_ms > 2000.0) {
+        return;
+    }
+    const double stale_threshold_ms =
+        2000.0 / static_cast<double>(
+                     std::clamp(measured_content_fps_.load(std::memory_order_relaxed),
+                                24, 120));
+    if (age_ms > stale_threshold_ms) {
+        stats_stale_unique_drops_.fetch_add(1);
+    } else {
+        stats_fresh_unique_drops_.fetch_add(1);
+    }
+    const long long age_us =
+        static_cast<long long>(std::llround(age_ms * 1000.0));
+    long long previous = stats_max_dropped_age_us_.load();
+    while (age_us > previous &&
+           !stats_max_dropped_age_us_.compare_exchange_weak(previous, age_us)) {
+    }
+}
+
 bool Streaming::TakeFrameOrdered(media::DecodedFrame& out, int max_queue) {
     std::lock_guard<std::mutex> lock(frame_mutex_);
     ordered_mode_.store(true);
     if (frames_.empty()) {
         last_queue_ = 0;
         return false;
+    }
+    // A 30 fps game in a 60 fps container leaves an identical frame between
+    // every pair. Discard those before the queue guard can count them as
+    // dropped output; they are visually free and keep a 4x pair from building
+    // a backlog. Never remove the last frame: a static scene must still have
+    // something to present.
+    while (frames_.size() > 1 && frames_.front().duplicate) {
+        frames_.pop_front();
+        duplicate_drops_.fetch_add(1);
     }
     const auto now = std::chrono::steady_clock::now();
     const double seconds =
@@ -822,18 +1048,47 @@ bool Streaming::TakeFrameOrdered(media::DecodedFrame& out, int max_queue) {
         }
         last_ordered_recovery_ = seconds;
     }
+    if (seconds - last_ordered_drop_ > 2.0 && ordered_emergency_ > 0) {
+        ordered_emergency_ = 0;
+    }
     const int limit = std::clamp(max_queue, 1, 8);
-    int allowed = std::max(limit, ordered_target_.load() + 1);
+    // A hard one-frame queue is the lowest-latency ordered mode. A single late
+    // or bursty frame gets one emergency spare; a second observed backlog gets
+    // one more instead of dropping a unique frame. The extra frames decay
+    // after 5 s without a drop.
+    int allowed = limit + (limit == 1 ? ordered_emergency_ : 0);
+    if (limit > 1) {
+        allowed = std::max(limit, ordered_target_.load() + 1);
+    }
     while (static_cast<int>(frames_.size()) > allowed) {
-        if (ordered_target_.load() < 3) {
+        // Prefer a near-identical frame over a real one. These are the frames
+        // whose duplicate classification was conservative, so the pacer would
+        // otherwise count them as visible drops.
+        const auto repeat = std::find_if(
+            frames_.begin(), frames_.end(),
+            [](const media::DecodedFrame& frame) { return frame.near_duplicate; });
+        if (repeat != frames_.end()) {
+            frames_.erase(repeat);
+            duplicate_drops_.fetch_add(1);
+            continue;
+        }
+        if (limit == 1 && ordered_emergency_ < 1) {
+            ++ordered_emergency_;
+            last_ordered_drop_ = seconds;
+            allowed = limit + ordered_emergency_;
+            continue;
+        }
+        if (limit > 1 && ordered_target_.load() < 3) {
             ordered_target_.store(ordered_target_.load() + 1);
             last_ordered_drop_ = seconds;
             last_ordered_recovery_ = seconds;
             allowed = std::max(limit, ordered_target_.load() + 1);
             continue;
         }
+        NoteUniqueDrop(frames_.front());
         frames_.pop_front();
         buffer_drops_.fetch_add(1);
+        unique_drop_total_.fetch_add(1);
         last_ordered_drop_ = seconds;
     }
     out = std::move(frames_.front());
@@ -852,7 +1107,7 @@ bool Streaming::TakeFrame(media::DecodedFrame& out, int buffer, bool paced) {
     // Adaptive ceiling: up to two frames above the setting, never above 3. A
     // bursty Wi-Fi link gets ~33 ms of slack without the user touching the
     // setting; 0 stays the explicit lowest-latency mode.
-    const int ceiling = max_buffer == 0 ? 0 : std::min(max_buffer + 2, 3);
+    const int ceiling = max_buffer == 0 ? 0 : max_buffer;
 
     if (frames_.empty()) {
         primed_ = false;
@@ -872,14 +1127,30 @@ bool Streaming::TakeFrame(media::DecodedFrame& out, int buffer, bool paced) {
         return false;
     }
 
+    // A console in a 30/48 fps mode still sends 60 fps by repeating frames.
+    // Discard a repeated frame at the head before the queue-depth guard can
+    // drop a unique frame; that guard was the source of the 3-5 visible skips
+    // per second. The previous unique frame was already shown, so this is
+    // visually free.
+    while (frames_.size() > 1 && frames_.front().duplicate) {
+        frames_.pop_front();
+        duplicate_drops_.fetch_add(1);
+    }
+
     if (paced) {
         // The presentation loop owns the cadence (see App::video_phase_): it
         // calls this only on a frame slot, so all this has to do is hand over
         // the oldest frame and keep at most one spare. Emitting the oldest
         // preserves order; any deeper queue is latency without benefit.
         while (frames_.size() > 2) {
+            if (frames_.front().duplicate || frames_.front().near_duplicate) {
+                duplicate_drops_.fetch_add(1);
+            } else {
+                NoteUniqueDrop(frames_.front());
+                buffer_drops_.fetch_add(1);
+                unique_drop_total_.fetch_add(1);
+            }
             frames_.pop_front();
-            buffer_drops_.fetch_add(1);
         }
         out = std::move(frames_.front());
         frames_.pop_front();
@@ -897,9 +1168,16 @@ bool Streaming::TakeFrame(media::DecodedFrame& out, int buffer, bool paced) {
         last_recovery_ = seconds;
     }
 
+    // "Buffer 0" means lowest steady-state latency, not "never adapt". A
+    // Wi-Fi burst or a decode hitch raises buffer_target_ via NoteLoss(); give
+    // the presenter one frame of slack while that recovery is in progress and
+    // let it decay back to zero after the calm window. This is the difference
+    // between a visible skip and a 16 ms cushion that disappears on its own.
+    const int adaptive_zero = AdaptiveZeroBuffer(buffer_target_.load());
     const int target = max_buffer == 0
-                           ? 0
-                           : std::clamp(buffer_target_.load(), 1, ceiling);
+                           ? adaptive_zero
+                           : std::max(buffer_floor_.load(),
+                                      std::clamp(buffer_target_.load(), 1, ceiling));
     const int wanted = target + 1;
     // Prime the buffer once, then present every tick. Waiting on every tick
     // would halve the frame rate whenever the producer is slightly slower than
@@ -916,16 +1194,33 @@ bool Streaming::TakeFrame(media::DecodedFrame& out, int buffer, bool paced) {
     // frame age before the AI or the presenter even sees it. Drop one per tick
     // when the queue is over target; the producer refills on the next decode.
     if (static_cast<int>(frames_.size()) > wanted) {
-        const int depth = buffer_target_.load();
-        if (depth < ceiling) {
-            // The producer arrived in a burst. Buying one frame of slack costs
-            // ~16.7 ms and avoids throwing the burst away and showing a stutter.
-            buffer_target_.store(depth + 1);
+        // Prefer discarding a repeated frame. A console in a 30/48 fps mode
+        // still sends 60 fps with duplicates; dropping the oldest unique frame
+        // caused the 3-5 visible skips a second. A duplicate is visually free.
+        // Match TakeFrameOrdered: near-identical frames are safe to discard
+        // before a unique frame, and count as duplicate drops, not fresh drops.
+        const auto duplicate = std::find_if(
+            frames_.begin(), frames_.end(),
+            [](const media::DecodedFrame& frame) {
+                return frame.duplicate || frame.near_duplicate;
+            });
+        if (duplicate != frames_.end()) {
+            frames_.erase(duplicate);
+            duplicate_drops_.fetch_add(1);
+        } else {
+            const int depth = buffer_target_.load();
+            if (depth < ceiling) {
+                // The producer arrived in a burst. Buying one frame of slack
+                // costs ~16.7 ms and avoids throwing the burst away.
+                buffer_target_.store(depth + 1);
+            }
+            last_recovery_ = seconds;
+            last_drop_ = seconds;
+            NoteUniqueDrop(frames_.front());
+            frames_.pop_front();
+            buffer_drops_.fetch_add(1);
+            unique_drop_total_.fetch_add(1);
         }
-        last_recovery_ = seconds;
-        last_drop_ = seconds;
-        frames_.pop_front();
-        buffer_drops_.fetch_add(1);
     }
 
     out = std::move(frames_.front());
@@ -940,6 +1235,12 @@ Streaming::StreamStats Streaming::ConsumeStats() {
     stats.elapsed = std::chrono::duration<double>(now - stats_started_).count();
     stats_started_ = now;
     stats.frames = stats_frames_.exchange(0);
+    stats.unique_frames = stats_unique_frames_.exchange(0);
+    if (stats.elapsed > 0.2 && stats.unique_frames > 0) {
+        const int fps = static_cast<int>(
+            std::llround(static_cast<double>(stats.unique_frames) / stats.elapsed));
+        measured_content_fps_.store(std::clamp(fps, 24, 120));
+    }
     stats.lost = stats_lost_.exchange(0);
     const int count = stats_decode_count_.exchange(0);
     const long long total_us = stats_decode_us_.exchange(0);
@@ -958,6 +1259,22 @@ Streaming::StreamStats Streaming::ConsumeStats() {
     stats.buffer = ordered_mode_.load() ? std::max(0, ordered_target_.load() - 1)
                                         : buffer_target_.load();
     stats.buffer_drops = buffer_drops_.exchange(0);
+    stats.duplicate_drops = duplicate_drops_.exchange(0);
+    stats.encoded_drops = stats_video_queue_drops_.exchange(0);
+    stats.encoded_queue = video_queue_depth_.load(std::memory_order_relaxed);
+    stats.encoded_peak = video_queue_peak_.exchange(0);
+    stats.idr_requests = stats_idr_requests_.exchange(0);
+    stats.stale_unique_drops = stats_stale_unique_drops_.exchange(0);
+    stats.fresh_unique_drops = stats_fresh_unique_drops_.exchange(0);
+    stats.decoded_queue_peak = decoded_queue_peak_.exchange(0);
+    stats.max_dropped_age_ms =
+        static_cast<double>(stats_max_dropped_age_us_.exchange(0)) / 1000.0;
+    const int wait_count = stats_encode_wait_count_.exchange(0);
+    const long long wait_us = stats_encode_wait_us_.exchange(0);
+    stats.encoded_wait_ms =
+        wait_count > 0 ? static_cast<double>(wait_us) / wait_count / 1000.0 : 0.0;
+    stats.encoded_wait_max_ms =
+        static_cast<double>(stats_encode_wait_max_us_.exchange(0)) / 1000.0;
     {
         std::lock_guard<std::mutex> lock(frame_mutex_);
         stats.queue = last_queue_;

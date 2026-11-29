@@ -67,7 +67,7 @@ struct AiSettings {
     bool temporal = false;
     bool frame_generation = false;
     AiBackend fg_backend = AiBackend::None;
-    int fg_multiplier = 2;  // DLSS-G only: 2x .. 6x
+    int fg_multiplier = 2;  // DLSS-G: 0 = auto, 2x .. 6x
     int quality = 1;  // QualityPreset index
     bool occlusion = true;
     bool adaptive = true;
@@ -224,10 +224,13 @@ struct StreamSnapshot {
     int source_width = 0;
     int source_height = 0;
     double source_fps = 0.0;
+    double source_unique_fps = 0.0;
     double bitrate_kbps = 0.0;
     double loss_percent = 0.0;
     double jitter_ms = 0.0;
     int decoder_drops = 0;
+    int encoded_drops = 0;
+    int idr_requests = 0;
     double decode_ms = 0.0;
     double decode_ms_max = 0.0;
 };

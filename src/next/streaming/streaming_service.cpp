@@ -153,10 +153,12 @@ Status StreamingService::Connect(const ConsoleSettings& console) {
     {
         char line[256] = {};
         std::snprintf(line, sizeof(line),
-                      "stream: connect %s %dx%d@%d, %d kbps, decoder %s, buffer %d",
+                      "stream: connect %s %dx%d@%d, %d kbps, window %u KB, "
+                      "decoder %s, buffer %d",
                       profile.host.c_str(), profile.width, profile.height, profile.fps,
-                      profile.bitrate_kbps, stream_options_.decoder.c_str(),
-                      profile.frame_buffer);
+                      profile.bitrate_kbps,
+                      session::ReceiveWindowBytes(profile.bitrate_kbps) / 1024,
+                      stream_options_.decoder.c_str(), profile.frame_buffer);
         LogInfo(line);
     }
     JoinConnect();
@@ -175,6 +177,12 @@ Status StreamingService::Connect(const ConsoleSettings& console) {
         session_frames_ = 0;
         session_lost_ = 0;
         session_drops_ = 0;
+        session_encoded_drops_ = 0;
+        session_idr_ = 0;
+        session_encoded_peak_ = 0;
+        session_stale_drops_ = 0;
+        session_fresh_drops_ = 0;
+        session_dq_peak_ = 0;
         session_kbps_sum_ = 0.0;
         session_fps_min_ = 0;
         session_fps_max_ = 0;
@@ -249,9 +257,12 @@ void StreamingService::Disconnect() {
             std::snprintf(
                 line, sizeof(line),
                 "stream: summary %.0fs, %lld frames, %.1f fps avg (min %d, max %d), "
-                "%lld lost (%.2f%%), %lld drops, %d stalls, %.1f Mbps avg",
+                "%lld lost (%.2f%%), %lld drops (%lld stale, %lld fresh, dqpeak %d), "
+                "%lld encdrops (peak %d), %lld idr, %d stalls, %.1f Mbps avg",
                 session_seconds_, session_frames_, avg_fps, session_fps_min_,
                 session_fps_max_, session_lost_, lost_pct, session_drops_,
+                session_stale_drops_, session_fresh_drops_, session_dq_peak_,
+                session_encoded_drops_, session_encoded_peak_, session_idr_,
                 session_stalls_.load(), avg_mbps);
             summary = line;
         }
@@ -318,12 +329,24 @@ StreamSnapshot StreamingService::Snapshot() const {
     snapshot.source_height = profile_.height;
     snapshot.bitrate_kbps = static_cast<double>(profile_.bitrate_kbps);
     // fps() is frames over total uptime, so after a stop it decays instead of
-    // reporting zero; an idle session has no source rate.
+    // reporting zero; an idle session has no source rate. While streaming use
+    // the last measured interval: a total-uptime average lags the console and
+    // made the pull clock ~2 fps slower than the actual 60 fps producer.
     snapshot.source_fps =
-        snapshot.connected ? streaming_.fps() : 0.0;
+        snapshot.connected
+            ? (stats_.elapsed > 0.5
+                   ? static_cast<double>(stats_.frames) / stats_.elapsed
+                   : streaming_.fps())
+            : 0.0;
+    snapshot.source_unique_fps =
+        snapshot.connected && stats_.elapsed > 0.0
+            ? static_cast<double>(stats_.unique_frames) / stats_.elapsed
+            : snapshot.source_fps;
     snapshot.decode_ms = stats_.decode_ms_avg;
     snapshot.decode_ms_max = stats_.decode_ms_max;
     snapshot.decoder_drops = stats_.buffer_drops;
+    snapshot.encoded_drops = stats_.encoded_drops;
+    snapshot.idr_requests = stats_.idr_requests;
     snapshot.jitter_ms = stats_.arrival_ms;
     if (stats_.frames > 0) {
         snapshot.loss_percent =
@@ -426,6 +449,12 @@ void StreamingService::Poll() {
             session_frames_ += stats.frames;
             session_lost_ += stats.lost;
             session_drops_ += stats.buffer_drops;
+            session_encoded_drops_ += stats.encoded_drops;
+            session_idr_ += stats.idr_requests;
+            session_encoded_peak_ = std::max(session_encoded_peak_, stats.encoded_peak);
+            session_stale_drops_ += stats.stale_unique_drops;
+            session_fresh_drops_ += stats.fresh_unique_drops;
+            session_dq_peak_ = std::max(session_dq_peak_, stats.decoded_queue_peak);
             session_kbps_sum_ += stats.kbps;
             if (stats.frames > 0) {
                 const int fps_i = static_cast<int>(fps + 0.5);
@@ -451,18 +480,32 @@ void StreamingService::Poll() {
                 stats.frames > 0
                     ? 100.0 * static_cast<double>(stats.lost) / stats.frames
                     : 0.0;
-            char line[320] = {};
+            char line[560] = {};
             std::snprintf(
                 line, sizeof(line),
                 "stream: %.1f fps, lost %d (%.2f%%), decode %.1f/%.1f ms, queue %d, "
-                "buffer %d, drops %d, arrival %.1f ms, outliers %d, %.0f kbps",
+                "buffer %d, drops %d stale %d fresh %d maxage %.1f, dqpeak %d, "
+                "encq %d encdrops %d idr %d, encwait %.1f/%.1f ms, arrival %.1f ms, "
+                "outliers %d, %.0f kbps",
                 fps, stats.lost, lost_pct, stats.decode_ms_avg, stats.decode_ms_max,
-                stats.queue, stats.buffer, stats.buffer_drops, stats.arrival_ms,
+                stats.queue, stats.buffer, stats.buffer_drops,
+                stats.stale_unique_drops, stats.fresh_unique_drops,
+                stats.max_dropped_age_ms, stats.decoded_queue_peak,
+                stats.encoded_queue, stats.encoded_drops, stats.idr_requests,
+                stats.encoded_wait_ms, stats.encoded_wait_max_ms, stats.arrival_ms,
                 stats.arrival_outliers, stats.kbps);
             LogDebug(line);
         }
-        if (stats.lost > 0) {
+        if (stats.lost > 0 || stats.encoded_drops > 0) {
             streaming_.NoteLoss();
+        }
+        if (stats.encoded_drops > 0 &&
+            now - last_warn_ > std::chrono::seconds(5)) {
+            last_warn_ = now;
+            LogWarning("stream: encoded queue overflow (" +
+                       std::to_string(stats.encoded_drops) + " units, peak " +
+                       std::to_string(stats.encoded_peak) + ", " +
+                       std::to_string(stats.idr_requests) + " IDR)");
         }
         // Outliers are normal on Wi-Fi and the buffer absorbs them; warning on
         // every burst made the log look broken while the picture was fine. Warn
@@ -505,16 +548,44 @@ void StreamingService::Poll() {
             stall_count_ = 0;
         }
         const bool degraded =
-            stats.lost > 0 || stats.buffer_drops > 0 || stats.decode_ms_max > 40.0 ||
+            stats.lost > 0 || stats.buffer_drops > 0 || stats.encoded_drops > 0 ||
+            stats.decode_ms_max > 40.0 ||
             (stats.elapsed > 0.5 && fps < stream_options_.fps * 0.75);
         if (degraded && now - last_warn_ > std::chrono::seconds(5)) {
             last_warn_ = now;
-            char warning[260] = {};
+            const char* cause = "ok";
+            if (fps < 24.0) {
+                if (stats.encoded_drops > 0 || stats.idr_requests > 0) {
+                    cause = "decoder reset/IDR";
+                } else if (stats.decode_ms_max > 40.0) {
+                    cause = "decoder overload";
+                } else if (stats.encoded_queue == 0 && stats.encoded_wait_ms < 2.0 &&
+                           stats.kbps <
+                               static_cast<double>(stream_options_.bitrate_kbps) * 0.2) {
+                    cause = "network starvation";
+                } else if (stats.fresh_unique_drops > 0) {
+                    cause = "fresh presentation drops";
+                } else if (stats.stale_unique_drops > 0) {
+                    cause = "stale presentation drops";
+                } else {
+                    cause = "source/encoder stall";
+                }
+            } else if (stats.fresh_unique_drops > 0) {
+                cause = "fresh presentation drops";
+            } else if (stats.stale_unique_drops > 0) {
+                cause = "stale presentation drops";
+            } else if (stats.buffer_drops > 0) {
+                cause = "presentation drops";
+            } else if (stats.decode_ms_max > 40.0) {
+                cause = "decode spike";
+            }
+            char warning[320] = {};
             std::snprintf(warning, sizeof(warning),
-                          "stream: degraded second (%.1f fps, lost %d, drops %d, "
-                          "decode %.1f ms, %.0f kbps)",
-                          fps, stats.lost, stats.buffer_drops, stats.decode_ms_max,
-                          stats.kbps);
+                          "stream: degraded second [%s] (%.1f fps, lost %d, drops %d "
+                          "dup %d, encdrops %d idr %d, decode %.1f ms, %.0f kbps)",
+                          cause, fps, stats.lost, stats.buffer_drops,
+                          stats.duplicate_drops, stats.encoded_drops,
+                          stats.idr_requests, stats.decode_ms_max, stats.kbps);
             LogWarning(warning);
         }
     }

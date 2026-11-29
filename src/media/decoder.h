@@ -11,10 +11,16 @@ struct DecodedFrame {
     int width = 0;
     int height = 0;
     bool pq = false;             // source transfer is PQ (HDR10)
-    double arrived_ms = 0.0;     // steady_clock, when the video packet arrived
+    // steady_clock, when the decoder produced this frame. Packet arrival is
+    // tracked separately by the encoded queue (encwait); this is not packet age.
+    double decoded_ms = 0.0;
     std::vector<uint8_t> rgba;  // tightly packed RGBA
-    std::uint64_t content_hash = 0;  // sampled hash of rgba, 0 when GPU-only
+    std::uint64_t content_hash = 0;  // legacy; duplicate uses a grey signature
     bool duplicate = false;          // same sampled content as the previous frame
+    // Near-identical to the previous frame even when it was not classified as
+    // a full repeat (for example the first frame of a slow 60 fps run). The
+    // stream may discard these first when a queue backlog needs trimming.
+    bool near_duplicate = false;
     // When set, the picture already exists as an RGBA texture on the shared
     // device and rgba is empty. The view is owned by the decoder's ring and
     // stays valid across frames.
@@ -99,6 +105,8 @@ private:
     bool InitCodec(const void* codec, const void* params, std::string& error);
     bool Drain(DecodedFrame& frame);
     bool Convert(const void* frame, DecodedFrame& out);
+    bool ClassifySample(const std::vector<std::uint8_t>& sample,
+                        bool& near_duplicate);
     void ReleaseVideoProcessor();
     bool ConvertWithVideoProcessor(const void* frame_ptr, DecodedFrame& out);
 
@@ -125,8 +133,18 @@ private:
     void* external_device_ = nullptr;   // borrowed ID3D11Device*
     void* external_context_ = nullptr;  // borrowed ID3D11DeviceContext*
     std::atomic<bool> cpu_pixels_{true};
-    std::uint64_t last_content_hash_ = 0;
-    bool have_content_hash_ = false;
+    // 64x64 grey signature of the previous CPU frame. Comparing the samples
+    // lets a 30 fps game inside a 60 fps Remote Play container be recognised
+    // even when re-encoding changes the pixels by a few levels, which an exact
+    // hash cannot do.
+    std::vector<std::uint8_t> last_sample_;
+    bool have_sample_ = false;
+    // Difference between the last two distinct frames. A repeated frame is
+    // only marked when it is much closer to its predecessor than normal
+    // motion; a run of similar frames (slow 60 fps) stays unique and cannot
+    // freeze the picture.
+    long long last_distinct_zero_ = 0;
+    bool last_was_duplicate_ = false;
     int vp_in_w_ = 0;
     int vp_in_h_ = 0;
     int vp_out_w_ = 0;

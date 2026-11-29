@@ -62,6 +62,8 @@ public:
     void SetExternalDevice(void* device, void* context) {
         streaming_.SetExternalDevice(device, context);
     }
+    void SetBufferFloor(int floor) { streaming_.SetBufferFloor(floor); }
+    std::uint64_t UniqueDrops() const { return streaming_.UniqueDrops(); }
     void SetCpuPixels(bool cpu) { streaming_.SetCpuPixels(cpu); }
     bool SharedDecodeDevice() const { return streaming_.shared_device(); }
     void SetMotionEnabled(bool enabled);
@@ -105,6 +107,12 @@ private:
     long long session_frames_ = 0;
     long long session_lost_ = 0;
     long long session_drops_ = 0;
+    long long session_encoded_drops_ = 0;
+    long long session_idr_ = 0;
+    int session_encoded_peak_ = 0;
+    long long session_stale_drops_ = 0;
+    long long session_fresh_drops_ = 0;
+    int session_dq_peak_ = 0;
     double session_kbps_sum_ = 0.0;
     int session_fps_min_ = 0;
     int session_fps_max_ = 0;

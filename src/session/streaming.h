@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -17,6 +18,7 @@
 #include "audio/audio_engine.h"
 #include "media/decoder.h"
 #include "platform/gamepad.h"
+#include "session/adaptive.h"
 #include "session/profile.h"
 
 namespace brp::session {
@@ -68,8 +70,12 @@ public:
     // the frame generator so it wakes on a frame instead of polling.
     bool WaitForFrame(int timeout_ms);
     int buffer_target() const { return buffer_target_.load(); }
+    void SetBufferFloor(int floor) {
+        buffer_floor_.store(std::clamp(floor, 1, 3));
+    }
     int queue_depth();
     int buffer_drops() const { return buffer_drops_.load(); }
+    std::uint64_t UniqueDrops() const { return unique_drop_total_.load(); }
     int video_queue_drops() const { return video_queue_drops_.load(); }
 
     struct StreamStats {
@@ -81,6 +87,26 @@ public:
         int queue = 0;
         int buffer = 0;
         int buffer_drops = 0;
+        int duplicate_drops = 0;
+        // Compressed access units dropped because the decode thread fell
+        // behind a burst. These are not RTP loss: the console delivered them,
+        // the client ran out of encoded queue and had to ask for an IDR.
+        int encoded_drops = 0;
+        int encoded_queue = 0;
+        int encoded_peak = 0;
+        int idr_requests = 0;
+        // Decoded-queue drops split by age. A stale frame is deliberately
+        // discarded after a burst; a fresh unique frame is a real pacing miss.
+        int stale_unique_drops = 0;
+        int fresh_unique_drops = 0;
+        int decoded_queue_peak = 0;
+        double max_dropped_age_ms = 0.0;
+        // Time an access unit spent between the RTP callback and the decoder
+        // waking up. Large values prove the "deep queue" is hiding a decoder
+        // stall; near-zero values prove the depth is idle resilience.
+        double encoded_wait_ms = 0.0;
+        double encoded_wait_max_ms = 0.0;
+        int unique_frames = 0;
         // Interval between decoded frames: this is the source cadence the
         // presentation grid has to follow. `arrival_outliers` counts frames
         // that arrived more than ~3.5 ms off the nominal 16.7 ms.
@@ -142,6 +168,7 @@ private:
     void OnEvent(ChiakiEvent* event);
     void OnAudio(uint8_t* buf, size_t size);
     void OnHaptics(uint8_t* buf, size_t size);
+    void NoteUniqueDrop(const media::DecodedFrame& frame);
 
     // Compressed access units are copied off chiaki's receive thread and
     // decoded here. Hardware-to-system transfer plus swscale costs several
@@ -168,11 +195,17 @@ private:
 
     std::mutex frame_mutex_;
     std::condition_variable frame_cv_;
+    // Decoded frames. Hard capacity is 8 in DecodeThreadMain; the presentation
+    // policy trims to 2 (1 + emergency) long before that. Two different
+    // budgets, not two different queues.
     std::deque<media::DecodedFrame> frames_;
 
     // Decode pipeline: encoded units in, decoded frames out.
     struct EncodedUnit {
         std::vector<uint8_t> bytes;
+        // High-resolution enqueue time. GetTickCount64's ~10-16 ms granularity
+        // made the encwait average/max look like timer noise.
+        std::chrono::steady_clock::time_point enqueued_at{};
     };
     std::thread decode_thread_;
     std::mutex video_mutex_;
@@ -182,17 +215,46 @@ private:
     // 100 ms backlog at 60 fps, fine for a primed buffer, too much for the
     // zero-buffer path where the point is to present the newest frame.
     std::size_t max_video_queue_ = 6;
+    // Measured unique content rate for the stale/fresh drop classifier. The
+    // console often runs a 30 fps game inside a 60 fps stream, so profile.fps
+    // is not the source rate; ConsumeStats updates this from unique frames.
+    std::atomic<int> measured_content_fps_{60};
     bool video_run_ = false;
     std::atomic<bool> session_live_{false};
     std::atomic<int> video_queue_drops_{0};
+    std::atomic<int> stats_video_queue_drops_{0};
+    std::atomic<int> video_queue_depth_{0};
+    std::atomic<int> video_queue_peak_{0};
+    std::atomic<int> idr_requests_{0};
+    std::atomic<int> stats_idr_requests_{0};
+    std::atomic<int> stats_stale_unique_drops_{0};
+    std::atomic<int> stats_fresh_unique_drops_{0};
+    std::atomic<int> decoded_queue_peak_{0};
+    std::atomic<long long> stats_max_dropped_age_us_{0};
+    std::atomic<long long> stats_encode_wait_us_{0};
+    std::atomic<int> stats_encode_wait_count_{0};
+    std::atomic<long long> stats_encode_wait_max_us_{0};
+    std::atomic<std::uint64_t> last_video_packet_ms_{0};
+    std::atomic<bool> idr_pending_{false};
+    // Decode-thread only: last time a frame actually came out of the decoder.
+    std::uint64_t last_decoded_output_ms_ = 0;
+    std::uint64_t last_idr_request_ms_ = 0;
+    // Decode-thread only. Doubles while the console has not answered an IDR
+    // request yet, resets on the next decoded frame.
+    std::uint32_t idr_interval_ms_ = 500;
 
     // adaptive jitter buffer
     std::atomic<int> buffer_target_{1};
+    std::atomic<int> buffer_floor_{1};
     // Frame buffer 0 (ordered mode): stays at 0 on a clean link and only adds
     // frames when a burst would otherwise force a drop.
     std::atomic<int> ordered_target_{1};
+    int ordered_emergency_ = 0;
     std::atomic<bool> ordered_mode_{false};
     std::atomic<int> buffer_drops_{0};
+    std::atomic<int> duplicate_drops_{0};
+    std::atomic<int> stats_unique_frames_{0};
+    std::atomic<std::uint64_t> unique_drop_total_{0};
     bool primed_ = false;
     int last_queue_ = 0;
     double last_drought_ = -100.0;

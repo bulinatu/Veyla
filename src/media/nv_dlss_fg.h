@@ -29,6 +29,7 @@ public:
     struct Frame {
         HANDLE shared = nullptr;
         bool generated = false;
+        int set = 0;
     };
 
     NvDlssFg();
@@ -43,7 +44,8 @@ public:
     // the second Init fails with OutOfDate.
     bool Start(ID3D11Device* device, const std::wstring& feature_dir, int width,
                int height, int multiplier, std::string& detail,
-               ID3D12Device* shared_device12 = nullptr);
+               ID3D12Device* shared_device12 = nullptr,
+               bool official_only = false);
     void Stop();
 
     // Uploads RGBA, evaluates the feature and waits for the GPU. Frames() is
@@ -54,6 +56,11 @@ public:
                        std::string& detail);
     bool ProcessTexture(ID3D12Resource* color, int width, int height, bool reset,
                         std::string& detail);
+
+    // Development-only output capture. Samples the centre of every real and
+    // generated frame into PPM files plus a JSONL index so the interpolation
+    // order and quality can be checked without a screen recorder.
+    void StartCapture(int frames, const std::string& directory);
 
     // Global screen-space motion in pixels (current minus previous). Video has
     // no engine motion vectors; a global estimate still lets the generator
@@ -76,6 +83,8 @@ public:
     int actual_generated() const { return generated_; }
     int effective_multiplier() const { return generated_ + 1; }
     int max_multiplier() const { return static_cast<int>(max_generated_) + 1; }
+    int next_output_set() const { return output_set_; }
+    int last_output_set() const { return last_set_; }
     bool available() const { return feature_ != nullptr; }
     bool HasOpticalFlow() const { return of_ != nullptr; }
     const std::string& status() const { return status_; }
@@ -91,8 +100,10 @@ private:
     bool Evaluate(bool reset, std::string& detail);
     bool Submit(std::string& detail);
     bool Wait(std::string& detail);
+    void CaptureFrames(int set, std::uint64_t frame_id);
 
     bool ready_ = false;
+    bool official_only_ = false;
     int width_ = 0;
     int height_ = 0;
     int multiplier_ = 2;
@@ -136,10 +147,15 @@ private:
     float motion_y_ = 0.0f;
     bool interpolation_ok_ = true;
     ID3D12Resource* motion_source_ = nullptr;
-    Microsoft::WRL::ComPtr<ID3D12Resource> real_;
-    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> generated_tex_;
-    std::vector<HANDLE> generated_handles_;
-    HANDLE real_handle_ = nullptr;
+    // Two output sets let the shell process the next real pair while the
+    // previous one is still queued for presentation.
+    static constexpr int kOutputSets = 3;
+    Microsoft::WRL::ComPtr<ID3D12Resource> real_[kOutputSets];
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> generated_tex_[kOutputSets];
+    std::vector<HANDLE> generated_handles_[kOutputSets];
+    HANDLE real_handle_[kOutputSets] = {};
+    int output_set_ = 0;
+    int last_set_ = 0;
 
     void* feature_ = nullptr;
     void* parameters_ = nullptr;
@@ -153,6 +169,11 @@ private:
     bool of_failed_ = false;
     ID3D12Resource* eval_input_ = nullptr;
     std::unique_ptr<NvOf> of_;
+
+    int capture_remaining_ = 0;
+    int capture_index_ = 0;
+    std::string capture_dir_;
+    Microsoft::WRL::ComPtr<ID3D12Resource> capture_readback_;
 };
 
 }  // namespace brp::media

@@ -128,8 +128,9 @@ void AppSettings::Validate(std::vector<std::string>& warnings,
         ai.sr_model != "fsr3") {
         errors.push_back("ai.sr_model must be auto, dlss, fsr4 or fsr3");
     }
-    if (ai.fg_multiplier < 2 || ai.fg_multiplier > 6) {
-        errors.push_back("ai.fg_multiplier must be 2..6");
+    if (ai.fg_multiplier != 0 &&
+        (ai.fg_multiplier < 2 || ai.fg_multiplier > 6)) {
+        errors.push_back("ai.fg_multiplier must be 0 (auto) or 2..6");
     }
     if (overlay.opacity < 0.1f || overlay.opacity > 1.0f) {
         errors.push_back("overlay.opacity must be 0.1..1.0");
@@ -368,8 +369,14 @@ void SettingsFromFlat(const FlatMap& f, AppSettings& s) {
     s.ai.frame_generation =
         FlatJson::GetBool(f, "ai.frame_generation", s.ai.frame_generation);
     s.ai.fg_backend = ReadBackend(f, "ai.fg_backend", s.ai.fg_backend);
-    s.ai.fg_multiplier =
-        ClampInt(FlatJson::GetInt(f, "ai.fg_multiplier", s.ai.fg_multiplier), 2, 6);
+    {
+        const int multiplier =
+            FlatJson::GetInt(f, "ai.fg_multiplier", s.ai.fg_multiplier);
+        // 0 means Auto. Older builds only wrote 2..6; anything else is a
+        // corrupt value and falls back to the safest 2x.
+        s.ai.fg_multiplier =
+            multiplier == 0 ? 0 : ClampInt(multiplier, 2, 6);
+    }
     // Frame generation is paired with its own upscaler. A stale or hand-edited
     // file cannot make the engine run DLSS-G on FSR SR (or the other way
     // round): the generator is dropped and the picture stays on SR.
@@ -473,12 +480,9 @@ void SettingsFromFlat(const FlatMap& f, AppSettings& s) {
     s.advanced.debug_log =
         FlatJson::GetBool(f, "advanced.debug_log", s.advanced.debug_log);
     s.advanced.log_level = ReadLogLevel(f, "advanced.log_level", s.advanced.log_level);
-    // Production builds keep Info: the per-second stream/Wi-Fi diagnostics are
-    // development tools and must not cost a frame or fill the disk. Error/Warn
-    // are honoured; Debug/Trace fall back to Info.
-    if (s.advanced.log_level < LogLevel::Info) {
-        s.advanced.log_level = LogLevel::Info;
-    }
+    // Info is the default, but Debug/All (Trace) are an explicit user choice:
+    // they add Wi-Fi, ping, drop and timing probes and may cost a frame, so the
+    // UI warns about them instead of silently clamping the selection away.
     s.advanced.prefer_gpu_present = FlatJson::GetBool(
         f, "advanced.prefer_gpu_present", s.advanced.prefer_gpu_present);
 }

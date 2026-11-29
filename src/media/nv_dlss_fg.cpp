@@ -1,4 +1,5 @@
 #include "media/nv_dlss_fg.h"
+#include "media/fg_proxy.h"
 #include "media/ngx_state.h"
 
 #include <algorithm>
@@ -7,6 +8,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <vector>
 
 #include <nvsdk_ngx.h>
 
@@ -40,6 +43,13 @@ std::wstring NgxCoreDirectory() {
         return path;
     }
     return {};
+}
+
+void NVSDK_CONV NgxLogCallback(const char* message,
+                                NVSDK_NGX_Logging_Level level,
+                                NVSDK_NGX_Feature) {
+    std::fprintf(stderr, "[ngx:%d] %s\n", static_cast<int>(level),
+                 message != nullptr ? message : "");
 }
 
 using InitFn = NVSDK_NGX_Result(NVSDK_CONV*)(unsigned long long, const wchar_t*,
@@ -77,9 +87,33 @@ NvDlssFg::~NvDlssFg() {
     Stop();
 }
 
+void NvDlssFg::StartCapture(int frames, const std::string& directory) {
+    capture_remaining_ = std::max(0, frames);
+    capture_index_ = 0;
+    capture_dir_ = directory;
+    if (capture_remaining_ <= 0 || capture_dir_.empty()) {
+        return;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(capture_dir_, ec);
+    if (ec) {
+        capture_remaining_ = 0;
+        return;
+    }
+    for (const auto& entry : std::filesystem::directory_iterator(capture_dir_, ec)) {
+        if (ec) {
+            break;
+        }
+        const std::string name = entry.path().filename().string();
+        if (name.rfind("fg-", 0) == 0 || name == "capture.jsonl") {
+            std::filesystem::remove(entry.path(), ec);
+        }
+    }
+}
+
 bool NvDlssFg::Start(ID3D11Device* device, const std::wstring& feature_dir, int width,
                      int height, int multiplier, std::string& detail,
-                     ID3D12Device* shared_device12) {
+                     ID3D12Device* shared_device12, bool official_only) {
     Stop();
     if (!device || width <= 0 || height <= 0) {
         detail = "DLSS-G needs a device and a frame size";
@@ -89,7 +123,8 @@ bool NvDlssFg::Start(ID3D11Device* device, const std::wstring& feature_dir, int 
     shared_device12_ = shared_device12;
     width_ = width;
     height_ = height;
-    multiplier_ = std::clamp(multiplier, 2, 6);
+    official_only_ = official_only;
+    multiplier_ = official_only ? 2 : std::clamp(multiplier, 2, 6);
     requested_multiplier_ = multiplier_;
     const std::filesystem::path dir(feature_dir);
     const std::wstring core_dir = NgxCoreDirectory();
@@ -118,6 +153,15 @@ bool NvDlssFg::Start(ID3D11Device* device, const std::wstring& feature_dir, int 
         ::AddDllDirectory(core_dir.c_str());
     }
     std::wstring core_path = core_dir + L"\\_nvngx.dll";
+    if (DlssgProxyLoaded() && !core_dir.empty()) {
+        // The SM86 proxy is designed around the game-facing NGX loader. Load
+        // it after the proxy so its load triggers the backend handshake,
+        // instead of bypassing it with _nvngx.dll.
+        const std::wstring loader = core_dir + L"\\nvngx.dll";
+        if (::GetFileAttributesW(loader.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            core_path = loader;
+        }
+    }
     if (core_dir.empty() ||
         ::GetFileAttributesW(core_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
         core_path = dir.wstring() + L"\\_nvngx.dll";
@@ -266,6 +310,11 @@ bool NvDlssFg::EnsureCore(std::string& detail) {
     const wchar_t* paths[1] = {feature_dir_.c_str()};
     common.PathListInfo.Path = paths;
     common.PathListInfo.Length = 1;
+    if (std::getenv("VEYLA_NGX_LOG") != nullptr) {
+        common.LoggingInfo.LoggingCallback = &NgxLogCallback;
+        common.LoggingInfo.MinimumLoggingLevel = NVSDK_NGX_LOGGING_LEVEL_VERBOSE;
+        common.LoggingInfo.DisableOtherLoggingSinks = false;
+    }
     const std::wstring app_dir = ExeDirectory();
     NVSDK_NGX_Result result = NVSDK_NGX_Result_Fail;
     const bool already_initialized = NgxInitialized();
@@ -410,16 +459,18 @@ bool NvDlssFg::CreateResources(std::string& detail) {
         return SUCCEEDED(device12_->CreateSharedHandle(tex.Get(), nullptr, GENERIC_ALL,
                                                        nullptr, &handle));
     };
-    if (!output(real_, real_handle_)) {
-        detail = "DLSS-G real output failed";
-        return false;
-    }
-    generated_tex_.resize(max_generated_);
-    generated_handles_.resize(max_generated_, nullptr);
-    for (int i = 0; i < max_generated_; ++i) {
-        if (!output(generated_tex_[i], generated_handles_[i])) {
-            detail = "DLSS-G generated output failed";
+    for (int set = 0; set < kOutputSets; ++set) {
+        if (!output(real_[set], real_handle_[set])) {
+            detail = "DLSS-G real output failed";
             return false;
+        }
+        generated_tex_[set].resize(max_generated_);
+        generated_handles_[set].resize(max_generated_, nullptr);
+        for (int i = 0; i < max_generated_; ++i) {
+            if (!output(generated_tex_[set][i], generated_handles_[set][i])) {
+                detail = "DLSS-G generated output failed";
+                return false;
+            }
         }
     }
     return ClearGuides(detail);
@@ -492,6 +543,11 @@ bool NvDlssFg::CreateFeature(std::string& detail) {
     params->Set("DLSSG.MustCallEval", 1u);
     params->Set("DLSSG.NumFrames", 1);
     params->Set("DLSSG.MultiFrameCount", static_cast<unsigned>(generated_));
+    // Tell 310.9 which resource slots this offscreen path really provides.
+    // The validator rejects a feature whose UIAlpha / distortion / no-warp
+    // slots are neither present nor declared "never provided".
+    params->Set("DLSSG.ResourceAlwaysProvidedFlags", 0x30Fu);
+    params->Set("DLSSG.ResourceNeverProvidedFlags", 0x4F0u);
     // Undocumented but required for the offscreen (recording) path: without
     // these two the feature is created and evaluated but writes no pixels.
     params->Set("Enable.OFA", 1u);
@@ -644,6 +700,10 @@ bool NvDlssFg::ProcessTexture(ID3D12Resource* color, int width, int height, bool
 }
 
 bool NvDlssFg::Evaluate(bool reset, std::string& detail) {
+    const int set = output_set_;
+    auto& real_out = real_[set];
+    auto& gen_tex = generated_tex_[set];
+    auto& gen_handles = generated_handles_[set];
     D3D12_RESOURCE_BARRIER barriers[8]{};
     UINT count = 0;
     auto add = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES before,
@@ -655,9 +715,9 @@ bool NvDlssFg::Evaluate(bool reset, std::string& detail) {
         b.Transition.StateBefore = before;
         b.Transition.StateAfter = after;
     };
-    add(real_.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    add(real_out.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     for (int i = 0; i < generated_; ++i) {
-        add(generated_tex_[i].Get(), D3D12_RESOURCE_STATE_COMMON,
+        add(gen_tex[i].Get(), D3D12_RESOURCE_STATE_COMMON,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     }
     add(eval_input_, D3D12_RESOURCE_STATE_COMMON,
@@ -700,9 +760,23 @@ bool NvDlssFg::Evaluate(bool reset, std::string& detail) {
                 reinterpret_cast<void*>(static_cast<uintptr_t>(++frame_id_)));
     params->Set("DLSSG.HUDLess", eval_input_);
     params->Set("DLSSG.Backbuffer", eval_input_);
+    params->Set("DLSSG.BackbufferSubrectBaseX", 0u);
+    params->Set("DLSSG.BackbufferSubrectBaseY", 0u);
+    params->Set("DLSSG.BackbufferSubrectWidth", static_cast<unsigned>(width_));
+    params->Set("DLSSG.BackbufferSubrectHeight", static_cast<unsigned>(height_));
+    params->Set("DLSSG.InputBackbufferSubrectBaseX", 0u);
+    params->Set("DLSSG.InputBackbufferSubrectBaseY", 0u);
+    params->Set("DLSSG.InputBackbufferSubrectWidth", static_cast<unsigned>(width_));
+    params->Set("DLSSG.InputBackbufferSubrectHeight", static_cast<unsigned>(height_));
+    params->Set("DLSSG.ResourceAlwaysProvidedFlags", 0x30Fu);
+    params->Set("DLSSG.ResourceNeverProvidedFlags", 0x4F0u);
     params->Set("DLSSG.MVecs", motion_source_ ? motion_source_ : motion_.Get());
     params->Set("DLSSG.Depth", depth_.Get());
-    params->Set("DLSSG.OutputReal", real_.Get());
+    params->Set("DLSSG.OutputReal", real_out.Get());
+    params->Set("DLSSG.OutputRealSubrectBaseX", 0u);
+    params->Set("DLSSG.OutputRealSubrectBaseY", 0u);
+    params->Set("DLSSG.OutputRealSubrectWidth", static_cast<unsigned>(width_));
+    params->Set("DLSSG.OutputRealSubrectHeight", static_cast<unsigned>(height_));
     // A reset has no previous frame, so the runtime must see count/index 1
     // even when the multiplier is 4x-6x. Driving it with the pair's count
     // poisons the history (the next intervals come back out of phase).
@@ -719,6 +793,7 @@ bool NvDlssFg::Evaluate(bool reset, std::string& detail) {
     params->Set("DLSSG.CameraPinholeOffsetX", 0.0f);
     params->Set("DLSSG.CameraPinholeOffsetY", 0.0f);
     params->Set("DLSSG.UI", static_cast<ID3D12Resource*>(nullptr));
+    params->Set("DLSSG.UIAlpha", static_cast<ID3D12Resource*>(nullptr));
     params->Set("DLSSG.MvecDilated", 0u);
     // The shell repeats the real frame when the estimate is unreliable; the
     // flag also asks the runtime not to warp a generated frame if one is used.
@@ -760,11 +835,34 @@ bool NvDlssFg::Evaluate(bool reset, std::string& detail) {
     params->Set("DLSSG.CameraFwdZ", 1.0f);
     params->Set("DLSSG.JitterOffsetX", 0.0f);
     params->Set("DLSSG.JitterOffsetY", 0.0f);
+    // 310.9 validates the camera matrices even when the caller supplies
+    // screen-space motion. Identity means "no camera transform"; OFA still
+    // estimates the field, and without these pointers Evaluate returns
+    // MissingInput before a single kernel runs.
+    static const float kIdentityMatrix[16] = {
+        1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f,
+        0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f};
+    params->Set("DLSSG.ClipToPrevClip",
+                static_cast<void*>(const_cast<float*>(kIdentityMatrix)));
+    params->Set("DLSSG.PrevClipToClip",
+                static_cast<void*>(const_cast<float*>(kIdentityMatrix)));
+    params->Set("DLSSG.CameraViewToClip",
+                static_cast<void*>(const_cast<float*>(kIdentityMatrix)));
+    params->Set("DLSSG.ClipToCameraView",
+                static_cast<void*>(const_cast<float*>(kIdentityMatrix)));
+    params->Set("DLSSG.ClipToLensClip",
+                static_cast<void*>(const_cast<float*>(kIdentityMatrix)));
     params->Set(NVSDK_NGX_Parameter_Width, static_cast<unsigned>(width_));
     params->Set(NVSDK_NGX_Parameter_Height, static_cast<unsigned>(height_));
 
     for (int i = 0; i < evaluate_count; ++i) {
-        params->Set("DLSSG.OutputInterpolated", generated_tex_[i].Get());
+        params->Set("DLSSG.OutputInterpolated", gen_tex[i].Get());
+        params->Set("DLSSG.OutputInterpolatedSubrectBaseX", 0u);
+        params->Set("DLSSG.OutputInterpolatedSubrectBaseY", 0u);
+        params->Set("DLSSG.OutputInterpolatedSubrectWidth",
+                    static_cast<unsigned>(width_));
+        params->Set("DLSSG.OutputInterpolatedSubrectHeight",
+                    static_cast<unsigned>(height_));
         params->Set("DLSSG.MultiFrameIndex", static_cast<unsigned>(i + 1));
         const NVSDK_NGX_Result result =
             api_->evaluate(list_.Get(), static_cast<NVSDK_NGX_Handle*>(feature_), params,
@@ -788,7 +886,7 @@ bool NvDlssFg::Evaluate(bool reset, std::string& detail) {
     list_->ResourceBarrier(count, barriers);
     D3D12_RESOURCE_BARRIER copy_barriers[4]{};
     copy_barriers[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    copy_barriers[0].Transition.pResource = real_.Get();
+    copy_barriers[0].Transition.pResource = real_out.Get();
     copy_barriers[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
     copy_barriers[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
     copy_barriers[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
@@ -798,7 +896,7 @@ bool NvDlssFg::Evaluate(bool reset, std::string& detail) {
     copy_barriers[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
     copy_barriers[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
     list_->ResourceBarrier(2, copy_barriers);
-    list_->CopyResource(real_.Get(), eval_input_);
+    list_->CopyResource(real_out.Get(), eval_input_);
     copy_barriers[2] = copy_barriers[0];
     copy_barriers[2].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
     copy_barriers[2].Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
@@ -810,14 +908,178 @@ bool NvDlssFg::Evaluate(bool reset, std::string& detail) {
         return false;
     }
     frames_.clear();
-    frames_.push_back({real_handle_, false});
+    last_set_ = set;
+    frames_.push_back({real_handle_[set], false, set});
     if (!reset) {
         for (int i = 0; i < generated_; ++i) {
-            frames_.push_back({generated_handles_[i], true});
+            frames_.push_back({gen_handles[i], true, set});
         }
     }
+    if (capture_remaining_ > 0) {
+        CaptureFrames(set, frame_id_);
+    }
+    output_set_ = (set + 1) % kOutputSets;
     status_ = "generating";
     return true;
+}
+
+void NvDlssFg::CaptureFrames(int set, std::uint64_t frame_id) {
+    if (capture_remaining_ <= 0 || capture_dir_.empty() || !device12_ ||
+        !allocator_ || !list_ || !queue_ || !fence_ || !fence_event_) {
+        return;
+    }
+    const int cw = std::min(320, width_);
+    const int ch = std::min(180, height_);
+    if (cw <= 0 || ch <= 0) {
+        return;
+    }
+    struct Output {
+        ID3D12Resource* resource = nullptr;
+        int generated = 0;
+        int slot = 0;
+    };
+    std::vector<Output> outputs;
+    outputs.reserve(static_cast<std::size_t>(generated_) + 1);
+    // Presentation order: the generated frames come first, the real frame last.
+    for (int i = 1; i <= generated_; ++i) {
+        outputs.push_back({generated_tex_[set][static_cast<std::size_t>(i - 1)].Get(),
+                           i, i});
+    }
+    outputs.push_back({real_[set].Get(), 0, 0});
+    const int take = std::min(static_cast<int>(outputs.size()), capture_remaining_);
+    if (take <= 0) {
+        capture_remaining_ = 0;
+        return;
+    }
+    const UINT pitch = (static_cast<UINT>(cw) * 4u + 255u) & ~255u;
+    const UINT64 image_bytes = static_cast<UINT64>(pitch) * static_cast<UINT>(ch);
+    const UINT64 aligned = (image_bytes + 511u) & ~511u;
+    const UINT64 total = aligned * static_cast<UINT64>(take);
+    D3D12_RESOURCE_DESC have =
+        capture_readback_ ? capture_readback_->GetDesc() : D3D12_RESOURCE_DESC{};
+    if (!capture_readback_ || have.Width < total) {
+        capture_readback_.Reset();
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = total;
+        desc.Height = 1;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 1;
+        desc.Format = DXGI_FORMAT_UNKNOWN;
+        desc.SampleDesc.Count = 1;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(device12_->CreateCommittedResource(
+                &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
+                nullptr, IID_PPV_ARGS(&capture_readback_)))) {
+            capture_remaining_ = 0;
+            return;
+        }
+    }
+    if (FAILED(allocator_->Reset()) || FAILED(list_->Reset(allocator_.Get(), nullptr))) {
+        return;
+    }
+    D3D12_RESOURCE_BARRIER barriers[8]{};
+    UINT barrier_count = 0;
+    for (int i = 0; i < take; ++i) {
+        ID3D12Resource* resource = outputs[static_cast<std::size_t>(i)].resource;
+        if (!resource) {
+            continue;
+        }
+        D3D12_RESOURCE_BARRIER& barrier = barriers[barrier_count++];
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition.pResource = resource;
+        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    }
+    if (barrier_count) {
+        list_->ResourceBarrier(barrier_count, barriers);
+    }
+    const int left = (width_ - cw) / 2;
+    const int top = (height_ - ch) / 2;
+    for (int i = 0; i < take; ++i) {
+        D3D12_RESOURCE_BARRIER& barrier = barriers[i];
+        if (!barrier.Transition.pResource) {
+            continue;
+        }
+        D3D12_TEXTURE_COPY_LOCATION src{};
+        src.pResource = barrier.Transition.pResource;
+        src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        src.SubresourceIndex = 0;
+        D3D12_TEXTURE_COPY_LOCATION dst{};
+        dst.pResource = capture_readback_.Get();
+        dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dst.PlacedFootprint.Offset = aligned * static_cast<UINT64>(i);
+        dst.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        dst.PlacedFootprint.Footprint.Width = static_cast<UINT>(cw);
+        dst.PlacedFootprint.Footprint.Height = static_cast<UINT>(ch);
+        dst.PlacedFootprint.Footprint.Depth = 1;
+        dst.PlacedFootprint.Footprint.RowPitch = pitch;
+        D3D12_BOX box{static_cast<UINT>(left), static_cast<UINT>(top), 0,
+                      static_cast<UINT>(left + cw), static_cast<UINT>(top + ch), 1};
+        list_->CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+    }
+    for (UINT i = 0; i < barrier_count; ++i) {
+        std::swap(barriers[i].Transition.StateBefore,
+                  barriers[i].Transition.StateAfter);
+    }
+    if (barrier_count) {
+        list_->ResourceBarrier(barrier_count, barriers);
+    }
+    std::string detail;
+    if (!Submit(detail) || !Wait(detail)) {
+        capture_remaining_ = 0;
+        return;
+    }
+    D3D12_RANGE range{0, static_cast<SIZE_T>(total)};
+    void* mapped = nullptr;
+    if (FAILED(capture_readback_->Map(0, &range, &mapped)) || !mapped) {
+        capture_remaining_ = 0;
+        return;
+    }
+    std::ofstream meta(capture_dir_ + "/capture.jsonl", std::ios::app);
+    std::vector<unsigned char> row(static_cast<std::size_t>(cw) * 3u);
+    for (int i = 0; i < take; ++i) {
+        const Output& out = outputs[static_cast<std::size_t>(i)];
+        char name[64] = {};
+        if (out.generated > 0) {
+            std::snprintf(name, sizeof(name), "fg-%04d-g%d.ppm", capture_index_,
+                          out.generated);
+        } else {
+            std::snprintf(name, sizeof(name), "fg-%04d-r.ppm", capture_index_);
+        }
+        const std::string path = capture_dir_ + "/" + name;
+        std::ofstream file(path, std::ios::binary);
+        if (file) {
+            file << "P6\n" << cw << " " << ch << "\n255\n";
+            const auto* base = static_cast<const unsigned char*>(mapped) +
+                               static_cast<std::size_t>(aligned) * i;
+            for (int y = 0; y < ch; ++y) {
+                const unsigned char* in = base + static_cast<std::size_t>(pitch) * y;
+                for (int x = 0; x < cw; ++x) {
+                    row[static_cast<std::size_t>(x) * 3u + 0] = in[x * 4 + 0];
+                    row[static_cast<std::size_t>(x) * 3u + 1] = in[x * 4 + 1];
+                    row[static_cast<std::size_t>(x) * 3u + 2] = in[x * 4 + 2];
+                }
+                file.write(reinterpret_cast<const char*>(row.data()),
+                           static_cast<std::streamsize>(row.size()));
+            }
+        }
+        if (meta) {
+            meta << "{\"seq\":" << capture_index_ << ",\"frame_id\":" << frame_id
+                 << ",\"generated\":" << out.generated
+                 << ",\"slot\":" << out.slot << ",\"set\":" << set
+                 << ",\"process_ms\":" << last_ms_ << "}\n";
+        }
+        ++capture_index_;
+        --capture_remaining_;
+        if (capture_remaining_ <= 0) {
+            break;
+        }
+    }
+    capture_readback_->Unmap(0, nullptr);
 }
 
 bool NvDlssFg::Submit(std::string& detail) {
@@ -867,19 +1129,22 @@ void NvDlssFg::Stop() {
         ::CloseHandle(feature_event_);
         feature_event_ = nullptr;
     }
-    for (HANDLE& handle : generated_handles_) {
-        if (handle) {
-            ::CloseHandle(handle);
-            handle = nullptr;
+    for (int set = 0; set < kOutputSets; ++set) {
+        for (HANDLE& handle : generated_handles_[set]) {
+            if (handle) {
+                ::CloseHandle(handle);
+                handle = nullptr;
+            }
         }
+        if (real_handle_[set]) {
+            ::CloseHandle(real_handle_[set]);
+            real_handle_[set] = nullptr;
+        }
+        generated_handles_[set].clear();
+        generated_tex_[set].clear();
+        real_[set].Reset();
     }
-    if (real_handle_) {
-        ::CloseHandle(real_handle_);
-        real_handle_ = nullptr;
-    }
-    generated_handles_.clear();
-    generated_tex_.clear();
-    real_.Reset();
+    output_set_ = 0;
     motion_of_.Reset();
     motion_source_ = nullptr;
     shared_inputs_.clear();
@@ -894,6 +1159,9 @@ void NvDlssFg::Stop() {
     input_ready_ = false;
     submitted_ = 0;
     parameters_ = nullptr;
+    capture_remaining_ = 0;
+    capture_index_ = 0;
+    capture_readback_.Reset();
 }
 
 }  // namespace brp::media

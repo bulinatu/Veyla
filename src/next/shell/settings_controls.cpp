@@ -227,7 +227,7 @@ float SettingsControls::Video(float x, float y, float width) {
     return y + 44.0f;
 }
 float SettingsControls::SuperResolution(float x, float y, float width) {
-    const bool sr_available = system_.dlss_sr;
+    const bool sr_available = system_.dlss_sr || system_.fsr_sr;
     if (widgets_.Toggle(Next(), Row(x, y, width), L"Super resolution",
                         settings_.ai.super_resolution, sr_available)) {
         Touch();
@@ -266,11 +266,16 @@ float SettingsControls::SuperResolution(float x, float y, float width) {
     }
     y += kRow + kGap;
 
-    widgets_.Label(Row(x, y, width),
-                   sr_available ? L"Backend: DLSS Super Resolution (NGX)"
-                                : L"Backend: not installed (no nvngx_dlss.dll)",
-                   sr_available ? widgets_.Tokens().success : widgets_.Tokens().text_faint,
-                   12.0f, DWRITE_FONT_WEIGHT_MEDIUM);
+    const bool sr_family_fsr = settings_.ai.SrWantsFsr(system_.gpu.nvidia);
+    widgets_.Label(
+        Row(x, y, width),
+        sr_available
+            ? (sr_family_fsr ? L"Backend: AMD FSR upscaling"
+                             : L"Backend: DLSS Super Resolution (NGX)")
+            : (system_.fsr_sr ? L"Backend: FSR installed; DLSS missing"
+                              : L"Backend: not installed"),
+        sr_available ? widgets_.Tokens().success : widgets_.Tokens().text_faint,
+        12.0f, DWRITE_FONT_WEIGHT_MEDIUM);
     y += kRow + kGap + 2.0f;
 
     if (settings_.ai.super_resolution && settings_.ai.sr_quality < 5) {
@@ -307,9 +312,7 @@ float SettingsControls::FrameGeneration(float x, float y, float width) {
     // picked, so a mixed pair can never be selected here.
     const bool sr_fsr = settings_.ai.SrWantsFsr(system_.gpu.nvidia);
     const bool dlss_fg_available = !sr_fsr && system_.dlss_fg;
-    // FSR-G is not wired in this build yet; the entry is disabled rather than
-    // hidden so the pairing stays visible.
-    const bool fsr_fg_available = false;
+    const bool fsr_fg_available = sr_fsr && system_.fsr_fg;
     std::vector<AiBackend> backends = {AiBackend::DlssFg, AiBackend::FsrFg};
     std::vector<std::wstring> labels = {L"DLSS-G (NVIDIA)", L"FSR-G (AMD)"};
     std::vector<bool> item_enabled = {dlss_fg_available, fsr_fg_available};
@@ -353,12 +356,19 @@ float SettingsControls::FrameGeneration(float x, float y, float width) {
                 Touch();
             }
             y += kRow + kGap;
+        } else if (settings_.ai.fg_backend == AiBackend::FsrFg) {
+            widgets_.Label(Row(x, y, width),
+                           L"FSR-G: 2x only, in-process with FSR upscaling", 
+                           widgets_.Tokens().text_faint, 12.0f,
+                           DWRITE_FONT_WEIGHT_MEDIUM);
+            y += kRow + kGap;
         }
     } else {
         widgets_.Label(Row(x, y, width),
                        sr_fsr
-                           ? L"FG blocked with FSR SR: DLSS-G needs DLSS SR, and "
-                             L"FSR-G is not wired in this build yet"
+                           ? (system_.fsr_fg
+                                  ? L"FG unavailable: enable FSR upscaling first"
+                                  : L"FG unavailable: FSR-G runtime is missing")
                            : (system_.nr_worker
                                   ? L"FG unavailable: nvngx_dlssg.dll is missing"
                                   : L"FG unavailable: the NVIDIA worker is not installed"),

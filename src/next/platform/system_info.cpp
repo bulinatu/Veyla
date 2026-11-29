@@ -201,11 +201,21 @@ SystemInfo ProbeSystem() {
             info.nr_dir = (abs_ec ? candidate : absolute).wstring();
             info.nr_worker = true;
             info.dlss_fg = std::filesystem::exists(candidate / "nvngx_dlssg.dll", ec);
-            // Native multi-frame generation (3x-6x) is a Blackwell capability
-            // in NVIDIA's DLSS 4.5 runtime. The old SM86 proxy is not required
-            // for the in-process path.
-            info.dlss_fg_multi =
+            // Blackwell gets MFG from the signed driver runtime. Turing,
+            // Ampere and Ada get the same 3x-6x ceiling from the bundled
+            // DLSSG-SM86 proxy, which the engine maps before NGX starts.
+            const bool rtx20_plus =
+                info.gpu.nvidia &&
+                info.gpu.name.find("RTX") != std::string::npos;
+            const bool rtx50 =
                 info.gpu.name.find("RTX 50") != std::string::npos;
+            const bool mfg_files =
+                std::filesystem::exists(candidate / "fg" / "winmm.dll", ec) &&
+                std::filesystem::exists(candidate / "fg" / "dlssg_sm86" /
+                                            "runtime" / "nvngx_dlssg.dll",
+                                        ec);
+            info.dlss_fg_multi =
+                info.dlss_fg && rtx20_plus && (rtx50 || mfg_files);
             break;
         }
     }

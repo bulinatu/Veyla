@@ -18,9 +18,18 @@ struct WifiInfo {
     int rx_rate_kbps = 0;
     int tx_rate_kbps = 0;
     int channel = 0;
+    // Actual traffic since the previous probe, from the NDIS interface
+    // counters. This is what separates a dead Wi-Fi link (rx collapses) from a
+    // client-side decode stall (rx stays high while video fps collapses).
+    double rx_mbps = 0.0;
+    double tx_mbps = 0.0;
+    unsigned long long rx_errors = 0;
+    unsigned long long tx_errors = 0;
+    unsigned long long rx_discards = 0;
+    unsigned long long tx_discards = 0;
     // Diagnostics when the WLAN API cannot report the association.
     std::string error;
-    std::string source;  // wlanapi / ifentry
+    std::string source;  // wlanapi / netsh / ifentry
 };
 
 WifiInfo ProbeWifi();

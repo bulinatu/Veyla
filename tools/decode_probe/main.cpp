@@ -27,10 +27,18 @@ int main(int argc, char** argv) {
 
     brp::media::DecodedFrame frame;
     int frames = 0;
+    int duplicates = 0;
+    int near_duplicates = 0;
     unsigned long long hash = 1469598103934665603ull;
     const auto start = std::chrono::steady_clock::now();
     while (decoder.Next(frame, error)) {
         ++frames;
+        if (frame.duplicate) {
+            ++duplicates;
+        }
+        if (frame.near_duplicate) {
+            ++near_duplicates;
+        }
         // FNV-1a over every decoded byte, so a slice split that drops or
         // duplicates rows shows up even when the timing looks right.
         for (unsigned char byte : frame.rgba) {
@@ -43,6 +51,8 @@ int main(int argc, char** argv) {
             .count();
 
     std::printf("frames    %d\n", frames);
+    std::printf("duplicates %d\n", duplicates);
+    std::printf("near       %d\n", near_duplicates);
     std::printf("hash      %016llx\n", hash);
     if (frames > 0) {
         std::printf("total     %.1f ms   (%.2f ms/frame, %.0f fps)\n", ms, ms / frames,
