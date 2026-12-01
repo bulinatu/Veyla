@@ -21,9 +21,9 @@
 
 ---
 
-> **3.0.0 beta 1 is out:** FSR upscaling, a pure Direct3D 12 Watch surface and
-> native in-process DLSS-G. [Download the beta](https://github.com/bulinatu/Veyla/releases/tag/v3.0.0-beta1).
-> The previous stable build remains [2.7.2](https://github.com/bulinatu/Veyla/releases/tag/v2.7.2).
+> **3.0.0 beta 20 is out:** 15 complete themes, 41 semantic color roles, a full
+> custom theme editor, FSR and a unified installer. [Download the beta](https://github.com/bulinatu/Veyla/releases/tag/v3.0.0-beta20).
+> The latest stable build remains [2.7.10](https://github.com/bulinatu/Veyla/releases/tag/v2.7.10).
 
 ---
 
@@ -36,13 +36,40 @@ optional AI stages run on the GPU so they do not get in the way.
 
 You pair once, pick a preset, and press **Connect & Play**.
 
+## Beta vs stable
+
+The latest beta is the active pre-release line. The stable build remains the
+conservative choice if you want the older standalone package.
+
+| Capability | **3.0.0 beta 20** (pre-release) | **2.7.10** (latest stable) |
+|---|---|---|
+| Distribution | Unified per-user setup: install, update, repair and uninstall | Standalone ZIP + update executable |
+| Update safety | RSA-signed setup, manifest/hash verification, rollback and active-stream guard | In-app update flow with standalone update package |
+| Themes | 15 complete built-in themes, 41 semantic color roles, custom editor, HEX/RGB/alpha, live preview, import/export | Dark aurora theme only |
+| Theme persistence | Custom themes saved and migrated; legacy `ui.palette` mapping | Not available |
+| UI | Light and dark themes, compact 5-column theme cards, smooth inertial scrolling | Legacy dark shell |
+| Upscaling | DLSS SR and AMD FSR 4.1.2 / 3.1.6 | DLSS SR only |
+| Frame generation | DLSS-G 2x clean path; 3x–6x with optional user-supplied SM86 proxy; FSR-G | DLSS-G 2x–6x legacy path |
+| Neural Rendering | Optional external runtime; not bundled; UI reports unavailable until installed | Optional external runtime |
+| AI pipeline | Disposable per-session AI worker with fallback and worker diagnostics | Existing enhancement path |
+| Transport | Adaptive receive window/queue and frame-buffer adaptation | Fixed transport/queue |
+| Diagnostics | Stream and AI-worker metrics, queue depth, drops, IDR and worker latency | Basic live stream diagnostics |
+| System tuning | Optional reversible Windows power optimization | Optimize preset |
+| Corresponding source | Published source archive with SHA-256 sidecar | Source repository only |
+
+> Beta features may still have known limitations. Read the
+> [beta release notes](docs/48-release-notes-3.0.0.md) and
+> [known limitations](docs/KNOWN_LIMITATIONS.md) before installing.
+
 ## What you get
 
 **Picture**
 - 1080p60 by default, with a frame buffer of 0 - the lowest-latency path.
 - DLSS Super Resolution on RTX, or AMD FSR 4.1.2 / 3.1.6 on Radeon, to clean up and upscale the stream.
-- Native DLSS Frame Generation on DX12: 2x on RTX 40, the driver's multi-frame
-  count on RTX 50, plus a neural renderer for motion smoothing.
+- Native DLSS Frame Generation on DX12: 2x on RTX 40; higher multipliers
+  require the optional user-supplied SM86 proxy. FSR-G is available with FSR.
+- Optional Neural Rendering through a separately installed runtime. It is not
+  bundled, and the UI reports it unavailable until the runtime is present.
 - Works with 30 fps games too: they stay 60 on the wire and frame generation
   keeps the motion smooth.
 
@@ -54,24 +81,33 @@ You pair once, pick a preset, and press **Connect & Play**.
 
 **Quality of life**
 - One window with Home, Stream, Video, Audio, Controller and Overlay pages.
+- 15 built-in themes and 41 semantic color roles, with a custom theme editor,
+  live preview, import/export and persistence.
 - Settings save instantly - no Apply button, no restart.
-- Built-in update check: new versions install themselves from GitHub Releases.
-- Live diagnostics: latency, frame age, present lag, drops, codec, bitrate.
+- Unified installer/updater with repair, uninstall, transactional updates and
+  rollback.
+- Live diagnostics: latency, frame age, present lag, drops, codec, bitrate and
+  AI-worker timing.
 
 ## Install
 
-1. Download **`Veyla-2.6.0-standalone.zip`** from
-   [Releases](../../releases).
-2. Extract it anywhere - no installer, no background service.
-3. Run `veyla.exe`. If Windows asks about network access, allow it for
-   `veyla-engine.exe`.
+1. Download **`Veyla-3.0.0-beta20-setup.exe`** and its `.sig` from
+   [Releases](../../releases/tag/v3.0.0-beta20). The stable 2.7.10 standalone
+   build remains available from its own release for users who prefer it.
+2. Run the setup. The default per-user location is
+   `%LOCALAPPDATA%\Programs\Veyla`; administrator rights are not required.
+3. Choose Start Menu and/or Desktop shortcuts. Veyla can launch when setup
+   finishes.
 4. On the PS5, enable **Settings > System > Remote Play > Enable Remote Play**.
 5. In Veyla, press **Connect & Play** and enter the code shown on the console.
 
+The beta setup is signed with the Veyla release RSA key for the update path.
+It is **not Authenticode-signed**, so Windows SmartScreen may warn.
+
 ### First-time setup (2.7.0 and later)
 
-With no console paired, a **Set up your PS5** chip appears under the logo. It
-opens **Settings > Pairing**:
+With no console paired, a **Set up your PS5** chip appears on Home, above the
+Navigation Dock. It opens **Settings > Pairing**:
 
 1. Press **Discover** - your console appears with its name and address.
 2. Press **Use**, then enter the 8-digit PIN shown by
@@ -92,16 +128,20 @@ project name, so existing pairings keep working).
 ## Requirements
 
 - Windows 10 or 11, 64-bit.
-- A PS5 on the same LAN as the PC (wired is best).
+- A PS5 on the same LAN as the PC (wired is best). PS4 video is not supported.
 - Optional: an NVIDIA RTX GPU for DLSS Super Resolution and Frame Generation.
   Without one, streaming and upscaling still work.
+- Optional: AMD FSR / FSR-G requires a supported AMD path.
+- Optional: Neural Rendering and DLSS-G above 2x require user-supplied runtimes
+  that are not redistributed with Veyla.
 
 ## Updates
 
 Veyla checks [Releases](../../releases) at launch. When a newer version exists,
 the home screen offers the download. The signed setup verifies itself, applies
 the update transactionally and reopens Veyla when you choose. You can also
-update from **Advanced > Updates**.
+update from **Settings > Updates**. Beta builds are published as pre-releases;
+the stable channel remains on 2.7.10.
 
 ## Build from source
 
@@ -144,7 +184,22 @@ publish source or a build tree that contains them.
   PS4 Remote Play is H.264. Discovery, pairing and input are already in place.
 - Remote Play is capped at 1080p by the console; 1440p and 4K in Veyla are a
   client-side upscale, not a stream resolution.
-- HDR is not implemented.
+- **Neural Rendering runtime is not bundled.** It is user-supplied; the UI
+  reports it unavailable until installed. DLSS-G above 2x also needs the
+  optional SM86 proxy.
+- **FSR SR** is probe-validated; AMD end-to-end hardware validation is still
+  outstanding. **Optical Flow** remains blocked on the known NVIDIA driver
+  `32.0.16.2124` issue; the global-motion fallback is used.
+- **Authenticode signing is pending.** The setup and payload use the Veyla RSA
+  update signature, but are `NotSigned` to Windows; SmartScreen may warn.
+- Known beta issues include toast overlap with the Navigation Dock, a built-in
+  theme-card hit-testing question at the initial scroll position, two audio
+  underruns observed in the short AI-on test, and a Start Menu shortcut
+  parent-directory edge case.
+- 150%/200% text scales are not exposed; the UI offers 90/100/110/125%.
+- HDR output and advanced display modes are not part of the validated beta
+  path. See [`docs/KNOWN_LIMITATIONS.md`](docs/KNOWN_LIMITATIONS.md) and the
+  [beta release notes](docs/48-release-notes-3.0.0.md).
 
 ## Roadmap
 
@@ -156,7 +211,6 @@ Not promises, just the direction - roughly in order:
   screen: sticks, triggers and buttons live, with position, scale and opacity
   settings and a separate always-on-top window you can add in OBS. Off by
   default, opened from the in-game control centre.
-- **Themes** - beyond the dark aurora: a light theme and a custom accent colour.
 - **Adaptive bitrate** - raise and lower from packet loss instead of a fixed
   number you have to tune yourself.
 - **Haptics tuning** - rumble intensity and adaptive-trigger strength sliders.
