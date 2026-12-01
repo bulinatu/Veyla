@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include "media/cpu_frame_pool.h"
 #include "media/nv_dlssnr.h"
 
 #include <atomic>
@@ -62,8 +63,10 @@ public:
     }
 
     // Moves the frame into the one-slot queue; the newest frame wins. Moving
-    // avoids a second 8 MB copy on the presentation thread.
-    void Submit(std::vector<std::uint8_t> rgba, int width, int height);
+    // avoids a second 8 MB copy on the presentation thread. If the vector came
+    // from a CpuFramePool, the job returns it when the worker finishes.
+    void Submit(std::vector<std::uint8_t> rgba, int width, int height,
+                std::shared_ptr<brp::media::CpuFramePool> pool = {});
 
     // Positions/fits the worker's window over the app client. Returns true when
     // the worker window is visible and therefore covers the app's picture.
@@ -92,6 +95,46 @@ private:
         std::vector<std::uint8_t> rgba;
         int width = 0;
         int height = 0;
+        std::shared_ptr<brp::media::CpuFramePool> pool;
+
+        Job() = default;
+        Job(const Job&) = delete;
+        Job& operator=(const Job&) = delete;
+        Job(Job&& other) noexcept
+            : rgba(std::move(other.rgba)),
+              width(other.width),
+              height(other.height),
+              pool(std::move(other.pool)) {
+            if (pool) {
+                pool->BeginAsync();
+            }
+        }
+        Job& operator=(Job&& other) noexcept {
+            if (this == &other) {
+                return *this;
+            }
+            Release();
+            rgba = std::move(other.rgba);
+            width = other.width;
+            height = other.height;
+            pool = std::move(other.pool);
+            if (pool) {
+                pool->BeginAsync();
+            }
+            return *this;
+        }
+        ~Job() { Release(); }
+
+        void Release() {
+            if (!pool) {
+                return;
+            }
+            if (!rgba.empty()) {
+                pool->Give(std::move(rgba));
+            }
+            pool->EndAsync();
+            pool.reset();
+        }
     };
 
     void WorkerMain();
@@ -123,6 +166,9 @@ private:
     bool proxy_runtime_ = false;
     int width_ = 0;
     int height_ = 0;
+    // Reused worker-side output vector for non-present mode; the worker is the
+    // only thread that touches it.
+    std::vector<std::uint8_t> ignored_output_;
 
     HWND worker_window_ = nullptr;
     bool visible_ = false;

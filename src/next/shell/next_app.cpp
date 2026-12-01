@@ -9,6 +9,8 @@
 #include "media/fg_proxy.h"
 #include "media/nv_dlss_fg.h"
 #include "media/nv_dlssnr.h"
+#include "media/nr_async.h"
+#include "media/ngx_state.h"
 #include "media/nv_reflex.h"
 #include "media/pipeline.h"
 #include "media/rgba_scale.h"
@@ -21,6 +23,7 @@
 #include <commdlg.h>
 #include <d3d11.h>
 #include <d3d11_4.h>
+#include <dxgi1_4.h>
 #include <iphlpapi.h>
 #include <icmpapi.h>
 #include <netioapi.h>
@@ -28,12 +31,14 @@
 #include <mmsystem.h>
 #include <shellapi.h>
 #include <avrt.h>
+#include <psapi.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <ctime>
 #include <cwchar>
 #include <filesystem>
@@ -52,6 +57,113 @@ constexpr float kSidebar = 224.0f;
 constexpr float kSidebarCollapsed = 68.0f;
 constexpr float kPad = 28.0f;
 NextApp* g_hook_app = nullptr;
+
+// Process-local VRAM, via the same DXGI accounting Windows exposes to Task
+// Manager. LOCAL is dedicated VRAM; NON_LOCAL is the shared-memory segment.
+// The two are logged separately because a WDDM counter can grow in one segment
+// while the other stays flat.
+struct VideoMemoryUsage {
+    unsigned long long local = 0;
+    unsigned long long non_local = 0;
+};
+
+VideoMemoryUsage ProcessVideoMemoryUsage(ID3D11Device* device) {
+    VideoMemoryUsage usage;
+    if (!device) {
+        return usage;
+    }
+    Microsoft::WRL::ComPtr<IDXGIDevice> dxgi;
+    if (FAILED(device->QueryInterface(IID_PPV_ARGS(&dxgi)))) {
+        return usage;
+    }
+    Microsoft::WRL::ComPtr<IDXGIAdapter> adapter;
+    if (FAILED(dxgi->GetAdapter(&adapter))) {
+        return usage;
+    }
+    Microsoft::WRL::ComPtr<IDXGIAdapter3> adapter3;
+    if (FAILED(adapter.As(&adapter3))) {
+        return usage;
+    }
+    DXGI_QUERY_VIDEO_MEMORY_INFO local{};
+    DXGI_QUERY_VIDEO_MEMORY_INFO non_local{};
+    if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+                                                  &local))) {
+        usage.local = local.CurrentUsage;
+    }
+    if (SUCCEEDED(adapter3->QueryVideoMemoryInfo(
+            0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &non_local))) {
+        usage.non_local = non_local.CurrentUsage;
+    }
+    return usage;
+}
+
+void LogVideoMemory(const char* tag, ID3D11Device* device) {
+    const VideoMemoryUsage usage = ProcessVideoMemoryUsage(device);
+    LogPrintf(LogLevel::Info, "gpu-mem: %s local %llu MB non-local %llu MB", tag,
+              usage.local / (1024ull * 1024ull),
+              usage.non_local / (1024ull * 1024ull));
+}
+
+// DXGI's documented process-wide video-memory trim. Safe only once all
+// features/resources that still need residency have been retired.
+void TrimVideoMemory(ID3D11Device* device) {
+    if (!device) {
+        return;
+    }
+    Microsoft::WRL::ComPtr<IDXGIDevice3> dxgi;
+    if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dxgi)))) {
+        dxgi->Trim();
+    }
+}
+
+// Diagnostic A/B switch for the NGX feature lifetime. Reuse is the default:
+// the driver's feature allocations are not returned to DXGI between sessions,
+// so recreating SR/FG on every reconnect is the suspected growth path.
+bool NgxReuseEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("VEYLA_NGX_REUSE");
+        return value == nullptr || value[0] == '\0' || std::atoi(value) != 0;
+    }();
+    return enabled;
+}
+
+// Diagnostic-only: skip every AI stage to attribute remaining GPU residency
+// growth to the decode/session path rather than NGX. Never persisted and never
+// used for a user-facing mode.
+bool AiStagesDisabled() {
+    static const bool disabled = [] {
+        const char* value = std::getenv("VEYLA_AI_OFF");
+        return value != nullptr && value[0] != '\0' && std::atoi(value) != 0;
+    }();
+    return disabled;
+}
+
+// The AI worker is the production path for the DLSS stack. The in-process
+// path remains the fallback when the worker cannot start or dies mid-session.
+bool AiWorkerRequested() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("VEYLA_AI_WORKER");
+        return value == nullptr || value[0] == '\0' || std::atoi(value) != 0;
+    }();
+    return enabled;
+}
+
+bool AiWorkerPrefetchRequested() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("BRP_AI_PREFETCH");
+        return value == nullptr || value[0] == '\0' || std::atoi(value) != 0;
+    }();
+    return enabled;
+}
+
+// Diagnostic-only isolation of the DLSS-G feature from DLSS SR. NR stays on.
+bool FrameGenerationDisabledForDiag() {
+    static const bool disabled = [] {
+        const char* value = std::getenv("VEYLA_NGX_NO_FG");
+        return value != nullptr && value[0] != '\0' && std::atoi(value) != 0;
+    }();
+    return disabled;
+}
 
 // Consoles stream one of a few fixed rates. Quantising the measured rate
 // stops a 58-59.5 fps measurement from slowly shortening the output clock and
@@ -293,6 +405,13 @@ double SecondsNow() {
     return std::chrono::duration<double>(Clock::now() - start).count();
 }
 
+// Same steady_clock epoch as DecodedFrame::decoded_ms/source_ms.
+double SteadyNowMs() {
+    return std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
 void DrawNavIcon(brp::ui::Renderer& renderer, Page page, float cx, float cy,
                  const Color& color) {
     const auto c = ToD2D(color);
@@ -386,8 +505,10 @@ NextApp::NextApp(bool engine_mode, unsigned short bridge_port)
 }
 
 NextApp::~NextApp() {
+    StopAiWorker();
     StopNr();
     StopDlssFg();
+    StopDlssFgDx12();
     StopFsrFg();
     if (fg_timer_) {
         ::CloseHandle(fg_timer_);
@@ -502,13 +623,35 @@ int NextApp::Run() {
     } else {
         window_->Show();
     }
-    if (settings_.general.check_updates) {
+    if (settings_.general.check_updates &&
+        std::getenv("VEYLA_NO_UPDATE") == nullptr) {
         const std::string repo = settings_.general.update_repo.empty()
                                      ? std::string("bulinatu/Veyla")
                                      : settings_.general.update_repo;
         update_.Check(repo, settings_.general.update_channel == 1, AppVersion());
     }
+    HANDLE parent_watch = nullptr;
+    if (engine_mode_) {
+        if (const char* parent_pid = std::getenv("VEYLA_PARENT_PID")) {
+            const DWORD pid = static_cast<DWORD>(std::strtoul(parent_pid, nullptr, 10));
+            if (pid != 0) {
+                parent_watch = ::OpenProcess(SYNCHRONIZE, FALSE, pid);
+                if (parent_watch) {
+                    LogPrintf(LogLevel::Info,
+                              "[VEYLA_FIX][APP_LIFECYCLE_001] status=watchdog_active parent=%lu",
+                              pid);
+                }
+            }
+        }
+    }
     while (!quit_ && window_->Pump()) {
+        if (parent_watch &&
+            ::WaitForSingleObject(parent_watch, 0) == WAIT_OBJECT_0) {
+            LogPrintf(LogLevel::Info,
+                      "[VEYLA_FIX][APP_LIFECYCLE_001] status=parent_exited");
+            quit_ = true;
+            break;
+        }
         if (!watching_ && window_->ConsumeResize()) {
             Resize();
         }
@@ -517,8 +660,11 @@ int NextApp::Run() {
         }
         now_ = SecondsNow();
         const auto wait_started = std::chrono::steady_clock::now();
+        presenter_state_ = 4;
+        last_fg_due_wait_ms_ = 0.0;
         if (watching_) {
             if (fg_covering_) {
+                presenter_state_ = 4;
                 // The generator owns presentation. Wake on a decoded frame
                 // instead of polling: the wait returns immediately when the
                 // decoder queues one, and the timeout only keeps the overlay
@@ -528,7 +674,13 @@ int NextApp::Run() {
                     // without a pause the loop spins until the next slot is due.
                     // The timer is at 1 ms (timeBeginPeriod), so this adds at most
                     // about one millisecond of pickup jitter.
+                    presenter_state_ = 1;
+                    const long long wait_qpc = brp::diag::QpcNow();
                     streaming_->WaitForFrame(4);
+                    if (brp::diag::FrameDiagEnabled()) {
+                        stream_frame_wait_.Add(
+                            brp::diag::QpcDeltaMs(wait_qpc, brp::diag::QpcNow()));
+                    }
                     // Buffer 0 pulls on every tick and consumes what arrived;
                     // the pause only exists for the phase-gated modes, where
                     // the loop would otherwise spin against the gate.
@@ -539,12 +691,15 @@ int NextApp::Run() {
                     std::this_thread::sleep_for(std::chrono::milliseconds(4));
                 }
             } else if (stream_dx12_ && !fg_pending_.empty()) {
+                presenter_state_ = 2;
+                fg_queue_max_ = std::max(fg_queue_max_, static_cast<int>(fg_pending_.size()));
                 // Native DLSS-G has a generated frame due between inputs. The
                 // high-resolution waitable timer sleeps almost to the deadline;
                 // a short spin covers the last ~1.2 ms so Present lands on the
                 // intended slot instead of one sleep quantum late.
                 const double due = fg_pending_.front().due;
                 const double wait_s = due - SecondsNow();
+                const long long wait_qpc = brp::diag::QpcNow();
                 constexpr double kSpinSeconds = 0.0012;
                 if (wait_s > kSpinSeconds) {
                     const double sleep_s = wait_s - kSpinSeconds;
@@ -567,16 +722,42 @@ int NextApp::Run() {
                 while (SecondsNow() < due - 0.0001) {
                     ::SwitchToThread();
                 }
+                if (brp::diag::FrameDiagEnabled()) {
+                    const double waited_ms =
+                        brp::diag::QpcDeltaMs(wait_qpc, brp::diag::QpcNow());
+                    fg_due_wait_.Add(waited_ms);
+                    last_fg_due_wait_ms_ = waited_ms;
+                }
             } else if (stream_dx12_ && (dlss_fg_dx12_ || fsr_fg_dx12_)) {
+                presenter_state_ = 1;
                 // The output queue is empty; wake on the next decoded frame.
                 // The generated surface presents unpaced, so waiting on the
                 // swapchain's frame-latency object here would only spin.
                 if (streaming_) {
+                    const long long wait_qpc = brp::diag::QpcNow();
                     streaming_->WaitForFrame(4);
+                    if (brp::diag::FrameDiagEnabled()) {
+                        stream_frame_wait_.Add(
+                            brp::diag::QpcDeltaMs(wait_qpc, brp::diag::QpcNow()));
+                    }
                 } else {
                     std::this_thread::sleep_for(std::chrono::milliseconds(4));
                 }
+            } else if (ai_worker_active_) {
+                presenter_state_ = 1;
+                // The AI worker already owns the next frame while the previous
+                // pair is on screen. If its output is ready, do not wait for a
+                // decoded frame before queueing it; that wait was pure added
+                // age. While work is in flight, poll at 1 ms.
+                if (!ai_worker_have_output_) {
+                    if (streaming_) {
+                        streaming_->WaitForFrame(ai_worker_pending_ ? 1 : 2);
+                    } else {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                }
             } else if (streaming_ && !settings_.video.vsync) {
+                presenter_state_ = 1;
                 // Lowest-latency path: wake on the decoded frame itself and
                 // present it right away. Waiting for the swapchain's
                 // frame-latency object first made the pull happen on the vblank
@@ -584,11 +765,18 @@ int NextApp::Run() {
                 // full refresh before it was even picked up. Present() still
                 // throttles when the flip queue is full, and Render() only
                 // presents when something was actually drawn.
+                const long long wait_qpc = brp::diag::QpcNow();
                 streaming_->WaitForFrame(2);
+                if (brp::diag::FrameDiagEnabled()) {
+                    stream_frame_wait_.Add(
+                        brp::diag::QpcDeltaMs(wait_qpc, brp::diag::QpcNow()));
+                }
             } else if (stream_dx12_ && stream_dx12_->WaitForFrame(
                            static_cast<DWORD>(std::clamp(2000 / RefreshHz(), 8, 40)))) {
+                presenter_state_ = 1;
                 // vblank-aligned cadence on the DX12 surface
             } else if (ActivePresenter() && ActivePresenter()->frame_waitable()) {
+                presenter_state_ = 1;
                 // One iteration per vblank. A short timeout (the previous 8 ms)
                 // made the loop run twice per refresh: the second pass presented
                 // a backbuffer that had not been drawn, so every other vblank
@@ -601,9 +789,20 @@ int NextApp::Run() {
             } else {
                 // No waitable swapchain (old driver): Present(1) blocks on the
                 // vblank, so a short sleep is only there to avoid a spin.
+                presenter_state_ = 4;
                 std::this_thread::sleep_for(std::chrono::milliseconds(4));
             }
         }
+        if (brp::diag::FrameDiagEnabled()) {
+            last_loop_wait_ms_ = std::chrono::duration<double, std::milli>(
+                                     std::chrono::steady_clock::now() - wait_started)
+                                     .count();
+            loop_wait_.Add(last_loop_wait_ms_);
+        }
+        // The wait may have slept or spun to a pair deadline. Render/Tick must
+        // use the post-wait time, otherwise a due frame is rejected for one
+        // extra loop iteration and reads as late.
+        now_ = SecondsNow();
         const auto frame_started = std::chrono::steady_clock::now();
         probe_wait_ms_ = std::max(
             probe_wait_ms_,
@@ -618,6 +817,10 @@ int NextApp::Run() {
         }
     }
     ::timeEndPeriod(1);
+    if (parent_watch) {
+        ::CloseHandle(parent_watch);
+        parent_watch = nullptr;
+    }
     bridge_.Stop();
     if (keyboard_hook_) {
         ::UnhookWindowsHookEx(keyboard_hook_);
@@ -627,8 +830,10 @@ int NextApp::Run() {
     StopPadThread();
     StopNr();
     StopDlssFg();
+    StopDlssFgDx12();
     StopFsrFg();
     overlay_.Destroy();
+    video_frame_ = media::DecodedFrame{};
     if (streaming_) {
         streaming_->SetAudio(nullptr);
         streaming_->Disconnect();
@@ -842,11 +1047,22 @@ bool NextApp::Init() {
         std::static_pointer_cast<IStreamingService>(streaming_));
     {
         const session::Profile profile = streaming_->Profile();
-        if (settings_.console.address.empty()) {
-            settings_.console.address = profile.host;
-        }
+        // The committed profile owns the active console. Preserve a legacy
+        // settings address as a candidate for an explicit manual-host action;
+        // it is never used just because the settings file changed.
+        MigrateConsoleSettings(settings_.console, profile.host, profile.manual_host,
+                               profile.use_manual_host);
+        ApplyConsoleMirror(settings_.console, streaming_->ConsoleMirror());
         if (settings_.console.name.empty()) {
             settings_.console.name = profile.name;
+        }
+    }
+    if (host_->Config()) {
+        const Status saved = host_->Config()->Save(settings_);
+        if (!saved.ok()) {
+            LogPrintf(LogLevel::Warning,
+                      "[next] could not persist console migration: %s",
+                      saved.message().c_str());
         }
     }
 
@@ -1034,6 +1250,11 @@ bool NextApp::EnsureStreamSurface() {
             ApplyTargetTo(stream_presenter_.get());
             ApplyEnhance();
             ApplyReflex();
+            // The D3D11 fallback has no cross-API consumer fence. Use CPU RGBA
+            // rather than sharing a decoder texture with a second queue.
+            if (streaming_) {
+                streaming_->SetCpuPixels(true);
+            }
         }
     }
 
@@ -1130,13 +1351,24 @@ void NextApp::Frame() {
             Toast(L"Stream ended", true);
         }
         const StreamSnapshot snapshot = streaming_->Snapshot();
+        // A failed asynchronous session start (for example, the console still
+        // releasing its previous Remote Play session) must not leave the AI
+        // worker alive with old session ownership. It is restarted by the next
+        // successful ConnectStream.
+        if (ai_worker_active_ && !watching_ && !snapshot.connected &&
+            !snapshot.connecting) {
+            StopAiWorker();
+        }
+        const bool retry_allowed =
+            snapshot.auto_retry ||
+            (snapshot.failure.empty() && snapshot.state == "idle");
         if (snapshot.connected) {
             reconnect_at_ = -1.0;
             reconnect_attempts_ = 0;
         } else if (!bench_active_ && !user_disconnect_ && connect_requested_ &&
                    snapshot.has_credentials &&
                    (snapshot.state == "idle" || snapshot.state == "failed") &&
-                   snapshot.message.find("already in use") == std::string::npos &&
+                   retry_allowed &&
                    settings_.console.auto_reconnect && reconnect_attempts_ < 5) {
             if (reconnect_at_ < 0.0) {
                 reconnect_at_ = now_ + settings_.console.reconnect_delay_ms / 1000.0;
@@ -1151,7 +1383,12 @@ void NextApp::Frame() {
                        (stream_presenter_ && stream_presenter_->device_lost()) ||
                        (stream_dx12_ && stream_dx12_->device_lost()))) {
         watching_ = false;
+        have_frame_ = false;
+        video_frame_ = media::DecodedFrame{};
+        StopAiWorker();
+        ai_worker_failed_ = true;
         StopDlssFg();
+        StopDlssFgDx12();
         StopFsrFg();
         StopNr();
         streaming_->Disconnect();
@@ -1187,21 +1424,28 @@ void NextApp::Frame() {
     }
     if (stats_at_ < 0.0 || now_ - stats_at_ >= 1.0) {
         const int shown = display_shown_.load();
-        display_rate_ = shown - display_shown_last_;
+        const double span = stats_at_ >= 0.0 ? std::max(0.001, now_ - stats_at_) : 1.0;
+        display_rate_ = static_cast<int>(
+            std::llround(static_cast<double>(shown - display_shown_last_) / span));
         display_shown_last_ = shown;
         cadence_p50_ = video_intervals_.Percentile(0.50);
         cadence_p99_ = video_intervals_.Percentile(0.99);
         loop_p99_ = loop_intervals_.Percentile(0.99);
-        const double span = stats_at_ >= 0.0 ? std::max(0.001, now_ - stats_at_) : 1.0;
         stats_at_ = now_;
+        if (watching_ && stream_dx12_ && brp::diag::FrameDiagEnabled()) {
+            LogFrameDelivery(span);
+        }
         if (presenter_) {
             brp::Presenter* stats_presenter = ActivePresenter();
-            const unsigned long long misses =
-                stream_dx12_ ? stream_dx12_->present_misses()
-                             : (stats_presenter ? stats_presenter->present_misses() : 0);
-            present_misses_rate_ =
-                misses >= present_misses_seen_ ? misses - present_misses_seen_ : 0;
-            present_misses_seen_ = misses;
+            const unsigned long long holds =
+                stream_dx12_ ? stream_dx12_->refresh_holds()
+                             : (stats_presenter ? stats_presenter->refresh_holds() : 0);
+            refresh_holds_rate_ = static_cast<unsigned long long>(std::llround(
+                static_cast<double>(holds >= refresh_holds_seen_
+                                        ? holds - refresh_holds_seen_
+                                        : 0) /
+                span));
+            refresh_holds_seen_ = holds;
             const unsigned refresh =
                 stream_dx12_ ? stream_dx12_->present_refresh_count()
                              : (stats_presenter ? stats_presenter->present_refresh_count() : 0);
@@ -1224,7 +1468,7 @@ void NextApp::Frame() {
                 hold_seen_ = hold_counts_;
                 std::fprintf(stderr,
                              "[next] loop p50 %.2f p99 %.2f max %.2f  |  cadence p50 %.1f "
-                             "p99 %.1f  |  scanout %.1f Hz  |  present misses %llu  |  "
+                             "p99 %.1f  |  scanout %.1f Hz  |  refresh holds %llu/s  |  "
                              "present q %d lag %.1f ms  |  "
                              "shown %d  |  content %.0f fps  |  holds 7:%u 8:%u 9:%u 10:%u 16:%u  |  sr submit %.2f ms  |  "
                              "sr cpu %.2f ms  |  dec %.2f/%.2f ms  |  "
@@ -1234,7 +1478,7 @@ void NextApp::Frame() {
                              "nr %.1f ms  |  fg %.1f ms %dx drops %llu out %.0f fps\n",
                              loop_intervals_.Percentile(0.50), loop_p99_,
                              loop_intervals_.Max(), cadence_p50_, cadence_p99_,
-                             present_refresh_hz_, present_misses_rate_,
+                             present_refresh_hz_, refresh_holds_rate_,
                              stream_dx12_ ? stream_dx12_->present_queue()
                                           : (stats_presenter ? stats_presenter->present_queue() : 0),
                              stream_dx12_ ? stream_dx12_->present_lag_ms()
@@ -1304,7 +1548,7 @@ void NextApp::Render() {
                 --capture_seq_remaining_;
             }
             if (!stream_dx12_->Present(PresentVsync())) {
-                ++present_fail_;
+                ++present_lost_;
             }
             const double present_end = SecondsNow();
             if (last_present_end_ >= 0.0) {
@@ -2067,14 +2311,7 @@ void NextApp::RenderConsole(Widgets& widgets) {
             if (widgets.Button(2510 + static_cast<int>(i),
                                Rect(x + w - 170, cy - 4, x + w - 18, cy + 28),
                                L"Use", false)) {
-                if (streaming_->SetConsole(console).ok()) {
-                    settings_.console.name = console.name;
-                    settings_.console.address = console.address;
-                    Apply();
-                    Toast(L"Console selected");
-                } else {
-                    Toast(L"Could not save the console", true);
-                }
+                SelectConsole(console);
             }
             cy += 32.0f;
         }
@@ -2728,9 +2965,9 @@ void NextApp::RenderDiagnostics(Widgets& widgets) {
         const double best_pct =
             hold_total_ > 0 ? 100.0 * static_cast<double>(best_n) / hold_total_ : 0.0;
         std::swprintf(scanout, 240,
-                      L"Scanout: %.1f Hz measured  |  present misses %llu/s  |  "
+                      L"Scanout: %.1f Hz measured  |  refresh holds %llu/s  |  "
                       L"holds %uv %.0f%%  |  loop p99 %.2f ms  |  target %.1f Hz",
-                      present_refresh_hz_, present_misses_rate_, best_v, best_pct,
+                      present_refresh_hz_, refresh_holds_rate_, best_v, best_pct,
                       loop_p99_, static_cast<double>(RefreshHz()));
     } else if (stream.connected && fg_covering_) {
         if (fg_fps_ > 0.5) {
@@ -2939,6 +3176,7 @@ void NextApp::RenderAboutPage(Widgets& widgets) {
                     Rect(x, 706, x + w, 726), 10.0f, ToD2D(theme.text_faint));
 }
 bool NextApp::Apply() {
+    last_apply_error_.clear();
     // A generator only ever runs next to its own upscaler. Profiles and old
     // config files can still carry a mixed pair; drop the generator here so
     // every path into the engine follows the same rule. "auto" is resolved
@@ -2964,9 +3202,10 @@ bool NextApp::Apply() {
         EffectiveFgMultiplierFor(before, stream_unique_fps_, true);
     const Status status = host_->ApplySettings(settings_);
     if (!status.ok()) {
+        last_apply_error_ = status.message();
         Toast(Widen(status.message()), true);
         settings_ = host_->Settings();
-        overlay_status_ = L"Change rejected";
+        overlay_status_ = L"Change rejected: " + Widen(status.message());
         overlay_status_error_ = true;
         return false;
     }
@@ -2991,7 +3230,7 @@ bool NextApp::Apply() {
         update_.Check(repo, settings_.general.update_channel == 1, AppVersion());
     }
     if (streaming_) {
-        streaming_->SetCpuPixels(NeedsCpuPixels());
+        streaming_->SetCpuPixels(NeedsCpuPixels() || (watching_ && !stream_dx12_));
     }
     if (before.video.reflex != settings_.video.reflex) {
         reflex_failed_ = false;
@@ -3009,14 +3248,12 @@ bool NextApp::Apply() {
     if (surface_change && watching_ && (stream_presenter_ || stream_dx12_)) {
         // ALLOW_TEARING and the surface type are creation flags. Recreate the
         // surface so a live vsync/AI change takes effect now. The SR context is
-        // bound to the old device and must be dropped with it.
+        // bound to the old device and must be dropped with it. Stop the native
+        // generator while the DX12 surface still owns its shared-resource
+        // cache, so ResetSharedCache can retire the last submission.
+        StopDlssFgDx12();
         stream_dx12_.reset();
         stream_presenter_.reset();
-        if (dlss_fg_dx12_) {
-            dlss_fg_dx12_->Stop();
-            dlss_fg_dx12_.reset();
-        }
-        fg_pending_.clear();
         dlss_ready_ = false;
         dlss_failed_ = false;
         dlss_process_failures_ = 0;
@@ -3059,16 +3296,11 @@ bool NextApp::Apply() {
         previous_fg_mult != current_fg_mult) {
         StopDlssFg();
         dlss_fg_failed_ = false;
-        if (dlss_fg_dx12_) {
-            dlss_fg_dx12_->Stop();
-            dlss_fg_dx12_.reset();
-        }
+        StopDlssFgDx12();
         fg_dx12_failed_ = false;
-        fg_dx12_reset_ = true;
         StopFsrFg();
         fsr_fg_failed_ = false;
         fsr_fg_reset_ = true;
-        fg_pending_.clear();
     }
     if (previous_ai.neural_render != settings_.ai.neural_render ||
         previous_ai.neural_style != settings_.ai.neural_style ||
@@ -3083,8 +3315,12 @@ bool NextApp::Apply() {
         previous_ai.neural_mask != settings_.ai.neural_mask) {
         // The standalone worker is rebuilt on the next frame; the worker that
         // runs NR inside DLSS-G gets the new values live, so a slider move does
-        // not restart frame generation.
+        // not restart frame generation. The decoder may switch between CPU
+        // pixels and the GPU ring, so retire old wrappers first.
         StopNr();
+        if (stream_dx12_) {
+            stream_dx12_->ResetSharedCache();
+        }
         nr_failed_ = false;
         if (dlss_fg_) {
             dlss_fg_->SetNeuralInWorker(NeuralInWorkerWanted());
@@ -3281,7 +3517,7 @@ void NextApp::BuildOverlayView() {
     }
     if (settings_.overlay.show_performance) {
         std::swprintf(buffer, 220, L"%.1f / %.1f ms", cadence_p50_, cadence_p99_);
-        overview.rows.push_back(info(L"CADENCE", buffer, L"p50 / p99 source interval"));
+        overview.rows.push_back(info(L"CADENCE", buffer, L"p50 / p99 output interval"));
     }
     std::swprintf(buffer, 220, L"%dx%d @ %.1f fps", snapshot.source_width,
                   snapshot.source_height, snapshot.source_fps);
@@ -3477,10 +3713,10 @@ void NextApp::BuildOverlayView() {
         // Subtract that baseline so this reads zero when pacing is healthy.
         const double expected_holds =
             std::max(0.0, present_refresh_hz_ - static_cast<double>(display_rate_));
-        const double real_misses =
-            static_cast<double>(present_misses_rate_) - expected_holds;
-        std::swprintf(scanout_detail, 96, L"%llu real misses/s",
-                      static_cast<unsigned long long>(std::max(0.0, real_misses)));
+        const double real_underruns =
+            static_cast<double>(refresh_holds_rate_) - expected_holds;
+        std::swprintf(scanout_detail, 96, L"%llu excess refresh holds/s",
+                      static_cast<unsigned long long>(std::max(0.0, real_underruns)));
         performance.rows.push_back(info(L"SCANOUT", buffer, scanout_detail));
     }
     std::swprintf(buffer, 220, L"%.1f / %.1f ms", cadence_p50_, cadence_p99_);
@@ -3852,6 +4088,26 @@ void NextApp::Toast(const std::wstring& text, bool error) {
     toast_until_ = now_ + 2.6;
 }
 
+void NextApp::Notify(std::string text, const char* kind, std::string action) {
+    if (text.empty()) {
+        return;
+    }
+    notice_kind_ = kind == nullptr ? "info" : kind;
+    notice_text_ = std::move(text);
+    notice_action_ = std::move(action);
+    ++notice_seq_;
+    notice_at_ = std::chrono::steady_clock::now();
+    const bool error = notice_kind_ == "error";
+    // The native shell and the Rust shell share one result. The bridge carries
+    // the same text; Toast only paints it for the classic window.
+    Toast(Widen(notice_text_), error);
+    if (error) {
+        LogWarning("[ui] " + notice_text_);
+    } else {
+        LogInfo("[ui] " + notice_text_);
+    }
+}
+
 void NextApp::ProbeIfNeeded(double now) {
     // Enumerating adapters and monitors can take tens of milliseconds. Never do
     // it while a stream is presenting: a full system probe on the presentation
@@ -4024,6 +4280,21 @@ bool NextApp::PullFrame(media::DecodedFrame& out) {
     // frame. Counting non-duplicates gives the real cadence for the UI and for
     // the AI stages.
     if (!out.duplicate) {
+        if (out.decoded_ms > 0.0) {
+            const double pulled_interval = brp::session::SourceIntervalMs(
+                last_fg_unique_decoded_ms_, out.decoded_ms);
+            if (pulled_interval > 0.0) {
+                last_fg_unique_interval_ms_ = pulled_interval;
+            }
+            const double decoded_interval =
+                streaming_ ? streaming_->UniqueIntervalMs() : 0.0;
+            const double cadence =
+                decoded_interval > 0.0 ? decoded_interval : pulled_interval;
+            if (cadence > 0.0 && brp::diag::FrameDiagEnabled()) {
+                source_interval_diag_.Add(cadence);
+            }
+            last_fg_unique_decoded_ms_ = out.decoded_ms;
+        }
         if (content_window_ < 0.0) {
             content_window_ = now_;
         }
@@ -4039,61 +4310,67 @@ bool NextApp::PullFrame(media::DecodedFrame& out) {
 
 bool NextApp::PullFrameRaw(media::DecodedFrame& out) {
     const int frame_buffer = std::clamp(settings_.streaming.frame_buffer, 0, 3);
+    session::QueuePressureSample pressure;
+    bool taken = false;
     if (frame_buffer <= 0) {
         // Lowest latency without skipping: every decoded frame is delivered in
         // order. Only a backlog past two frames is trimmed, so even a decode
         // burst cannot leave more than ~one frame of age in the queue.
-        return streaming_->TakeFrameOrdered(out, 1);
-    }
-    // Phase-locked pull: one source frame per source interval, on the display's
-    // own tick grid. The decoded queue is primed and keeps one spare, so a
-    // frame that arrives a few milliseconds late is covered instead of
-    // shifting the whole cadence.
-    // A console in a 30 fps quality mode ignores the 60 fps hint. Follow the
-    // stream's measured rate, but keep the nominal 30/60 grid and express the
-    // console clock deviation as a small trim (±2 %). A hard 60 quantisation
-    // left a 60.7 fps console drifting 0.7 frames a second into the buffer.
-    double measured_fps = static_cast<double>(settings_.streaming.fps);
-    if (stream_source_fps_ > 10.0) {
-        measured_fps = stream_source_fps_;
-    }
-    measured_fps = std::clamp(measured_fps, 24.0, 240.0);
-    const double nominal_fps = QuantizeSourceFps(measured_fps);
-    const double instant_drift =
-        std::clamp(measured_fps / nominal_fps - 1.0, -0.02, 0.02);
-    if (!clock_drift_init_) {
-        clock_drift_smoothed_ = instant_drift;
-        clock_drift_init_ = true;
+        taken = streaming_->TakeFrameOrdered(out, 1, &pressure);
     } else {
-        // A 16 s time constant: follow the console's long-term clock, not a
-        // one-second dip (58.8 fps) that would otherwise lower the output rate
-        // and read as frames "decreasing".
-        clock_drift_smoothed_ +=
-            0.001 * (instant_drift - clock_drift_smoothed_);
-    }
-    clock_drift_smoothed_ =
-        std::clamp(clock_drift_smoothed_, -0.02, 0.02);
-    // Phase advances with real elapsed time, not with the number of loop
-    // iterations: the loop runs at ~244 Hz on a 240 Hz panel, so counting calls
-    // ran every frame about 2 % fast and drained the queue.
-    const double source_fps =
-        nominal_fps * (1.0 + clock_drift_smoothed_ + playout_trim_);
-    const double elapsed = playout_clock_ < 0.0 ? 0.0 : std::clamp(now_ - playout_clock_, 0.0, 0.1);
-    playout_clock_ = now_;
-    video_phase_ += elapsed * source_fps;
-    if (video_phase_ < 1.0 - 1e-9) {
-        if (video_phase_ < 0.0) {
-            video_phase_ = 0.0;
+        // Phase-locked pull: one source frame per source interval, on the display's
+        // own tick grid. The decoded queue is primed and keeps one spare, so a
+        // frame that arrives a few milliseconds late is covered instead of
+        // shifting the whole cadence.
+        // A console in a 30 fps quality mode ignores the 60 fps hint. Follow the
+        // stream's measured rate, but keep the nominal 30/60 grid and express the
+        // console clock deviation as a small trim (±2 %). A hard 60 quantisation
+        // left a 60.7 fps console drifting 0.7 frames a second into the buffer.
+        double measured_fps = static_cast<double>(settings_.streaming.fps);
+        if (stream_source_fps_ > 10.0) {
+            measured_fps = stream_source_fps_;
         }
+        measured_fps = std::clamp(measured_fps, 24.0, 240.0);
+        const double nominal_fps = QuantizeSourceFps(measured_fps);
+        const double instant_drift =
+            std::clamp(measured_fps / nominal_fps - 1.0, -0.02, 0.02);
+        if (!clock_drift_init_) {
+            clock_drift_smoothed_ = instant_drift;
+            clock_drift_init_ = true;
+        } else {
+            // A 16 s time constant: follow the console's long-term clock, not a
+            // one-second dip (58.8 fps) that would otherwise lower the output rate
+            // and read as frames "decreasing".
+            clock_drift_smoothed_ +=
+                0.001 * (instant_drift - clock_drift_smoothed_);
+        }
+        clock_drift_smoothed_ =
+            std::clamp(clock_drift_smoothed_, -0.02, 0.02);
+        // Phase advances with real elapsed time, not with the number of loop
+        // iterations: the loop runs at ~244 Hz on a 240 Hz panel, so counting calls
+        // ran every frame about 2 % fast and drained the queue.
+        const double source_fps =
+            nominal_fps * (1.0 + clock_drift_smoothed_ + playout_trim_);
+        const double pacer_fps = brp::session::PacerBurstFps(
+            source_fps,
+            streaming_ ? streaming_->UniqueIntervalMs() : 0.0);
+        const double elapsed =
+            playout_clock_ < 0.0 ? 0.0 : std::clamp(now_ - playout_clock_, 0.0, 0.1);
+        playout_clock_ = now_;
+        if (!brp::session::PacerFrameDue(video_phase_, elapsed, pacer_fps)) {
+            return false;
+        }
+        taken = streaming_->TakeFrame(out, frame_buffer, false, &pressure);
+    }
+    if (!taken) {
         return false;
     }
-    video_phase_ -= 1.0;
-    if (video_phase_ > 1.0) {
-        // A long stall must not turn into a fast-forward burst: one frame per call.
-        video_phase_ = 1.0;
-    }
-    if (!streaming_->TakeFrame(out, frame_buffer, false)) {
-        return false;
+    const double pull_qpc_ms = brp::diag::QpcMs(brp::diag::QpcNow());
+    last_pull_gap_ms_ = last_pull_qpc_ms_ > 0.0 ? pull_qpc_ms - last_pull_qpc_ms_ : 0.0;
+    last_pull_qpc_ms_ = pull_qpc_ms;
+    if (pressure.seq != 0) {
+        pressure.configured_buffer = frame_buffer;
+        RecordQueuePressure(pressure);
     }
     // Once per frame: the queue error moves the consumer rate toward the
     // producer's real rate. Keep the correction gentle (+-0.5 %): a deeper
@@ -4197,8 +4474,12 @@ void NextApp::PresentVideo() {
             EnhanceNeural(video_frame_);
         }
 
-        auto publish = [&](std::vector<std::uint8_t>&& rgba, int width, int height) {
+        auto publish = [&](std::vector<std::uint8_t>&& rgba, int width, int height,
+                           std::shared_ptr<brp::media::CpuFramePool> pool = {}) {
             if (!EnsureDlssFg(width, height)) {
+                if (pool && !rgba.empty()) {
+                    pool->Give(std::move(rgba));
+                }
                 return false;
             }
             // The worker creates its presenter on the first Process(); submit
@@ -4207,9 +4488,12 @@ void NextApp::PresentVideo() {
             if (overlay_pause_fg_) {
                 // The control center is open: keep the worker quiet so it
                 // cannot raise itself over the panel or steal the foreground.
+                if (pool && !rgba.empty()) {
+                    pool->Give(std::move(rgba));
+                }
                 return true;
             }
-            dlss_fg_->Submit(std::move(rgba), width, height);
+            dlss_fg_->Submit(std::move(rgba), width, height, std::move(pool));
             dlss_fg_->FrameWindow(ActiveWindow()->hwnd(), now_);
             RecordVideoShown();
             return true;
@@ -4282,7 +4566,7 @@ void NextApp::PresentVideo() {
                 // No SR, or the worker cannot take the SR size: the stream
                 // frame itself is the generator input.
                 publish(std::move(video_frame_.rgba), video_frame_.width,
-                        video_frame_.height);
+                        video_frame_.height, video_frame_.cpu_pool);
             }
             sr_cpu_ms_ = std::chrono::duration<double, std::milli>(
                              std::chrono::steady_clock::now() - fg_sr_started)
@@ -4414,7 +4698,26 @@ bool NextApp::PresentVideoDx12() {
     if (!streaming_ || !stream_dx12_) {
         return false;
     }
+    // Retire decoder texture leases whose DX12 read has completed. This is
+    // non-blocking; the decoder keeps its CPU fallback if both slots are busy.
+    stream_dx12_->PollResourceRetirement();
     present_frame_ = false;
+    if (ai_worker_active_) {
+        PollAiWorker();
+        if (ai_worker_active_ && !fg_pending_.empty()) {
+            // One-pair lookahead: the worker can process the next source frame
+            // while the current pair is on screen. It is bounded by the worker
+            // output ring and never queues a second pair here.
+            if (AiWorkerPrefetchRequested() && !ai_worker_fsr_ &&
+                !ai_worker_pending_ && !ai_worker_have_output_) {
+                PrefetchAiWorker();
+            }
+            return false;
+        }
+        if (ai_worker_active_ && ai_worker_pending_ && !ai_worker_have_output_) {
+            return false;
+        }
+    }
     if (fsr_fg_dx12_ && settings_.ai.frame_generation) {
         // Separate AMD queue: same ring rule as DLSS-G, but it never touches
         // the NGX object or its output sets.
@@ -4434,6 +4737,7 @@ bool NextApp::PresentVideoDx12() {
         const int next_set = dlss_fg_dx12_->next_output_set();
         for (const auto& pending : fg_pending_) {
             if (pending.set == next_set) {
+                ++fg_gate_blocks_;
                 return false;
             }
         }
@@ -4441,21 +4745,116 @@ bool NextApp::PresentVideoDx12() {
             // One pair in flight is the minimum-latency order: generated then
             // real occupy the two slots, and the next input is pulled only
             // after the pair has been presented.
+            ++fg_gate_blocks_;
             return false;
         }
     }
-    media::DecodedFrame frame;
-    const bool new_frame = PullFrame(frame);
-    if (new_frame) {
-        video_frame_ = std::move(frame);
-        have_frame_ = true;
-        EnhanceNeural(video_frame_);
+    // Asynchronous NR: the worker thread owns the blocking network call. This
+    // thread only polls; if the deadline expires the held raw frame continues
+    // and the late result is discarded by its source id. A deadline must never
+    // drop the frame: it is the only copy of this picture in the pipeline.
+    bool have_pipeline_frame = ai_worker_have_output_;
+    if (!ai_worker_active_ && nr_awaiting_) {
+        const double elapsed_ms = (now_ - nr_async_started_) * 1000.0;
+        media::DecodedFrame result;
+        const bool have_result = nr_async_ && nr_async_->TryTake(result);
+        if (have_result && result.id == nr_frame_id_ &&
+            result.width == video_frame_.width && result.height == video_frame_.height &&
+            !result.rgba.empty() && result.rgba.size() == video_frame_.rgba.size()) {
+            auto old_pool = std::move(video_frame_.cpu_pool);
+            video_frame_.rgba.swap(result.rgba);
+            // The result object now owns the raw pooled vector; its destructor
+            // returns it to the pool exactly once.
+            result.cpu_pool = std::move(old_pool);
+            nr_awaiting_ = false;
+            nr_last_ms_ = elapsed_ms;
+            stage_.nr_ms = elapsed_ms;
+            nr_ms_ = elapsed_ms;
+            have_pipeline_frame = true;
+            if (brp::diag::FrameDiagEnabled()) {
+                nr_process_.Add(elapsed_ms);
+            }
+        } else if (now_ >= nr_deadline_at_) {
+            if (have_result) {
+                ++nr_stale_results_;
+            }
+            nr_awaiting_ = false;
+            nr_last_ms_ = elapsed_ms;
+            stage_.nr_ms = elapsed_ms;
+            nr_ms_ = elapsed_ms;
+            ++nr_late_skips_;
+            have_pipeline_frame = true;
+            if (brp::diag::FrameDiagEnabled()) {
+                nr_process_.Add(elapsed_ms);
+            }
+        } else {
+            if (have_result) {
+                ++nr_stale_results_;
+            }
+            return false;
+        }
     }
+
+    if (!have_pipeline_frame) {
+        media::DecodedFrame frame;
+        if (PullFrame(frame)) {
+            // Reuse the previous presentation buffer in the NR worker before
+            // the frame (and its pool token) is replaced.
+            if (nr_async_ && video_frame_.cpu_pool == nullptr &&
+                !video_frame_.rgba.empty()) {
+                nr_async_->Recycle(std::move(video_frame_.rgba));
+            }
+            video_frame_ = std::move(frame);
+            have_frame_ = true;
+            stage_ = FrameStage{};
+            stage_.id = video_frame_.id;
+            stage_.source_ms = video_frame_.source_ms;
+            stage_.decoded_ms = video_frame_.decoded_ms;
+            stage_.pull_ms = SecondsNow();
+            if (ai_worker_active_) {
+                if (!video_frame_.duplicate && !video_frame_.pq) {
+                    SubmitAiWorker(video_frame_);
+                    return false;
+                }
+                have_pipeline_frame = true;
+            } else if (nr_async_ && nr_async_->ready() && settings_.ai.neural_render &&
+                !nr_failed_ && !video_frame_.pq && !video_frame_.duplicate &&
+                !video_frame_.rgba.empty() &&
+                EnsureNr(video_frame_.width, video_frame_.height)) {
+                if (nr_async_->failed()) {
+                    nr_failed_ = true;
+                    StopNr();
+                } else if (nr_async_->Submit(video_frame_)) {
+                    nr_awaiting_ = true;
+                    nr_frame_id_ = video_frame_.id;
+                    nr_async_started_ = now_;
+                    nr_deadline_at_ = now_ + NrAsyncDeadlineSec();
+                    return false;
+                }
+            }
+            if (!ai_worker_active_) {
+                EnhanceNeural(video_frame_);
+            }
+            have_pipeline_frame = true;
+        }
+    }
+
+    const bool new_frame = have_pipeline_frame;
+    const long long prep_start =
+        brp::diag::FrameDiagEnabled() ? brp::diag::QpcNow() : 0;
     if (!new_frame && !redraw_needed_) {
         return false;
     }
     if (!have_frame_ || (video_frame_.rgba.empty() && !video_frame_.gpu_shared)) {
         return false;
+    }
+    if (video_frame_.width != source_frame_w_ ||
+        video_frame_.height != source_frame_h_) {
+        // A decoder resolution change creates a new ring and can reuse numeric
+        // NT handle values. Retire all old wrappers/fences before this frame.
+        stream_dx12_->ResetSharedCache();
+        source_frame_w_ = video_frame_.width;
+        source_frame_h_ = video_frame_.height;
     }
     // A repeated console frame is not new picture: leaving the last present on
     // screen is both cheaper and more stable than re-uploading it.
@@ -4568,25 +4967,54 @@ bool NextApp::PresentVideoDx12() {
         const double drift =
             std::clamp(clock_drift_unique_smoothed_, -0.02, 0.02);
         const double content = nominal * (1.0 + drift + playout_trim_);
-        const double interval = 1.0 / std::max(24.0, content);
+        const double source_interval =
+            streaming_ ? streaming_->UniqueIntervalMs() : last_fg_unique_interval_ms_;
+        const double pair_fps = fg_burst_rate_.Update(source_interval, content);
+        const double interval =
+            1.0 / std::clamp(pair_fps, 24.0, 120.0);
+        last_fg_interval_ms_ = interval * 1000.0;
+        last_fg_content_fps_ = 1.0 / interval;
         const double step = interval / static_cast<double>(slots);
         const double enqueue_now = SecondsNow();
-        constexpr double kReadyLead = 0.001;
-        if (output_due_ < 0.0 || output_due_ < enqueue_now - 0.005) {
-            output_due_ = enqueue_now + kReadyLead;
-        }
+        output_due_ = brp::session::FgOutputBase(output_due_, enqueue_now);
         const double base = output_due_;
+        const std::uint64_t pair = ++fg_pair_seq_;
+        stage_.ready_ms = enqueue_now;
+        stage_.slots = slots;
+        auto make_pending = [&](HANDLE handle, bool generated_frame, double due,
+                                int set) {
+            FgPending pending;
+            pending.shared = handle;
+            pending.generated = generated_frame;
+            pending.due = due;
+            pending.set = set;
+            pending.pair = pair;
+            pending.queued_at = enqueue_now;
+            pending.frame_id = stage_.id;
+            pending.decoded_ms = stage_.decoded_ms;
+            pending.source_ms = stage_.source_ms;
+            pending.ready_ms = stage_.ready_ms;
+            pending.nr_ms = stage_.nr_ms;
+            pending.sr_ms = stage_.sr_ms;
+            pending.fg_ms = stage_.fg_ms;
+            pending.interval_ms = interval * 1000.0;
+            pending.slots = slots;
+            return pending;
+        };
         double at = base;
         for (int i = 1; i <= generated; ++i) {
             const HANDLE handle =
                 interpolate ? frames[static_cast<std::size_t>(i)].shared
                             : frames[0].shared;
             fg_pending_.push_back(
-                {handle, true, at, frames[static_cast<std::size_t>(i)].set});
+                make_pending(handle, true, at,
+                             frames[static_cast<std::size_t>(i)].set));
             at += step;
         }
-        fg_pending_.push_back({frames[0].shared, false, at, frames[0].set});
+        fg_pending_.push_back(
+            make_pending(frames[0].shared, false, at, frames[0].set));
         output_due_ = base + interval;
+        ++fg_pairs_submitted_;
         fg_queued_new_ = true;
         return true;
     };
@@ -4597,7 +5025,43 @@ bool NextApp::PresentVideoDx12() {
     const bool want_fg_dx12 =
         settings_.ai.frame_generation && settings_.ai.fg_backend == AiBackend::DlssFg &&
         want_dlss && !fg_dx12_failed_;
-    if (want_fsr_fg && !video_frame_.duplicate) {
+    if (ai_worker_active_ && ai_worker_have_output_) {
+        const brp::media::AiWorkerClient::Output output = ai_worker_output_;
+        ai_worker_have_output_ = false;
+        stage_.nr_ms = output.nr_ms;
+        stage_.sr_ms = output.sr_ms;
+        stage_.fg_ms = output.fg_ms;
+        if (output.kind == static_cast<std::int32_t>(brp::media::aiipc::PairKind::SuperResolution)) {
+            if (stream_dx12_->DrawShared(output.handles[0], ai_worker_output_w_,
+                                         ai_worker_output_h_, video_frame_.pq)) {
+                if (ai_worker_) {
+                    ai_worker_->Consume(output.set, output.kind);
+                }
+                drawn = true;
+            }
+        } else {
+            struct WorkerFrame {
+                HANDLE shared;
+                bool generated;
+                int set;
+            };
+            std::vector<WorkerFrame> frames;
+            frames.reserve(static_cast<std::size_t>(output.handle_count));
+            frames.push_back({output.handles[0], false, output.set});
+            for (int i = 1; i < output.handle_count; ++i) {
+                frames.push_back({output.handles[i], true, output.set});
+            }
+            if (queue_fg_frames(frames, output.generated + 1, true)) {
+                drawn = true;
+                // Start the next worker input in this same tick instead of
+                // waiting for the next loop iteration.
+                if (!ai_worker_fsr_ && !ai_worker_pending_ &&
+                    !ai_worker_have_output_) {
+                    PrefetchAiWorker();
+                }
+            }
+        }
+    } else if (want_fsr_fg && !video_frame_.duplicate) {
         const bool sr_ok = run_sr();
         const int fg_width = sr_ok ? sr_width : width;
         const int fg_height = sr_ok ? sr_height : height;
@@ -4620,6 +5084,10 @@ bool NextApp::PresentVideoDx12() {
                                                       : static_cast<double>(
                                                             settings_.streaming.fps))));
             const auto process_start = std::chrono::steady_clock::now();
+            if (brp::diag::FrameDiagEnabled() && prep_start != 0) {
+                prep_last_ms_ = brp::diag::QpcDeltaMs(prep_start, brp::diag::QpcNow());
+                prep_.Add(prep_last_ms_);
+            }
             const bool processed = fsr_fg_dx12_->ProcessShared(
                 sr_handle, fg_width, fg_height, fsr_fg_reset_, detail);
             const auto process_end = std::chrono::steady_clock::now();
@@ -4662,7 +5130,9 @@ bool NextApp::PresentVideoDx12() {
             }
         }
     } else if (want_fg_dx12 && !video_frame_.duplicate) {
+        const double sr_started_at = SecondsNow();
         const bool sr_ok = run_sr();
+        stage_.sr_ms = (SecondsNow() - sr_started_at) * 1000.0;
         const int fg_width = sr_width;
         const int fg_height = sr_height;
         // DLSS-G is defined as a companion to DLSS SR. Running it on the raw
@@ -4686,16 +5156,25 @@ bool NextApp::PresentVideoDx12() {
                 dlss_fg_dx12_->SetGlobalMotion(0.0f, 0.0f, true);
             }
             const auto process_start = std::chrono::steady_clock::now();
+            if (brp::diag::FrameDiagEnabled() && prep_start != 0) {
+                prep_last_ms_ = brp::diag::QpcDeltaMs(prep_start, brp::diag::QpcNow());
+                prep_.Add(prep_last_ms_);
+            }
             std::string detail;
             const bool processed = dlss_fg_dx12_->ProcessShared(
                 sr_handle, fg_width, fg_height, fg_dx12_reset_, detail);
             const auto process_end = std::chrono::steady_clock::now();
+            const double process_ms =
+                std::chrono::duration<double, std::milli>(process_end - process_start)
+                    .count();
+            stage_.fg_ms = process_ms;
+            if (brp::diag::FrameDiagEnabled()) {
+                fg_process_diag_.Add(process_ms);
+            }
             fg_motion_ms_sum_ +=
                 std::chrono::duration<double, std::milli>(process_start - motion_start)
                     .count();
-            fg_process_ms_sum_ +=
-                std::chrono::duration<double, std::milli>(process_end - process_start)
-                    .count();
+            fg_process_ms_sum_ += process_ms;
             if (fg_timing_samples_ == 0) {
                 fg_timing_start_ = now_;
             }
@@ -4708,13 +5187,16 @@ bool NextApp::PresentVideoDx12() {
                                                       : settings_.streaming.fps);
                 const int log_slots =
                     std::max(2, dlss_fg_dx12_->effective_multiplier());
-                const double log_step =
-                    1.0 / std::max(24.0, log_content) /
-                    static_cast<double>(log_slots);
+                const double pair_interval_ms =
+                    last_fg_interval_ms_ > 0.0
+                        ? last_fg_interval_ms_
+                        : 1000.0 / std::max(24.0, log_content);
+                const double log_step_ms =
+                    brp::session::FgStepMs(pair_interval_ms, log_slots);
                 LogPrintf(LogLevel::Info,
                           "dlssg: sr %.1f ms, process %.1f ms, motion %.1f ms, %.1f fps, "
                           "shown %.1f fps, generated %d, interp %d, shift %.1f/%.1f px, "
-                          "bad %d/%d, due %d drop %d late %d, cadence %.1f/%.1f, "
+                          "bad %d/%d, due %d late %d, cadence %.1f/%.1f, "
                           "scanout %.1f Hz, step %.2f ms real+%.2f ms, "
                           "rates src %.1f uni %.1f out %.1f drift %.2f%% trim %.2f%%",
                           dlss_sr_ ? dlss_sr_->last_ms() : 0.0,
@@ -4726,13 +5208,13 @@ bool NextApp::PresentVideoDx12() {
                           dlss_fg_dx12_->interpolation_enabled() ? 1 : 0,
                           motion_samples_ > 0 ? motion_shift_sum_ / motion_samples_ : 0.0,
                           motion_shift_max_, motion_bad_, motion_samples_,
-                          fg_due_presented_, fg_due_dropped_, fg_due_late_,
+                          fg_due_presented_, fg_due_late_,
                           cadence_p50_, cadence_p99_, present_refresh_hz_,
-                          log_step * 1000.0,
-                          log_step * static_cast<double>(log_slots - 1) * 1000.0,
+                          log_step_ms,
+                          log_step_ms * static_cast<double>(log_slots - 1),
                           stream_source_fps_, stream_unique_fps_,
-                          stream_unique_fps_ > 10.0
-                              ? stream_unique_fps_ *
+                          last_fg_content_fps_ > 0.0
+                              ? last_fg_content_fps_ *
                                     dlss_fg_dx12_->effective_multiplier()
                               : 0.0,
                           clock_drift_unique_smoothed_ * 100.0,
@@ -4746,7 +5228,6 @@ bool NextApp::PresentVideoDx12() {
                 motion_bad_ = 0;
                 motion_samples_ = 0;
                 fg_due_presented_ = 0;
-                fg_due_dropped_ = 0;
                 fg_due_late_ = 0;
                 present_intervals_.Reset();
             }
@@ -4757,13 +5238,15 @@ bool NextApp::PresentVideoDx12() {
                                     dlss_fg_dx12_->effective_multiplier(),
                                     dlss_fg_dx12_->interpolation_enabled())) {
                     drawn = true;
+                    fg_queue_max_ =
+                        std::max(fg_queue_max_, static_cast<int>(fg_pending_.size()));
                 }
             } else {
                 Toast(L"DLSS-G: " + Widen(detail), true);
             }
         }
     }
-    if (!drawn && !video_frame_.duplicate) {
+    if (!drawn && !video_frame_.duplicate && !ai_worker_active_) {
         if (!sr_handle) {
             run_sr();
         }
@@ -4776,7 +5259,8 @@ bool NextApp::PresentVideoDx12() {
         if (video_frame_.gpu_shared && video_frame_.rgba.empty()) {
             drawn = stream_dx12_->DrawShared(
                 static_cast<HANDLE>(video_frame_.gpu_shared), width, height,
-                video_frame_.pq);
+                video_frame_.pq, static_cast<HANDLE>(video_frame_.gpu_fence),
+                video_frame_.gpu_fence_value, video_frame_.gpu_lease);
         } else if (!video_frame_.rgba.empty()) {
             drawn = stream_dx12_->DrawCpu(video_frame_.rgba.data(), width, height,
                                           video_frame_.pq);
@@ -4812,16 +5296,112 @@ bool NextApp::TickDlssFgDx12() {
     }
     const FgPending frame = fg_pending_.front();
     fg_pending_.pop_front();
+    const double present_s = SecondsNow();
+    const double late_ms = (present_s - frame.due) * 1000.0;
+    const double ready_late_ms = (frame.ready_ms - frame.due) * 1000.0;
+    const double steady_ms = SteadyNowMs();
+    const double decode_age_ms = frame.decoded_ms > 0.0 ? steady_ms - frame.decoded_ms : 0.0;
+    const double source_age_ms = frame.source_ms > 0.0 ? steady_ms - frame.source_ms : 0.0;
+    const char* cause = "none";
+    if (late_ms > 5.0) {
+        if (ready_late_ms > 5.0) {
+            if (frame.nr_ms >= frame.sr_ms && frame.nr_ms >= frame.fg_ms &&
+                frame.nr_ms > 2.0) {
+                cause = "nr";
+            } else if (frame.fg_ms >= frame.sr_ms && frame.fg_ms > 2.0) {
+                cause = "fg";
+            } else if (frame.sr_ms > 2.0) {
+                cause = "sr";
+            } else {
+                cause = "submit";
+            }
+        } else if (source_age_ms > frame.interval_ms * 2.0) {
+            cause = "source";
+        } else {
+            cause = "scheduler";
+        }
+    }
+    if (brp::diag::FrameDiagEnabled()) {
+        fg_pair_late_.Add(std::max(0.0, late_ms));
+        fg_ready_late_.Add(std::max(0.0, ready_late_ms));
+        fg_frame_age_.Add(std::max(0.0, decode_age_ms));
+        fg_stage_nr_.Add(std::max(0.0, frame.nr_ms));
+        fg_stage_sr_.Add(std::max(0.0, frame.sr_ms));
+        fg_stage_fg_.Add(std::max(0.0, frame.fg_ms));
+        if (late_ms > 5.0) {
+            ++fg_deadline_misses_;
+            if (std::strcmp(cause, "nr") == 0) {
+                ++fg_late_nr_;
+            } else if (std::strcmp(cause, "fg") == 0) {
+                ++fg_late_fg_;
+            } else if (std::strcmp(cause, "sr") == 0) {
+                ++fg_late_sr_;
+            } else if (std::strcmp(cause, "submit") == 0) {
+                ++fg_late_submit_;
+            } else if (std::strcmp(cause, "source") == 0) {
+                ++fg_late_source_;
+            } else {
+                ++fg_late_scheduler_;
+            }
+        }
+        static const bool trace = std::getenv("BRP_FG_TRACE") != nullptr;
+        if (trace || late_ms > 8.0) {
+            LogPrintf(LogLevel::Info,
+                      "fgtrace: id=%llu gen=%d pair=%llu due=%.3f pres=%.3f "
+                      "late=%.2f ready_late=%.2f age_dec=%.2f age_src=%.2f "
+                      "nr=%.2f sr=%.2f fg=%.2f q=%zu slots=%d cause=%s",
+                      static_cast<unsigned long long>(frame.frame_id),
+                      frame.generated ? 1 : 0,
+                      static_cast<unsigned long long>(frame.pair), frame.due, present_s,
+                      late_ms, ready_late_ms, decode_age_ms, source_age_ms,
+                      frame.nr_ms, frame.sr_ms, frame.fg_ms, fg_pending_.size(),
+                      frame.slots, cause);
+        }
+    }
     if (!frame.shared) {
+        if (!frame.generated) {
+            ++fg_pairs_aborted_;
+            ++fg_real_drops_;
+        } else {
+            ++fg_generated_drops_;
+        }
+        ++fg_pairs_dropped_;
         return false;
     }
     const int width = fg_dx12_w_ > 0 ? fg_dx12_w_ : video_frame_.width;
     const int height = fg_dx12_h_ > 0 ? fg_dx12_h_ : video_frame_.height;
     if (width <= 0 || height <= 0) {
+        if (!frame.generated) {
+            ++fg_pairs_aborted_;
+            ++fg_real_drops_;
+        } else {
+            ++fg_generated_drops_;
+        }
+        ++fg_pairs_dropped_;
         return false;
     }
     if (!stream_dx12_->DrawShared(frame.shared, width, height, video_frame_.pq)) {
+        if (!frame.generated) {
+            ++fg_pairs_aborted_;
+            ++fg_real_drops_;
+        } else {
+            ++fg_generated_drops_;
+        }
+        ++fg_pairs_dropped_;
         return false;
+    }
+    if (!frame.generated) {
+        ++fg_pairs_completed_;
+        if (ai_worker_active_ && ai_worker_) {
+            // The real frame is the last frame of a worker pair. Only now may
+            // the worker reuse that output set.
+            ai_worker_->Consume(frame.set,
+                                static_cast<std::int32_t>(
+                                    brp::media::aiipc::PairKind::FrameGeneration));
+        }
+        if (brp::diag::FrameDiagEnabled()) {
+            fg_gate_wait_.Add(std::max(0.0, (now_ - frame.queued_at) * 1000.0));
+        }
     }
     if (now_ - frame.due > 0.005) {
         ++fg_due_late_;
@@ -4854,12 +5434,19 @@ bool NextApp::EnsureNr(int width, int height) {
     if (const char* env = std::getenv("BRP_NR_DIR")) {
         dir = std::filesystem::path(env);
     }
+    // SystemInfo already resolves the same directory that DLSS-G uses. Reuse
+    // it so the standalone NR path cannot disagree with the native generator
+    // about where the NGX runtime lives (the old exe-relative candidate was
+    // one directory short for build-perf\\Release).
+    if (dir.empty() && !system_.nr_dir.empty()) {
+        dir = std::filesystem::path(system_.nr_dir);
+    }
     const std::filesystem::path exe_dir(system_.exe_dir);
     if (dir.empty()) {
         const std::filesystem::path candidates[] = {
             exe_dir / "nr" / "native",
             exe_dir / "neuralscreen" / "native",
-            exe_dir / ".." / "third_party" / "neuralscreen" / "native",
+            exe_dir / ".." / ".." / "third_party" / "neuralscreen" / "native",
         };
         for (const auto& candidate : candidates) {
             std::error_code ec;
@@ -4883,16 +5470,39 @@ bool NextApp::EnsureNr(int width, int height) {
         }
     }
     if (dir.empty()) {
+        LogPrintf(LogLevel::Warning, "[next] neural render runtime missing");
         Toast(L"Neural render runtime missing (nr\\native)", true);
         nr_failed_ = true;
         return false;
     }
     brp::media::NvDlssnr::Options options = NeuralOptionsFrom(settings_.ai);
 
+    if (NrAsyncEnabled() && stream_dx12_) {
+        nr_async_ = std::make_unique<brp::media::AsyncNeural>();
+        std::string async_detail;
+        if (nr_async_->Start((dir / "nvngx.dll").wstring(), dir.wstring(), width,
+                             height, options, async_detail)) {
+            nr_ready_ = true;
+            nr_w_ = width;
+            nr_h_ = height;
+            nr_ms_ = 0.0;
+            LogPrintf(LogLevel::Info,
+                      "[next] neural render async ready %dx%d from %s (deadline %.1f ms)",
+                      width, height, dir.string().c_str(),
+                      NrAsyncDeadlineSec() * 1000.0);
+            return true;
+        }
+        LogPrintf(LogLevel::Warning,
+                  "[next] async neural render unavailable (%s); using synchronous",
+                  async_detail.c_str());
+        nr_async_.reset();
+    }
+
     dlssnr_ = std::make_unique<brp::media::NvDlssnr>();
     std::string detail;
     if (!dlssnr_->Start((dir / "nvngx.dll").wstring(), dir.wstring(), width, height,
                         options, detail)) {
+        LogPrintf(LogLevel::Warning, "[next] neural render: %s", detail.c_str());
         Toast(L"Neural render: " + Widen(detail), true);
         dlssnr_.reset();
         nr_failed_ = true;
@@ -4902,10 +5512,18 @@ bool NextApp::EnsureNr(int width, int height) {
     nr_w_ = width;
     nr_h_ = height;
     nr_ms_ = 0.0;
+    LogPrintf(LogLevel::Info, "[next] neural render ready %dx%d from %s", width, height,
+              dir.string().c_str());
     return true;
 }
 
 void NextApp::StopNr() {
+    nr_awaiting_ = false;
+    nr_deadline_at_ = -1.0;
+    if (nr_async_) {
+        nr_async_->Stop();
+        nr_async_.reset();
+    }
     if (dlssnr_) {
         dlssnr_->Stop();
         dlssnr_.reset();
@@ -4913,9 +5531,21 @@ void NextApp::StopNr() {
     nr_ready_ = false;
     nr_w_ = 0;
     nr_h_ = 0;
+    if (nr_scratch_pool_) {
+        // The swap in EnhanceNeural moves the frame's pool token with the
+        // pooled vector, so stop must return that storage instead of dropping
+        // the token with a plain vector swap.
+        nr_scratch_pool_->Give(std::move(nr_scratch_));
+        nr_scratch_pool_.reset();
+    } else {
+        std::vector<std::uint8_t>().swap(nr_scratch_);
+    }
 }
 
 bool NextApp::NeuralInWorkerWanted() const {
+    if (AiStagesDisabled()) {
+        return false;
+    }
     if (std::getenv("BRP_NR_MAIN")) {
         return false;  // diagnostic: force the standalone NR path
     }
@@ -4924,7 +5554,32 @@ bool NextApp::NeuralInWorkerWanted() const {
            !settings_.ai.SrWantsFsr(system_.gpu.nvidia);
 }
 
+bool NextApp::NrAsyncEnabled() const {
+    // The async stage is functionally safe, but on this driver it measured a
+    // higher frame age than the synchronous path because NR still has to finish
+    // before SR/FG can start. Keep it opt-in until a one-pair lookahead stage
+    // can overlap it with presentation.
+    static const bool enabled = [] {
+        const char* value = std::getenv("BRP_NR_ASYNC");
+        return value != nullptr && value[0] != '\0' && std::atoi(value) != 0;
+    }();
+    return enabled;
+}
+
+double NextApp::NrAsyncDeadlineSec() const {
+    static const double seconds = [] {
+        const char* value = std::getenv("BRP_NR_DEADLINE_MS");
+        const double ms = value != nullptr ? std::atof(value) : 10.0;
+        return (ms > 0.0 ? std::min(ms, 50.0) : 10.0) / 1000.0;
+    }();
+    return seconds;
+}
+
 void NextApp::EnhanceNeural(media::DecodedFrame& frame) {
+    if (nr_async_ && nr_async_->ready()) {
+        // The DX12 presentation path owns the asynchronous NR stage.
+        return;
+    }
     if (dlss_fg_ && dlss_fg_->ready() && dlss_fg_->neural_in_worker()) {
         // NR runs inside the DLSS-G worker; the standalone probe is stale and
         // must not be shown as the live NR time. The worker's `fg` field is
@@ -4932,8 +5587,8 @@ void NextApp::EnhanceNeural(media::DecodedFrame& frame) {
         nr_ms_ = 0.0;
         return;
     }
-    if (!settings_.ai.neural_render || nr_failed_ || frame.rgba.empty() || frame.pq ||
-        frame.duplicate) {
+    if (AiStagesDisabled() || !settings_.ai.neural_render || nr_failed_ ||
+        frame.rgba.empty() || frame.pq || frame.duplicate) {
         // HDR frames go straight through, and a repeated content frame has no
         // new detail for the network.
         return;
@@ -4941,11 +5596,32 @@ void NextApp::EnhanceNeural(media::DecodedFrame& frame) {
     if (!EnsureNr(frame.width, frame.height)) {
         return;
     }
-    std::vector<std::uint8_t> out;
+    // EnsureNr may have just started the asynchronous backend. It owns the
+    // frame from here; the synchronous object does not exist in that mode.
+    if (nr_async_ && nr_async_->ready()) {
+        return;
+    }
+    if (!dlssnr_) {
+        return;
+    }
     std::string detail;
-    if (dlssnr_->Process(frame.rgba.data(), frame.width, frame.height, out, detail) &&
-        !out.empty()) {
-        frame.rgba = std::move(out);
+    const long long nr_start = brp::diag::FrameDiagEnabled() ? brp::diag::QpcNow() : 0;
+    const double nr_wall_start = SecondsNow();
+    const bool nr_ok = dlssnr_->Process(frame.rgba.data(), frame.width, frame.height,
+                                        nr_scratch_, detail);
+    stage_.nr_ms = (SecondsNow() - nr_wall_start) * 1000.0;
+    if (brp::diag::FrameDiagEnabled()) {
+        nr_last_ms_ = brp::diag::QpcDeltaMs(nr_start, brp::diag::QpcNow());
+        nr_process_.Add(nr_last_ms_);
+    }
+    if (nr_ok && !nr_scratch_.empty()) {
+        // The worker copied the input before writing the result. Swap in the
+        // reused output vector; the old frame vector remains as the next
+        // scratch buffer, so no per-frame vector allocation is needed. The
+        // pool token must travel with the pooled vector, not with the frame's
+        // current pixels, or disconnect could strand an outstanding lease.
+        frame.rgba.swap(nr_scratch_);
+        frame.cpu_pool.swap(nr_scratch_pool_);
         nr_ms_ = dlssnr_->last_ms();
     } else {
         Toast(L"Neural render stopped: " + Widen(detail), true);
@@ -4960,13 +5636,18 @@ void NextApp::ToggleWatch(bool watching) {
             Toast(L"Connect to a console first", true);
             return;
         }
-        media::DecodedFrame stale;
-        for (int i = 0; i < 8 && streaming_->TakeFrame(stale, 0, false); ++i) {
-            // Drop pre-watch frames so the first shown frame is current.
-        }
+        LogVideoMemory("watch-enter", decode_device_);
+        // Drop pre-watch frames so the first shown frame is current. This is a
+        // diagnostic discard, not presentation policy: pre-watch frames were
+        // never shown and must not increment drop/duplicate counters.
+        streaming_->DiscardQueuedFrames();
         watching_ = true;
+        ai_worker_failed_ = false;
         disconnect_armed_ = false;
         have_frame_ = false;
+        video_frame_ = media::DecodedFrame{};
+        source_frame_w_ = 0;
+        source_frame_h_ = 0;
         redraw_needed_ = true;
         video_phase_ = 0.0;
         last_source_refresh_ = 0;
@@ -4977,7 +5658,40 @@ void NextApp::ToggleWatch(bool watching) {
         video_intervals_.Reset();
         present_intervals_.Reset();
         frame_age_.Reset();
-        present_fail_ = 0;
+        fg_pair_late_.Reset();
+        fg_ready_late_.Reset();
+        fg_frame_age_.Reset();
+        fg_stage_nr_.Reset();
+        fg_stage_sr_.Reset();
+        fg_stage_fg_.Reset();
+        ai_worker_delivery_.Reset();
+        ai_worker_last_delivery_ms_ = 0.0;
+        fg_deadline_misses_ = 0;
+        fg_late_nr_ = 0;
+        fg_late_fg_ = 0;
+        fg_late_sr_ = 0;
+        fg_late_submit_ = 0;
+        fg_late_scheduler_ = 0;
+        fg_late_source_ = 0;
+        nr_late_skips_ = 0;
+        nr_stale_results_ = 0;
+        nr_awaiting_ = false;
+        nr_deadline_at_ = -1.0;
+        present_lost_ = 0;
+        refresh_holds_rate_ = 0;
+        refresh_holds_seen_ =
+            stream_dx12_
+                ? stream_dx12_->refresh_holds()
+                : (ActivePresenter() ? ActivePresenter()->refresh_holds() : 0);
+        present_refresh_seen_ =
+            stream_dx12_
+                ? stream_dx12_->present_refresh_count()
+                : (ActivePresenter() ? ActivePresenter()->present_refresh_count() : 0);
+        present_refresh_hz_ = 0.0;
+        display_shown_last_ = display_shown_.load();
+        display_rate_ = 0;
+        stats_at_ = -1.0;
+        loop_intervals_.Reset();
         last_video_shown_at_ = -1.0;
         // Keep the DLSS-G worker alive between sessions. Starting and stopping
         // it costs seconds (worker, NGX context and job object); hiding its
@@ -4993,21 +5707,34 @@ void NextApp::ToggleWatch(bool watching) {
         // window has its own device, so the feature must be created again.
         StopFsrFg();
         fsr_fg_failed_ = false;
-        if (dlss_sr_) {
+        if (!settings_.ai.frame_generation ||
+            settings_.ai.fg_backend != AiBackend::DlssFg) {
+            StopDlssFgDx12();
+        }
+        // Session reuse: the decode device and the DX12 surface are stable
+        // across reconnects, so SR and DLSS-G can keep their NGX features.
+        // Recreating them per cycle is the measured +120 MB/cycle path.
+        const bool reuse_ngx = NgxReuseEnabled() && stream_dx12_ && dlss_sr_ &&
+                               dlss_sr_->ready();
+        LogVideoMemory("watch-before-sr-shutdown", decode_device_);
+        if (dlss_sr_ && !reuse_ngx) {
             dlss_sr_->Shutdown();
         }
+        LogVideoMemory("watch-after-sr-shutdown", decode_device_);
         if (fsr_) {
             fsr_->Shutdown();
         }
         fsr_provider_.clear();
         fsr_ready_ = false;
         fsr_failed_ = false;
-        dlss_ready_ = false;
         dlss_failed_ = false;
         dlss_process_failures_ = 0;
         fg_dx12_failed_ = false;
-        dlss_in_w_ = 0;
-        dlss_in_h_ = 0;
+        if (!reuse_ngx) {
+            dlss_ready_ = false;
+            dlss_in_w_ = 0;
+            dlss_in_h_ = 0;
+        }
         HideNvidiaOverlay();
         if (!EnsureStreamSurface()) {
             watching_ = false;
@@ -5015,6 +5742,25 @@ void NextApp::ToggleWatch(bool watching) {
                 window_->Show();
             }
             return;
+        }
+        LogVideoMemory("watch-surface-ready", decode_device_);
+        {
+            int ai_input_w = 1920;
+            int ai_input_h = 1080;
+            switch (settings_.streaming.input) {
+                case Resolution::R1440:
+                    ai_input_w = 2560;
+                    ai_input_h = 1440;
+                    break;
+                case Resolution::R2160:
+                    ai_input_w = 3840;
+                    ai_input_h = 2160;
+                    break;
+                default:
+                    break;
+            }
+            StartAiWorker(ai_input_w, ai_input_h);
+            now_ = SecondsNow();
         }
         // The app window steps out of the way: the stream window is the only
         // video surface, with no D2D UI, no menu swapchain and no title bar.
@@ -5027,16 +5773,31 @@ void NextApp::ToggleWatch(bool watching) {
         }
     } else {
         watching_ = false;
+        // Stop the AI worker before touching the decoder or in-process AI
+        // features: it owns every enhancement allocation for this session.
+        StopAiWorker();
+        LogVideoMemory("unwatch-enter", decode_device_);
         have_frame_ = false;
+        // Drop the standing frame before stopping the decoder: this releases
+        // any GPU slot lease held by the presenter instead of keeping a
+        // texture ring alive for the whole session.
+        video_frame_ = media::DecodedFrame{};
+        source_frame_w_ = 0;
+        source_frame_h_ = 0;
         SetOverlayControl(false);
         StopNr();
-        StopFsrFg();
-        fsr_fg_failed_ = false;
-        if (dlss_fg_dx12_) {
-            dlss_fg_dx12_->Stop();
-            dlss_fg_dx12_.reset();
+        LogVideoMemory("unwatch-after-nr", decode_device_);
+        if (NgxReuseEnabled() && dlss_fg_dx12_) {
+            // Keep the NGX feature and its D3D12 device; only the old stream's
+            // shared inputs and history are session-owned.
+            SuspendDlssFgDx12();
+        } else {
+            StopDlssFgDx12();
         }
-        fg_pending_.clear();
+        LogVideoMemory("unwatch-after-fg", decode_device_);
+        StopFsrFg();
+        LogVideoMemory("unwatch-after-fsrfg", decode_device_);
+        fsr_fg_failed_ = false;
         if (dlss_fg_) {
             dlss_fg_->Hide();
         }
@@ -5063,6 +5824,7 @@ void NextApp::ToggleWatch(bool watching) {
             ::ShowWindow(window_->hwnd(), SW_HIDE);
         }
         Resize();
+        LogVideoMemory("unwatch-end", decode_device_);
     }
 }
 
@@ -5156,7 +5918,7 @@ void NextApp::StartPadThread() {
             if (diagnostics && streaming_ && streaming_->Connected() &&
                 wifi_now - last_ping > std::chrono::seconds(1)) {
                 last_ping = wifi_now;
-                const std::string host = streaming_->Profile().host;
+                const std::string host = streaming_->ActiveHost();
                 ping_ms_.store(host.empty() ? -1 : PingMs(host));
             }
             if (streaming_ && streaming_->Connected()) {
@@ -5253,12 +6015,391 @@ bool NextApp::OpenAudio() {
     return false;
 }
 
-bool NextApp::EnsureDlssSr(int input_width, int input_height) {
-    if (!settings_.ai.super_resolution || !system_.dlss_sr || dlss_failed_) {
+bool NextApp::AiWorkerEnabled() const {
+    return AiWorkerRequested() && !ai_worker_failed_;
+}
+
+bool NextApp::StartAiWorker(int input_width, int input_height) {
+    if (ai_worker_active_) {
+        return true;
+    }
+    const bool use_fsr = settings_.ai.SrWantsFsr(system_.gpu.nvidia);
+    const bool fsr_fg = settings_.ai.frame_generation &&
+                        settings_.ai.fg_backend == AiBackend::FsrFg;
+    if (!AiWorkerEnabled() || !system_.gpu.nvidia ||
+        !settings_.ai.super_resolution) {
         return false;
     }
-    if (dlss_ready_ && dlss_in_w_ == input_width && dlss_in_h_ == input_height) {
+    if (use_fsr) {
+        // FSR SR is supported in the worker. FSR-G needs the existing motion
+        // estimator and single-output-set ownership, so it stays on the proven
+        // in-process path rather than shipping a lower-quality variant.
+        if (!system_.fsr_sr || system_.fsr_dir.empty() || fsr_fg) {
+            return false;
+        }
+    } else if (!system_.dlss_sr) {
+        return false;
+    }
+    if (settings_.ai.sr_output == Resolution::Native && !stream_window_) {
+        // Native output is defined by the stream window; wait until Watch has
+        // created it instead of initializing the worker at the wrong size.
+        return false;
+    }
+    if (input_width <= 0 || input_height <= 0) {
+        input_width = 1920;
+        input_height = 1080;
+    }
+    const bool dlaa = !use_fsr && (settings_.ai.sr_quality >= 5 ||
+                                    settings_.ai.sr_output == Resolution::R1080);
+    int out_w = input_width;
+    int out_h = input_height;
+    int in_w = input_width;
+    int in_h = input_height;
+    int quality = 5;
+    if (use_fsr) {
+        if (settings_.ai.sr_output == Resolution::R2160) {
+            out_w = 3840;
+            out_h = 2160;
+        } else if (settings_.ai.sr_output == Resolution::R1440) {
+            out_w = 2560;
+            out_h = 1440;
+        } else if (stream_window_) {
+            out_w = std::max(stream_window_->width(), input_width);
+            out_h = std::max(stream_window_->height(), input_height);
+        }
+        if (out_w <= input_width || out_h <= input_height) {
+            out_w = input_width;
+            out_h = input_height;
+        }
+        const int fsr_quality = std::clamp(settings_.ai.fsr_quality, 0, 4);
+        if (fsr_quality == 0) {
+            out_w = input_width;
+            out_h = input_height;
+            in_w = input_width;
+            in_h = input_height;
+        } else {
+            static const float kRatio[5] = {1.0f, 1.5f, 1.7f, 2.0f, 3.0f};
+            const float ratio = kRatio[fsr_quality];
+            in_w = std::max(64, static_cast<int>(out_w / ratio) / 2 * 2);
+            in_h = std::max(64, static_cast<int>(out_h / ratio) / 2 * 2);
+            in_w = std::min(in_w, input_width);
+            in_h = std::min(in_h, input_height);
+        }
+    } else if (!dlaa) {
+        if (settings_.ai.sr_output == Resolution::R2160) {
+            out_w = 3840;
+            out_h = 2160;
+        } else if (settings_.ai.sr_output == Resolution::R1440) {
+            out_w = 2560;
+            out_h = 1440;
+        } else if (stream_window_) {
+            out_w = std::max(stream_window_->width(), input_width);
+            out_h = std::max(stream_window_->height(), input_height);
+        }
+        if (out_w <= input_width || out_h <= input_height) {
+            out_w = input_width;
+            out_h = input_height;
+        }
+        static const int kPercent[6] = {33, 50, 58, 66, 77, 100};
+        static const int kQuality[6] = {3, 0, 1, 2, 2, 5};
+        const int index = std::clamp(settings_.ai.sr_quality, 0, 5);
+        const int pct = kPercent[index];
+        quality = kQuality[index];
+        in_w = std::max(2, (out_w * pct / 100) / 2 * 2);
+        in_h = std::max(2, (out_h * pct / 100) / 2 * 2);
+        in_w = std::min(in_w, input_width);
+        in_h = std::min(in_h, input_height);
+        if (in_w * 4 >= input_width * 3 && in_h * 4 >= input_height * 3) {
+            in_w = input_width;
+            in_h = input_height;
+        }
+    }
+    int preset = 11;
+    switch (settings_.ai.sr_preset) {
+        case 1: preset = 11; break;
+        case 2: preset = 12; break;
+        case 3: preset = 13; break;
+        case 4: preset = 10; break;
+        default:
+            if (quality == 3) {
+                preset = 12;
+            } else if (quality == 0) {
+                preset = 13;
+            } else {
+                preset = 11;
+            }
+            break;
+    }
+
+    brp::media::AiWorkerClient::Config config;
+    config.input_w = input_width;
+    config.input_h = input_height;
+    config.sr_in_w = in_w;
+    config.sr_in_h = in_h;
+    config.sr_out_w = out_w;
+    config.sr_out_h = out_h;
+    config.preset = preset;
+    config.quality = quality;
+    config.fg_multiplier = EffectiveFgMultiplier();
+    config.frame_generation = !use_fsr && settings_.ai.frame_generation &&
+                              settings_.ai.fg_backend == AiBackend::DlssFg &&
+                              system_.dlss_fg && !system_.dlssg_dir.empty();
+    config.use_fsr = use_fsr;
+    config.fsr_quality = std::clamp(settings_.ai.fsr_quality, 0, 4);
+    config.fsr_variant = settings_.ai.sr_model == "fsr4"
+                             ? 1
+                             : (settings_.ai.sr_model == "fsr3" ? 2 : 0);
+    config.fsr_sharpness =
+        static_cast<float>(std::clamp(settings_.ai.fsr_sharpness, 0, 100)) / 100.0f;
+    config.neural_render = settings_.ai.neural_render && system_.nr_worker &&
+                           !system_.nr_dir.empty();
+    config.nr_style = std::clamp(settings_.ai.neural_style, 0, 2);
+    config.nr_passes = std::max(1, settings_.ai.neural_passes);
+    config.nr_intensity =
+        static_cast<float>(std::clamp(settings_.ai.neural_intensity, 0, 9999)) / 100.0f;
+    config.nr_tone =
+        static_cast<float>(std::clamp(settings_.ai.neural_tone, 0, 9999)) / 100.0f;
+    config.nr_structure =
+        static_cast<float>(std::clamp(settings_.ai.neural_structure, 0, 9999)) / 100.0f;
+    config.nr_skin =
+        static_cast<float>(std::clamp(settings_.ai.neural_skin, 0, 9999)) / 100.0f;
+    config.nr_work_scale =
+        static_cast<float>(std::clamp(settings_.ai.neural_scale, 1, 9999)) / 100.0f;
+    const std::filesystem::path exe_dir(system_.exe_dir);
+    config.worker_exe = (exe_dir / "veyla-ai-worker.exe").wstring();
+    std::error_code ec;
+    if (!std::filesystem::exists(config.worker_exe, ec)) {
+        LogPrintf(LogLevel::Warning,
+                  "[VEYLA_FIX][AI_WORKER_005] status=fallback reason=worker_missing");
+        return false;
+    }
+    config.ngx_dir = exe_dir.wstring();
+    if (!std::filesystem::exists(exe_dir / "nvngx_dlss.dll", ec)) {
+        const std::filesystem::path nested = exe_dir / "nvidia-ngx" / "runtime";
+        if (std::filesystem::exists(nested / "nvngx_dlss.dll", ec)) {
+            config.ngx_dir = nested.wstring();
+        }
+    }
+    config.nr_dir = system_.nr_dir;
+    config.dlssg_dir = system_.dlssg_dir;
+    config.fsr_dir = system_.fsr_dir;
+    config.log_dir = paths_.settings_file.parent_path().wstring();
+    config.session = ++ai_worker_session_;
+
+    // The worker must own the enhancement runtimes; release any in-process
+    // feature retained by the reconnect experiment before launching it.
+    StopNr();
+    StopDlssFgDx12();
+    StopFsrFg();
+    if (dlss_sr_) {
+        dlss_sr_->Shutdown();
+        dlss_ready_ = false;
+        dlss_in_w_ = 0;
+        dlss_in_h_ = 0;
+    }
+    if (fsr_) {
+        fsr_->Shutdown();
+        fsr_ready_ = false;
+        fsr_provider_.clear();
+    }
+    ai_worker_ = std::make_unique<brp::media::AiWorkerClient>();
+    std::string detail;
+    const double started = SecondsNow();
+    if (!ai_worker_->Start(config, detail)) {
+        ai_worker_.reset();
+        ai_worker_failed_ = true;
+        LogPrintf(LogLevel::Warning,
+                  "[VEYLA_FIX][AI_WORKER_005] status=fallback session=%llu reason=start_failed "
+                  "duration_ms=%.1f detail=%s",
+                  static_cast<unsigned long long>(config.session),
+                  (SecondsNow() - started) * 1000.0, detail.c_str());
+        return false;
+    }
+    ai_worker_active_ = true;
+    ai_worker_pending_ = false;
+    ai_worker_have_output_ = false;
+    ai_worker_need_reset_ = true;
+    ai_worker_output_w_ = out_w;
+    ai_worker_output_h_ = out_h;
+    ai_worker_sr_only_ = !config.frame_generation;
+    ai_worker_fsr_ = use_fsr;
+    ai_worker_deadline_at_ = -1.0;
+    fg_dx12_w_ = out_w;
+    fg_dx12_h_ = out_h;
+    fg_dx12_failed_ = false;
+    fg_pending_.clear();
+    fg_queued_new_ = false;
+    output_due_ = -1.0;
+    LogPrintf(LogLevel::Info,
+              "[VEYLA_FIX][AI_WORKER_005] status=active session=%llu pid=%lu input=%dx%d "
+              "sr=%dx%d->%dx%d fsr=%d fg=%d mult=%d nr=%d startup_ms=%.1f",
+              static_cast<unsigned long long>(config.session), ai_worker_->worker_pid(),
+              input_width, input_height, in_w, in_h, out_w, out_h, use_fsr ? 1 : 0,
+              config.frame_generation ? 1 : 0, config.fg_multiplier,
+              config.neural_render ? 1 : 0, ai_worker_->startup_ms());
+    LogGpuMemoryDetail("ai-worker-ready");
+    return true;
+}
+
+void NextApp::StopAiWorker() {
+    if (!ai_worker_ && !ai_worker_active_) {
+        return;
+    }
+    const std::uint64_t submitted = ai_worker_ ? ai_worker_->submitted() : 0;
+    const std::uint64_t outputs = ai_worker_ ? ai_worker_->outputs() : 0;
+    // Drop queued handles and the surface's opened wrappers before the client
+    // closes its duplicated handles.
+    fg_pending_.clear();
+    fg_queued_new_ = false;
+    output_due_ = -1.0;
+    if (stream_dx12_) {
+        stream_dx12_->ResetSharedCache();
+    }
+    if (ai_worker_) {
+        ai_worker_->Stop();
+        ai_worker_.reset();
+    }
+    ai_worker_active_ = false;
+    ai_worker_pending_ = false;
+    ai_worker_have_output_ = false;
+    ai_worker_deadline_at_ = -1.0;
+    ai_worker_pending_set_ = -1;
+    ai_worker_pending_kind_ = 0;
+    ai_worker_output_ = {};
+    ai_worker_need_reset_ = true;
+    redraw_needed_ = true;
+    LogPrintf(LogLevel::Info,
+              "[VEYLA_FIX][AI_WORKER_003] status=stopped session=%llu submitted=%llu "
+              "outputs=%llu",
+              static_cast<unsigned long long>(ai_worker_session_),
+              static_cast<unsigned long long>(submitted),
+              static_cast<unsigned long long>(outputs));
+    LogGpuMemoryDetail("ai-worker-stopped");
+}
+
+bool NextApp::PollAiWorker() {
+    if (!ai_worker_active_ || !ai_worker_) {
+        return false;
+    }
+    if (!ai_worker_->alive()) {
+        const std::string error = ai_worker_->error();
+        LogPrintf(LogLevel::Warning,
+                  "[VEYLA_FIX][AI_WORKER_006] status=fallback reason=worker_exited "
+                  "detail=%s",
+                  error.c_str());
+        StopAiWorker();
+        ai_worker_failed_ = true;
+        if (!ai_worker_notice_shown_) {
+            ai_worker_notice_shown_ = true;
+            Toast(L"AI worker stopped; using in-process enhancements", true);
+        }
+        return false;
+    }
+    brp::media::AiWorkerClient::Output output;
+    if (ai_worker_->Poll(output)) {
+        if (output.frame_id != ai_worker_frame_id_) {
+            LogPrintf(LogLevel::Warning,
+                      "[VEYLA_FIX][AI_SESSION_008] status=stale_result frame=%llu expected=%llu",
+                      static_cast<unsigned long long>(output.frame_id),
+                      static_cast<unsigned long long>(ai_worker_frame_id_));
+            return false;
+        }
+        ai_worker_output_ = output;
+        ai_worker_have_output_ = true;
+        ai_worker_pending_ = false;
+        ai_worker_deadline_at_ = -1.0;
+        ai_worker_last_delivery_ms_ =
+            ai_worker_submit_steady_ms_ > 0.0
+                ? output.received_ms - ai_worker_submit_steady_ms_
+                : 0.0;
+        if (brp::diag::FrameDiagEnabled()) {
+            ai_worker_delivery_.Add(std::max(0.0, ai_worker_last_delivery_ms_));
+        }
+        if (ai_worker_->outputs() == 1) {
+            LogPrintf(LogLevel::Info,
+                      "[VEYLA_FIX][AI_WORKER_010] status=first_output session=%llu "
+                      "frame=%llu latency_ms=%.1f startup_ms=%.1f",
+                      static_cast<unsigned long long>(ai_worker_->session()),
+                      static_cast<unsigned long long>(output.frame_id),
+                      std::max(0.0, (now_ - stage_.pull_ms) * 1000.0),
+                      ai_worker_->startup_ms());
+        }
         return true;
+    }
+    if (ai_worker_pending_ && now_ >= ai_worker_deadline_at_) {
+        LogPrintf(LogLevel::Warning,
+                  "[VEYLA_FIX][AI_IPC_007] status=timeout frame=%llu elapsed_ms=%.1f",
+                  static_cast<unsigned long long>(ai_worker_frame_id_),
+                  std::max(0.0, (now_ - stage_.pull_ms) * 1000.0));
+        StopAiWorker();
+        ai_worker_failed_ = true;
+        return false;
+    }
+    return false;
+}
+
+void NextApp::SubmitAiWorker(const media::DecodedFrame& frame) {
+    if (!ai_worker_active_ || !ai_worker_) {
+        return;
+    }
+    std::string detail;
+    const bool reset = ai_worker_need_reset_;
+    if (!ai_worker_->Submit(frame, reset, detail)) {
+        LogPrintf(LogLevel::Warning,
+                  "[VEYLA_FIX][AI_WORKER_006] status=fallback reason=submit_failed "
+                  "frame=%llu detail=%s",
+                  static_cast<unsigned long long>(frame.id), detail.c_str());
+        StopAiWorker();
+        ai_worker_failed_ = true;
+        return;
+    }
+    ai_worker_need_reset_ = false;
+    ai_worker_pending_ = true;
+    ai_worker_frame_id_ = frame.id;
+    ai_worker_submit_steady_ms_ = SteadyNowMs();
+    // StartAiWorker can block for several seconds; never derive a deadline from
+    // the pre-block presentation clock. The first evaluated frame includes
+    // NGX/NR warm-up, so it gets a bounded 3 s budget; steady state stays 250 ms.
+    const double budget = ai_worker_ && ai_worker_->outputs() == 0 ? 3.0 : 0.25;
+    ai_worker_deadline_at_ = SecondsNow() + budget;
+}
+
+void NextApp::PrefetchAiWorker() {
+    if (!ai_worker_active_ || !ai_worker_ || ai_worker_pending_ ||
+        ai_worker_have_output_) {
+        return;
+    }
+    media::DecodedFrame frame;
+    bool have_unique = false;
+    // A 30 fps game in a 60 fps container leaves a repeat between every pair.
+    // Skip those while the current pair is presenting so the one-pair lookahead
+    // can actually feed the worker; the normal path would discard them later.
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (!PullFrame(frame)) {
+            return;
+        }
+        if (!frame.duplicate && !frame.pq) {
+            have_unique = true;
+            break;
+        }
+    }
+    if (!have_unique) {
+        return;
+    }
+    video_frame_ = std::move(frame);
+    have_frame_ = true;
+    stage_ = FrameStage{};
+    stage_.id = video_frame_.id;
+    stage_.source_ms = video_frame_.source_ms;
+    stage_.decoded_ms = video_frame_.decoded_ms;
+    stage_.pull_ms = SecondsNow();
+    SubmitAiWorker(video_frame_);
+}
+
+bool NextApp::EnsureDlssSr(int input_width, int input_height) {
+    if (AiStagesDisabled() || !settings_.ai.super_resolution || !system_.dlss_sr ||
+        dlss_failed_) {
+        return false;
     }
     // NVIDIA's quality ladder is a render-scale ladder. The console frame is
     // downscaled to the selected percentage first, then DLSS reconstructs the
@@ -5348,6 +6489,15 @@ bool NextApp::EnsureDlssSr(int input_width, int input_height) {
             }
             break;
     }
+    // Per-frame fast path: the live feature already has this exact geometry,
+    // preset and quality. Only a reconnect/resolution/settings change reaches
+    // the recreate path below.
+    if (dlss_sr_->Matches(in_w, in_h, out_w, out_h, preset, quality)) {
+        dlss_ready_ = true;
+        dlss_in_w_ = input_width;
+        dlss_in_h_ = input_height;
+        return true;
+    }
     ID3D11Device* sr_device =
         decode_device_ ? decode_device_ : (ActivePresenter() ? ActivePresenter()->device() : nullptr);
     ID3D11DeviceContext* sr_context =
@@ -5358,6 +6508,20 @@ bool NextApp::EnsureDlssSr(int input_width, int input_height) {
         Toast(L"DLSS SR: no D3D11 device for the shared textures", true);
         return false;
     }
+    // Reinitializing closes the old shared output handles. Drop the surface's
+    // opened wrappers and the generator's cached SR inputs before a recycled
+    // HANDLE value can point at a stale texture; this also waits for the last
+    // submitted command list. The matching path must not clear them.
+    const bool recreate = !dlss_sr_->Matches(in_w, in_h, out_w, out_h, preset, quality);
+    if (recreate) {
+        if (stream_dx12_) {
+            stream_dx12_->ResetSharedCache();
+        }
+        if (dlss_fg_dx12_) {
+            dlss_fg_dx12_->InvalidateSharedInputs();
+        }
+    }
+    LogVideoMemory("sr-before-init", decode_device_);
     // NGX can return OutOfDate for a few hundred milliseconds after a stream
     // reconnect tears down the previous feature. That is transient; marking
     // DLSS permanently failed here used to disable SR for the whole session
@@ -5386,6 +6550,8 @@ bool NextApp::EnsureDlssSr(int input_width, int input_height) {
     dlss_ready_ = true;
     dlss_in_w_ = input_width;
     dlss_in_h_ = input_height;
+    LogGpuMemoryDetail("sr-ready");
+    LogVideoMemory("sr-ready", decode_device_);
     return true;
 }
 
@@ -5507,7 +6673,8 @@ void NextApp::UpdateGlobalMotion(int width, int height, int out_width,
 }
 
 bool NextApp::EnsureDlssFgDx12(int width, int height) {
-    if (!settings_.ai.frame_generation ||
+    if (AiStagesDisabled() || FrameGenerationDisabledForDiag() ||
+        !settings_.ai.frame_generation ||
         settings_.ai.fg_backend != AiBackend::DlssFg) {
         return false;
     }
@@ -5525,18 +6692,19 @@ bool NextApp::EnsureDlssFgDx12(int width, int height) {
         return false;
     }
     const int multiplier = EffectiveFgMultiplier();
-    if (dlss_fg_dx12_ && fg_dx12_w_ == width && fg_dx12_h_ == height &&
+    if (dlss_fg_dx12_ && dlss_fg_dx12_->available() && fg_dx12_w_ == width &&
+        fg_dx12_h_ == height &&
         dlss_fg_dx12_->requested_multiplier() == multiplier) {
+        if (dlss_fg_dx12_->session_suspended()) {
+            fg_dx12_reset_ = true;
+        }
         return true;
     }
     if (width <= 0 || height <= 0) {
         return false;
     }
-    if (dlss_fg_dx12_) {
-        dlss_fg_dx12_->Stop();
-        dlss_fg_dx12_.reset();
-    }
-    if (!system_.gpu.nvidia || !system_.dlss_fg || system_.nr_dir.empty()) {
+    StopDlssFgDx12();
+    if (!system_.gpu.nvidia || !system_.dlss_fg || system_.dlssg_dir.empty()) {
         fg_dx12_failed_ = true;
         Toast(L"DLSS-G runtime missing", true);
         return false;
@@ -5548,7 +6716,7 @@ bool NextApp::EnsureDlssFgDx12(int width, int height) {
     }
     dlss_fg_dx12_ = std::make_unique<brp::media::NvDlssFg>();
     std::string detail;
-    if (!dlss_fg_dx12_->Start(decode_device_, system_.nr_dir, width, height, multiplier,
+    if (!dlss_fg_dx12_->Start(decode_device_, system_.dlssg_dir, width, height, multiplier,
                               detail,
                               dlss_sr_ ? dlss_sr_->device12() : nullptr)) {
         dlss_fg_dx12_.reset();
@@ -5560,6 +6728,9 @@ bool NextApp::EnsureDlssFgDx12(int width, int height) {
     fg_dx12_w_ = width;
     fg_dx12_h_ = height;
     fg_pending_.clear();
+    fg_dx12_reset_ = true;
+    LogGpuMemoryDetail("fg-ready");
+    LogVideoMemory("fg-ready", decode_device_);
     const int effective = dlss_fg_dx12_->effective_multiplier();
     const int requested = dlss_fg_dx12_->requested_multiplier();
     LogPrintf(LogLevel::Info,
@@ -5648,6 +6819,11 @@ bool NextApp::EnsureFsr(int input_width, int input_height) {
         Toast(L"FSR: no D3D11 device for the adapter", true);
         return false;
     }
+    // FSR reinitialization replaces its shared output handle. Retire opened
+    // DX12 wrappers first so a reused numeric handle cannot show an old frame.
+    if (stream_dx12_) {
+        stream_dx12_->ResetSharedCache();
+    }
     std::string detail;
     if (!fsr_->Initialize(sr_device, sr_context, in_w, in_h, out_w, out_h, variant, false,
                           detail)) {
@@ -5715,6 +6891,75 @@ bool NextApp::EnsureFsrFg(int width, int height) {
     return true;
 }
 
+void NextApp::LogGpuMemoryDetail(const char* tag) {
+    const std::uint64_t sr_bytes = dlss_sr_ ? dlss_sr_->resource_bytes() : 0;
+    const std::uint64_t fg_bytes = dlss_fg_dx12_ ? dlss_fg_dx12_->resource_bytes() : 0;
+    const int sr_live = (dlss_sr_ && dlss_sr_->ready()) ? 1 : 0;
+    const int fg_live = (dlss_fg_dx12_ && dlss_fg_dx12_->available()) ? 1 : 0;
+    PROCESS_MEMORY_COUNTERS_EX memory{};
+    memory.cb = sizeof(memory);
+    K32GetProcessMemoryInfo(::GetCurrentProcess(),
+                            reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory),
+                            sizeof(memory));
+    LogPrintf(LogLevel::Info,
+              "gpu-mem-detail: %s ngx-features %d sr-live %d fg-live %d "
+              "veyla-owned %llu MB (sr %llu, fg %llu) process-private %llu MB "
+              "working-set %llu MB",
+              tag, brp::media::NgxLiveFeatureCount(), sr_live, fg_live,
+              (sr_bytes + fg_bytes) / (1024ull * 1024ull),
+              sr_bytes / (1024ull * 1024ull), fg_bytes / (1024ull * 1024ull),
+              static_cast<unsigned long long>(memory.PrivateUsage) /
+                  (1024ull * 1024ull),
+              static_cast<unsigned long long>(memory.WorkingSetSize) /
+                  (1024ull * 1024ull));
+}
+
+void NextApp::StopDlssFgDx12() {
+    // The pending queue contains producer-owned shared handles. Retire it
+    // before the generator closes those handles, and clear the surface cache
+    // only after the wait so a recycled numeric HANDLE cannot alias the old
+    // ID3D12Resource.
+    fg_pending_.clear();
+    fg_queued_new_ = false;
+    output_due_ = -1.0;
+    fg_dx12_reset_ = true;
+    LogVideoMemory("fg-stop-enter", decode_device_);
+    if (dlss_fg_dx12_) {
+        dlss_fg_dx12_->Stop();
+        dlss_fg_dx12_.reset();
+    }
+    fg_dx12_w_ = 0;
+    fg_dx12_h_ = 0;
+    LogVideoMemory("fg-stop-after-release", decode_device_);
+    if (stream_dx12_) {
+        stream_dx12_->ResetSharedCache();
+    }
+    LogGpuMemoryDetail("fg-stop-after-cache");
+    LogVideoMemory("fg-stop-after-cache", decode_device_);
+}
+
+void NextApp::SuspendDlssFgDx12() {
+    fg_pending_.clear();
+    fg_queued_new_ = false;
+    output_due_ = -1.0;
+    fg_dx12_reset_ = true;
+    fg_gate_blocks_ = 0;
+    const bool keep_ngx = NgxReuseEnabled() && dlss_sr_ && dlss_sr_->ready();
+    if (dlss_fg_dx12_) {
+        // The feature, its D3D12 device/queue and its output ring stay alive.
+        // When SR is retained too, its shared handles still name the same
+        // textures, so keep the opened wrappers and the surface cache.
+        dlss_fg_dx12_->SuspendSession(keep_ngx);
+        LogPrintf(LogLevel::Info,
+                  "[next] DLSS-G suspended for reconnect (feature retained, srh=%d)",
+                  keep_ngx ? 1 : 0);
+    }
+    if (stream_dx12_ && !keep_ngx) {
+        stream_dx12_->ResetSharedCache();
+    }
+    LogGpuMemoryDetail("fg-suspended");
+}
+
 void NextApp::StopFsrFg() {
     if (fsr_fg_dx12_) {
         fsr_fg_dx12_->Stop();
@@ -5771,16 +7016,16 @@ bool NextApp::EnsureDlssFg(int width, int height) {
     if (dlss_fg_) {
         StopDlssFg();
     }
-    if (!system_.dlss_fg || system_.nr_dir.empty()) {
+    if (!system_.dlss_fg || system_.dlssg_dir.empty()) {
         dlss_fg_failed_ = true;
-        Toast(L"DLSS-G runtime missing: nr/native/nvngx_dlssg.dll", true);
+        Toast(L"DLSS-G runtime missing: nvngx_dlssg.dll", true);
         return false;
     }
     dlss_fg_ = std::make_unique<DlssFg>();
     dlss_fg_->SetNeuralInWorker(NeuralInWorkerWanted());
     dlss_fg_->SetNeuralOptions(NeuralOptionsFrom(settings_.ai));
     std::string detail;
-    if (!dlss_fg_->Start(system_.nr_dir, width, height, multiplier, detail)) {
+    if (!dlss_fg_->Start(system_.dlssg_dir, width, height, multiplier, detail)) {
         dlss_fg_.reset();
         dlss_fg_failed_ = true;
         Toast(L"DLSS-G: " + Widen(detail), true);
@@ -5804,11 +7049,160 @@ void NextApp::StopDlssFg() {
     fg_fps_ = 0.0;
     fg_actual_mult_ = 0;
 }
+void NextApp::ResetConnectionIntent() {
+    watch_on_connect_ = false;
+    connect_requested_ = false;
+    reconnect_at_ = -1.0;
+    reconnect_attempts_ = 0;
+    disconnect_armed_ = false;
+    // A new console selection is not an automatic reconnect target. The next
+    // explicit Connect clears this flag again.
+    user_disconnect_ = true;
+}
+
+void NextApp::SyncConsoleSettingsFromProfile() {
+    if (!streaming_) {
+        return;
+    }
+    ApplyConsoleMirror(settings_.console, streaming_->ConsoleMirror());
+}
+
+void NextApp::SelectConsole(const ConsoleCandidate& candidate) {
+    if (!streaming_) {
+        return;
+    }
+    const Status status = streaming_->SetConsole(candidate);
+    if (!status.ok()) {
+        Notify("Console selection failed: " + status.message(), "error",
+               "pairing");
+        return;
+    }
+
+    // StreamingService is authoritative. Mirror only the committed profile
+    // into the UI settings; a failed settings save must not change the active
+    // console or let an old manual override win.
+    SyncConsoleSettingsFromProfile();
+    settings_.console.manual_address = settings_.console.address;
+    if (settings_.console.name.empty()) {
+        settings_.console.name = candidate.name;
+    }
+    ResetConnectionIntent();
+    if (!Apply()) {
+        SyncConsoleSettingsFromProfile();
+        Notify("Console selected, but settings could not be saved: " +
+                   last_apply_error_,
+               "error");
+        return;
+    }
+    Notify("Console selected", "success");
+}
+
+void NextApp::ApplyManualConsoleAddress(const std::string& address) {
+    if (!streaming_) {
+        return;
+    }
+    const Status status = streaming_->SetManualHost(address);
+    if (!status.ok()) {
+        Notify("Manual address failed: " + status.message(), "error");
+        return;
+    }
+    SyncConsoleSettingsFromProfile();
+    settings_.console.manual_address = settings_.console.address;
+    ResetConnectionIntent();
+    if (!Apply()) {
+        SyncConsoleSettingsFromProfile();
+        Notify("Manual address applied, but settings could not be saved: " +
+                   last_apply_error_,
+               "error");
+        return;
+    }
+    Notify("Manual console address applied", "success");
+}
+
+void NextApp::ClearManualConsoleAddress() {
+    if (!streaming_) {
+        return;
+    }
+    const Status status = streaming_->ClearManualHost();
+    if (!status.ok()) {
+        Notify("Manual address clear failed: " + status.message(), "error");
+        return;
+    }
+    SyncConsoleSettingsFromProfile();
+    settings_.console.manual_address = settings_.console.address;
+    ResetConnectionIntent();
+    if (!Apply()) {
+        SyncConsoleSettingsFromProfile();
+        Notify("Using the discovered address, but settings could not be saved: " +
+                   last_apply_error_,
+               "error");
+        return;
+    }
+    Notify("Using the discovered console address", "success");
+}
+
 void NextApp::ConnectStream() {
     if (!streaming_) {
         return;
     }
+    // Every Remote Play session gets a fresh AI worker. A worker from a prior
+    // attempt must never be reused, and an idle worker after a failed connect
+    // must not survive into the next session.
+    StopAiWorker();
+    ai_worker_failed_ = false;
+    // A new session creates a new decoder texture ring and therefore new NT
+    // handles. Retire the old surface wrappers/fences before numeric handle
+    // reuse can alias them.
+    if (stream_dx12_) {
+        stream_dx12_->ResetSharedCache();
+    }
     streaming_->SetBufferFloor(settings_.streaming.frame_buffer);
+    // Rebaseline Phase 1.3 diagnostics for this session. The presenter and
+    // generator are recreated lazily; resetting here keeps a reconnect from
+    // blending two workloads in one histogram.
+    if (stream_dx12_) {
+        stream_dx12_->ResetDiag();
+    }
+    if (dlss_fg_dx12_) {
+        dlss_fg_dx12_->ResetDiag();
+    }
+    stream_frame_wait_.Reset();
+    fg_due_wait_.Reset();
+    fg_process_diag_.Reset();
+    fg_pair_late_.Reset();
+    loop_wait_.Reset();
+    nr_process_.Reset();
+    prep_.Reset();
+    source_interval_diag_.Reset();
+    fg_gate_wait_.Reset();
+    nr_last_ms_ = 0.0;
+    prep_last_ms_ = 0.0;
+    fg_pair_seq_ = 0;
+    fg_pairs_submitted_ = 0;
+    fg_pairs_completed_ = 0;
+    fg_pairs_aborted_ = 0;
+    fg_generated_drops_ = 0;
+    fg_real_drops_ = 0;
+    last_fg_unique_decoded_ms_ = -1.0;
+    last_fg_unique_interval_ms_ = 0.0;
+    last_fg_interval_ms_ = 0.0;
+    last_fg_content_fps_ = 0.0;
+    fg_burst_rate_.Reset();
+    queue_diag_head_ = 0;
+    queue_diag_total_ = 0;
+    queue_diag_seen_ = 0;
+    queue_diag_fresh_total_ = 0;
+    queue_diag_fresh_seen_ = 0;
+    queue_diag_peak_ = 0;
+    have_fresh_diag_ = false;
+    last_pull_qpc_ms_ = 0.0;
+    last_pull_gap_ms_ = 0.0;
+    last_loop_wait_ms_ = 0.0;
+    last_fg_due_wait_ms_ = 0.0;
+    fg_queue_max_ = 0;
+    fg_deadline_misses_ = 0;
+    fg_gate_blocks_ = 0;
+    fg_pairs_dropped_ = 0;
     disconnect_armed_ = false;
     content_fps_ = 0.0;
     content_unique_ = 0;
@@ -5852,9 +7246,8 @@ void NextApp::ConnectStream() {
     }
     ConsoleSettings console = settings_.console;
     console.fps = settings_.streaming.fps;
-    if (console.address.empty()) {
-        console.address = streaming_->Profile().host;
-    }
+    // StreamingService owns the selected console and the explicit manual-host
+    // choice. ConsoleSettings.address is only a settings mirror.
     OpenAudio();
     streaming_->SetAudio(audio_.is_open() ? &audio_ : nullptr);
     streaming_->SetStreamSettings(settings_.streaming);
@@ -5866,9 +7259,35 @@ void NextApp::ConnectStream() {
         user_disconnect_ = false;
         connect_requested_ = true;
         reconnect_at_ = -1.0;
-        Toast(L"Connecting...");
+        Notify("Connecting to " + streaming_->ActiveHost(), "info");
+        {
+            // Overlap the ~6 s AI worker initialization with the console
+            // handshake instead of freezing the first seconds of video.
+            int ai_input_w = 1920;
+            int ai_input_h = 1080;
+            switch (settings_.streaming.input) {
+                case Resolution::R1440:
+                    ai_input_w = 2560;
+                    ai_input_h = 1440;
+                    break;
+                case Resolution::R2160:
+                    ai_input_w = 3840;
+                    ai_input_h = 2160;
+                    break;
+                default:
+                    break;
+            }
+            StartAiWorker(ai_input_w, ai_input_h);
+            now_ = SecondsNow();
+        }
     } else {
-        Toast(Widen(status.message()), true);
+        const std::string detail = status.message();
+        const bool needs_pairing =
+            detail.find("not paired") != std::string::npos ||
+            detail.find("PIN") != std::string::npos ||
+            detail.find("no console saved") != std::string::npos ||
+            detail.find("address") != std::string::npos;
+        Notify(detail, "error", needs_pairing ? "pairing" : "");
     }
 }
 
@@ -5881,6 +7300,25 @@ void NextApp::DisconnectStream() {
         ToggleWatch(false);
     }
     streaming_->Disconnect();
+    StopAiWorker();
+    LogVideoMemory("decoder-closed", decode_device_);
+    // Reuse keeps the SR feature alive across reconnects; only the hard-stop
+    // path releases it before trimming. A retained feature must not be evicted
+    // by the process-wide DXGI trim while it is still referenced.
+    const bool reuse_ngx = NgxReuseEnabled() && stream_dx12_ && dlss_sr_ &&
+                           dlss_sr_->ready();
+    if (dlss_fg_dx12_ && NgxReuseEnabled()) {
+        dlss_fg_dx12_->SuspendSession(reuse_ngx);
+    }
+    if (dlss_sr_ && !reuse_ngx) {
+        dlss_sr_->Shutdown();
+        dlss_ready_ = false;
+        dlss_in_w_ = 0;
+        dlss_in_h_ = 0;
+    }
+    TrimVideoMemory(decode_device_);
+    LogGpuMemoryDetail("disconnect");
+    LogVideoMemory("trimmed", decode_device_);
     streaming_->SetAudio(nullptr);
     audio_.Close();
     watch_on_connect_ = false;
@@ -5921,7 +7359,7 @@ void NextApp::HandleBridgeCommand(const std::string& command) {
         const int frames = std::max(0, std::atoi(command.c_str() + 11));
         std::error_code ec;
         const std::filesystem::path dir =
-            std::filesystem::temp_directory_path(ec) / "opencode" / "fgcap";
+            std::filesystem::temp_directory_path(ec) / "veyla-capture" / "fgcap";
         if (!ec) {
             dlss_fg_dx12_->StartCapture(frames, dir.string());
             LogPrintf(LogLevel::Info, "dev fg capture: %d frames -> %s", frames,
@@ -5956,10 +7394,21 @@ void NextApp::HandleBridgeCommand(const std::string& command) {
     } else if (command == "download-update") {
         update_.Download();
     } else if (command == "install-update") {
-        std::string update_error;
-        if (!update_.Install(std::filesystem::path(system_.exe_dir),
-                             ::GetCurrentProcessId(), update_error)) {
-            Toast(L"Update: " + Widen(update_error), true);
+        if (UpdateInstallBlockedByActiveStream(
+                streaming_ != nullptr, watching_,
+                streaming_ && streaming_->Connected())) {
+            Notify("Disconnect before installing an update. Veyla will not close an active stream.",
+                   "error");
+        } else {
+            std::string update_error;
+            if (update_.Install(std::filesystem::path(system_.exe_dir),
+                                ::GetCurrentProcessId(), update_error)) {
+                // Tell the shell that the installer really started; only then
+                // may it quit and let the setup replace the executables.
+                bridge_.Publish("E update-launched");
+            } else {
+                Toast(L"Update: " + Widen(update_error), true);
+            }
         }
     } else if (command == "devices") {
         publish_devices_ = true;
@@ -5967,31 +7416,45 @@ void NextApp::HandleBridgeCommand(const std::string& command) {
         if (streaming_) {
             const Status status = streaming_->StartDiscovery();
             if (!status.ok()) {
-                Toast(Widen(status.message()), true);
+                Notify("Discovery failed: " + status.message(), "error");
             }
         }
     } else if (command.rfind("console_use ", 0) == 0) {
         const std::string address = command.substr(12);
+        bool found = false;
         if (streaming_) {
             for (const auto& candidate : streaming_->Discovered()) {
                 if (candidate.address == address) {
-                    const Status status = streaming_->SetConsole(candidate);
-                    if (!status.ok()) {
-                        Toast(Widen(status.message()), true);
-                    }
+                    found = true;
+                    SelectConsole(candidate);
                     break;
                 }
             }
         }
+        if (!found) {
+            Notify("Console is no longer available. Discover again.", "error",
+                   "pairing");
+        }
+    } else if (command.rfind("console_manual ", 0) == 0) {
+        ApplyManualConsoleAddress(command.substr(15));
+    } else if (command == "console_manual_clear") {
+        ClearManualConsoleAddress();
     } else if (command.rfind("pair ", 0) == 0) {
         if (streaming_) {
             const unsigned long pin = std::strtoul(command.c_str() + 5, nullptr, 10);
-            if (pin == 0) {
-                Toast(L"Enter the PIN shown on the console", true);
+            if (pin < 10000000ul || pin > 99999999ul) {
+                Notify("The PIN must be 8 digits", "error", "pairing");
             } else {
                 const Status status = streaming_->Pair(static_cast<std::uint32_t>(pin));
-                Toast(status.ok() ? std::wstring(L"Pairing...") : Widen(status.message()),
-                      !status.ok());
+                if (!status.ok() &&
+                    status.message() == "the PIN must be 8 digits") {
+                    Notify(status.message(), "error", "pairing");
+                } else if (!status.ok()) {
+                    // Pair() publishes the exact failure through pairing_message.
+                    Toast(Widen(status.message()), true);
+                } else {
+                    Toast(L"Pairing...");
+                }
             }
         }
     } else if (command == "psn-open") {
@@ -6054,11 +7517,28 @@ void NextApp::HandleBridgeCommand(const std::string& command) {
 }
 
 void NextApp::ReloadSettingsFromDisk() {
+    if (!host_->Config()) {
+        Notify("Settings store is unavailable", "error");
+        return;
+    }
     AppSettings fresh;
     std::vector<std::string> warnings;
-    if (host_->Config() && host_->Config()->Load(fresh, warnings).ok()) {
-        settings_ = fresh;
-        Apply();
+    const Status loaded = host_->Config()->Load(fresh, warnings);
+    if (!loaded.ok()) {
+        Notify("Settings reload failed: " + loaded.message(), "error");
+        return;
+    }
+    // Console identity and the manual host are owned by StreamingService.
+    // A settings-file write can only update the candidate address. The active
+    // mirror always comes from the committed profile, so a stale shell write
+    // cannot display or select an old console.
+    if (streaming_) {
+        ApplyConsoleMirror(fresh.console, streaming_->ConsoleMirror());
+    }
+    settings_ = fresh;
+    if (!Apply()) {
+        SyncConsoleSettingsFromProfile();
+        Notify("Settings apply failed: " + last_apply_error_, "error");
     }
 }
 
@@ -6083,16 +7563,16 @@ void NextApp::PublishBridgeStatus() {
     const bool streaming_now = watching_ && stream.connected;
     // The shell side of the story: what the user actually sees. Every ~5 s at
     // Debug so a stutter can be tied to network loss, decoder time or
-    // presentation misses instead of guesswork.
+    // presentation refresh holds instead of guesswork.
     if (CurrentLogLevel() <= LogLevel::Debug && ++stats_ticks_ >= 50) {
         stats_ticks_ = 0;
         char line[960] = {};
-        char present_fail_text[24] = {};
+        char present_lost_text[24] = {};
         if (stream_dx12_) {
-            std::snprintf(present_fail_text, sizeof(present_fail_text), "%llu",
-                          present_fail_);
+            std::snprintf(present_lost_text, sizeof(present_lost_text), "%llu",
+                          present_lost_);
         } else {
-            std::snprintf(present_fail_text, sizeof(present_fail_text), "n/a (D3D11)");
+            std::snprintf(present_lost_text, sizeof(present_lost_text), "n/a (D3D11)");
         }
         const brp::PadState pad = pad_.snapshot();
         std::snprintf(
@@ -6100,7 +7580,7 @@ void NextApp::PublishBridgeStatus() {
             "present: state=%s connected=%d, source %.1f fps, shown %d fps, "
             "loss %.2f%%, drops %d encdrops %d idr %d, decode %.1f/%.1f ms, "
             "age %.1f (p50 %.1f p95 %.1f p99 %.1f) ms, cadence %.1f/%.1f/%.1f ms, "
-            "present_fail %s, misses %llu/s, link=%s, input %.1f/%.1f ms, "
+            "present_lost %s, refresh_holds %llu/s, link=%s, input %.1f/%.1f ms, "
             "ping=%dms, audio=%d under=%d lat=%.1fms peak=%.2f, "
             "pad=%d %s bt=%d batt=%d headset=%d",
             stream.state.c_str(), stream.connected ? 1 : 0, stream.source_fps,
@@ -6109,8 +7589,8 @@ void NextApp::PublishBridgeStatus() {
             stream.decode_ms_max, last_age_ms_,
             frame_age_.Percentile(0.50), frame_age_.Percentile(0.95),
             frame_age_.Percentile(0.99), cadence_p50_,
-            present_intervals_.Percentile(0.95), cadence_p99_, present_fail_text,
-            present_misses_rate_, link_type_.empty() ? "unknown" : link_type_.c_str(),
+            video_intervals_.Percentile(0.95), cadence_p99_, present_lost_text,
+            refresh_holds_rate_, link_type_.empty() ? "unknown" : link_type_.c_str(),
             streaming_ ? streaming_->InputResponseMs() : 0.0,
             streaming_ ? streaming_->InputResponseAvgMs() : 0.0,
             ping_ms_.load(), audio_.is_open() ? 1 : 0, audio_.underruns(),
@@ -6119,6 +7599,37 @@ void NextApp::PublishBridgeStatus() {
             pad.connected ? pad.name.c_str() : "none", pad.bluetooth ? 1 : 0,
             pad.battery_percent, pad.headset ? 1 : 0);
         LogDebug(line);
+    }
+    // Phase 2.0 CPU ownership evidence: total live frames/bytes include pool
+    // hits and allocation fallbacks, not just the free-list cache.
+    if (CurrentLogLevel() <= LogLevel::Debug && ++cpu_stats_ticks_ >= 10) {
+        cpu_stats_ticks_ = 0;
+        if (streaming_) {
+            const media::CpuFramePoolStats cpu = streaming_->CpuPoolStats();
+            LogPrintf(
+                LogLevel::Info,
+                "cpu-pool: live %llu frames %llu bytes (peak %llu/%llu), "
+                "retained %llu bytes in %llu buffers, hits %llu misses %llu "
+                "fallbacks %llu async %llu (peak %llu), post-shutdown %llu, "
+                "queue %d",
+                static_cast<unsigned long long>(cpu.outstanding),
+                static_cast<unsigned long long>(cpu.outstanding_bytes),
+                static_cast<unsigned long long>(cpu.peak_outstanding),
+                static_cast<unsigned long long>(cpu.peak_outstanding_bytes),
+                static_cast<unsigned long long>(cpu.retained_bytes),
+                static_cast<unsigned long long>(cpu.free_buffers),
+                static_cast<unsigned long long>(cpu.hits),
+                static_cast<unsigned long long>(cpu.misses),
+                static_cast<unsigned long long>(cpu.fallbacks),
+                static_cast<unsigned long long>(cpu.async_frames),
+                static_cast<unsigned long long>(cpu.peak_async_frames),
+                static_cast<unsigned long long>(cpu.post_shutdown_returns),
+                streaming_ ? streaming_->QueueDepth() : 0);
+        }
+    }
+    if (!watching_ && ++gpu_mem_ticks_ >= 50) {
+        gpu_mem_ticks_ = 0;
+        LogVideoMemory("idle", decode_device_);
     }
     if (++latency_ticks_ >= 50) {
         latency_ticks_ = 0;
@@ -6198,6 +7709,7 @@ void NextApp::PublishBridgeStatus() {
         }
     };
 
+    text("engine_version", AppVersion(), true);
     text("state", stream.state.empty() ? "idle" : stream.state, true);
     flag("connected", stream.connected, true);
     flag("streaming", streaming_now, true);
@@ -6207,16 +7719,36 @@ void NextApp::PublishBridgeStatus() {
     flag("discovering", stream.discovering, true);
     flag("pairing", stream.pairing, true);
     text("pairing_message", stream.pairing_message, true);
+    integer("pairing_seq", static_cast<long long>(stream.pairing_seq), true);
+    text("pairing_kind", stream.pairing_kind, true);
+    number("pairing_age_ms", stream.pairing_age_ms, true);
     text("psn_id", streaming_ ? streaming_->Profile().psn_numeric_id : std::string(), true);
     text("message", stream.message, true);
+    integer("message_seq", static_cast<long long>(stream.message_seq), true);
+    text("message_kind", stream.message_kind, true);
+    number("message_age_ms", stream.message_age_ms, true);
+    flag("retry_eligible", stream.retry_eligible, true);
+    flag("auto_retry", stream.auto_retry, true);
+    text("failure", stream.failure, true);
+    text("retry_hint", stream.retry_hint, true);
+    integer("notice_seq", static_cast<long long>(notice_seq_), true);
+    text("notice_kind", notice_kind_, true);
+    text("notice_text", notice_text_, true);
+    text("notice_action", notice_action_, true);
+    const double notice_age_ms =
+        notice_seq_ == 0
+            ? 0.0
+            : std::max(0.0, std::chrono::duration<double, std::milli>(
+                                  std::chrono::steady_clock::now() - notice_at_)
+                                  .count());
+    number("notice_age_ms", notice_age_ms, true);
     const std::string console_name =
         streaming_ && !streaming_->Profile().name.empty() ? streaming_->Profile().name
                                                           : settings_.console.name;
     text("console_name", console_name, true);
-    text("console_address",
-         !settings_.console.address.empty()
-             ? settings_.console.address
-             : (streaming_ ? streaming_->Profile().host : std::string()), true);
+    const std::string console_address =
+        streaming_ ? streaming_->ActiveHost() : settings_.console.address;
+    text("console_address", console_address, true);
     text("codec", stream.codec, true);
     {
         const UpdateStatus update = update_.Snapshot();
@@ -6245,14 +7777,55 @@ void NextApp::PublishBridgeStatus() {
     number("decode_max", stream.decode_ms_max, true);
     number("loop_p99", loop_p99_, true);
     integer("drops", stream.decoder_drops, true);
+    integer("q3_events", stream.queue3_events, true);
+    integer("q3_fresh", stream.queue3_fresh_drops, true);
+    integer("q3_stale", stream.queue3_stale_drops, true);
+    integer("q3_dup", stream.queue3_duplicate_drops, true);
+    integer("q_peak", stream.queue_pressure_peak, true);
+    integer("uniq_recv",
+            streaming_ ? static_cast<long long>(streaming_->UniqueReceived()) : 0,
+            true);
+    integer("uniq_sub",
+            streaming_ ? static_cast<long long>(streaming_->UniqueSubmitted()) : 0,
+            true);
+    integer("uniq_rej",
+            streaming_ ? static_cast<long long>(streaming_->UniqueDrops()) : 0,
+            true);
+    integer("uniq_discarded",
+            streaming_ ? static_cast<long long>(streaming_->UniqueDiscarded()) : 0,
+            true);
+    integer("dup_removed",
+            streaming_ ? static_cast<long long>(streaming_->DuplicateDrops()) : 0,
+            true);
+    integer("fg_pairs_submitted", fg_pairs_submitted_, true);
+    integer("fg_pairs_completed", fg_pairs_completed_, true);
+    integer("fg_pairs_aborted", fg_pairs_aborted_, true);
+    integer("fg_generated_drops", fg_generated_drops_, true);
+    integer("fg_real_drops", fg_real_drops_, true);
+    if (stream_dx12_) {
+        const auto& fd = stream_dx12_->diag();
+        number("gpu_wait_p95", fd.wait_gpu.Percentile(0.95), true);
+        number("gpu_wait_max", fd.wait_gpu.Max(), true);
+        number("fence_p95", fd.fence_wait.Percentile(0.95), true);
+        number("present_p95", fd.present.Percentile(0.95), true);
+        number("present_max", fd.present.Max(), true);
+        number("submit_mean_ms",
+               fd.list_close.Mean() + fd.execute.Mean() + fd.signal.Mean(), true);
+        number("fg_due_p95", fg_due_wait_.Percentile(0.95), true);
+        number("fg_pair_late_p95", fg_pair_late_.Percentile(0.95), true);
+        integer("fg_queue", static_cast<long long>(fg_pending_.size()), true);
+    }
+    integer("fec_failures", stream.fec_failures, true);
+    integer("chiaki_idr_recoveries", stream.chiaki_idr_recoveries, true);
+    integer("recovered_frames", stream.recovered_frames, true);
     number("cadence_p50", cadence_p50_, true);
     number("cadence_p99", cadence_p99_, true);
     number("scanout_hz", present_refresh_hz_, true);
-    number("present_misses", static_cast<double>(present_misses_rate_), true);
-    integer("present_fail", static_cast<long long>(present_fail_), true);
-    // Only the DX12 stream surface counts Present failures; the D3D11 fallback
+    number("refresh_holds_per_s", static_cast<double>(refresh_holds_rate_), true);
+    integer("present_lost", static_cast<long long>(present_lost_), true);
+    // Only the DX12 stream surface counts Present losses; the D3D11 fallback
     // does not expose a return value, so a zero there is not proof of success.
-    flag("present_fail_valid", stream_dx12_ != nullptr, true);
+    flag("present_lost_valid", stream_dx12_ != nullptr, true);
     number("shown_fps", static_cast<double>(display_rate_), true);
     number("age_ms", last_age_ms_, true);
     number("present_lag_ms",
@@ -6432,6 +8005,7 @@ void NextApp::PublishProfiles() {
 
 void NextApp::ApplyProfileById(const std::string& id) {
     if (!host_->Profiles()) {
+        Notify("Profile store is unavailable", "error");
         return;
     }
     std::vector<Profile> profiles;
@@ -6439,13 +8013,29 @@ void NextApp::ApplyProfileById(const std::string& id) {
     for (const Profile& profile : profiles) {
         if (profile.id == id) {
             settings_ = profile.settings;
-            Apply();
+            // Saved presets may carry an old console address. They must not
+            // change the committed console or mix its credentials with another
+            // host, so the active console mirror always wins. The saved
+            // address remains only a candidate until explicitly applied.
+            SyncConsoleSettingsFromProfile();
+            if (!Apply()) {
+                SyncConsoleSettingsFromProfile();
+                overlay_status_ =
+                    L"Profile apply failed: " + Widen(last_apply_error_);
+                overlay_status_error_ = true;
+                last_overlay_update_ = -1.0;
+                Notify("Profile apply failed: " + last_apply_error_,
+                       "error");
+                return;
+            }
             overlay_status_ = L"Profile applied: " + Widen(profile.name);
             overlay_status_error_ = false;
             last_overlay_update_ = -1.0;
-            break;
+            Notify("Profile applied: " + profile.name, "success");
+            return;
         }
     }
+    Notify("Profile not found", "error");
 }
 
 void NextApp::SaveProfileByName(const std::string& requested) {
@@ -6459,7 +8049,7 @@ void NextApp::SaveProfileByName(const std::string& requested) {
                           L"). Delete one first.";
         overlay_status_error_ = true;
         last_overlay_update_ = -1.0;
-        Toast(L"Profile limit reached. Delete one first.", true);
+        Notify("Profile limit reached. Delete one first.", "error");
         return;
     }
     // The shell sends a bare `profile_save`: the engine owns uniqueness so two
@@ -6485,12 +8075,19 @@ void NextApp::SaveProfileByName(const std::string& requested) {
             std::chrono::system_clock::now().time_since_epoch())
             .count());
     profile.updated_at = profile.created_at;
-    if (host_->Profiles()->Save(profile).ok()) {
-        publish_profiles_ = true;
-        overlay_status_ = L"Profile saved: " + Widen(name);
-        overlay_status_error_ = false;
+    const Status saved = host_->Profiles()->Save(profile);
+    if (!saved.ok()) {
+        overlay_status_ = L"Profile save failed: " + Widen(saved.message());
+        overlay_status_error_ = true;
         last_overlay_update_ = -1.0;
+        Notify("Profile save failed: " + saved.message(), "error");
+        return;
     }
+    publish_profiles_ = true;
+    overlay_status_ = L"Profile saved: " + Widen(name);
+    overlay_status_error_ = false;
+    last_overlay_update_ = -1.0;
+    Notify("Profile saved: " + name, "success");
 }
 
 void NextApp::DeleteProfileById(const std::string& id) {
@@ -6511,14 +8108,15 @@ void NextApp::DeleteProfileById(const std::string& id) {
         overlay_status_ = L"Delete failed: " + Widen(status.message());
         overlay_status_error_ = true;
         last_overlay_update_ = -1.0;
-        Toast(L"Could not delete the profile", true);
+        Notify("Could not delete the profile: " + status.message(), "error");
         return;
     }
     publish_profiles_ = true;
     overlay_status_ = name.empty() ? L"Profile deleted" : L"Profile deleted: " + Widen(name);
     overlay_status_error_ = false;
     last_overlay_update_ = -1.0;
-    Toast(L"Profile deleted");
+    Notify(name.empty() ? "Profile deleted" : "Profile deleted: " + name,
+           "success");
 }
 
 void NextApp::ToggleBorderlessFullscreen() {
@@ -6753,6 +8351,205 @@ void NextApp::WriteBenchReport() {
     file << "}\n";
     Toast(L"Benchmark report: " + path.wstring());
 }
+void NextApp::RecordQueuePressure(const session::QueuePressureSample& sample) {
+    if (!brp::diag::FrameDiagEnabled()) {
+        return;
+    }
+    QueueDiagEvent& event = queue_diag_[static_cast<std::size_t>(queue_diag_head_)];
+    event = QueueDiagEvent{};
+    event.sample = sample;
+    if (stream_dx12_) {
+        const auto& diag = stream_dx12_->diag();
+        event.wait_gpu_ms = diag.last_wait_gpu_ms;
+        event.present_ms = diag.last_present_ms;
+        event.backbuffer = diag.last_backbuffer_index;
+    }
+    if (dlss_fg_dx12_) {
+        event.fg_process_ms = dlss_fg_dx12_->diag().last_process_ms;
+    }
+    event.fg_queue = static_cast<int>(fg_pending_.size());
+    event.buffer_setting = settings_.streaming.frame_buffer;
+    event.presenter_state = presenter_state_;
+    event.nr_ms = nr_last_ms_;
+    event.prep_ms = prep_last_ms_;
+    event.pull_gap_ms = last_pull_gap_ms_;
+    event.loop_wait_ms = last_loop_wait_ms_;
+    event.fg_due_wait_ms = last_fg_due_wait_ms_;
+    if (sample.dropped_fresh) {
+        last_fresh_diag_ = event;
+        have_fresh_diag_ = true;
+        ++queue_diag_fresh_total_;
+    }
+    queue_diag_peak_ = std::max(queue_diag_peak_, sample.depth);
+    queue_diag_head_ = (queue_diag_head_ + 1) % kQueueDiagCapacity;
+    ++queue_diag_total_;
+}
+
+void NextApp::LogFrameDelivery(double span) {
+    if (!brp::diag::FrameDiagEnabled() || !stream_dx12_) {
+        return;
+    }
+    const auto& d = stream_dx12_->diag();
+    const brp::diag::DlssFgDiag* fg =
+        dlss_fg_dx12_ ? &dlss_fg_dx12_->diag() : nullptr;
+    const StreamSnapshot snap =
+        streaming_ ? streaming_->Snapshot() : StreamSnapshot{};
+    const unsigned long long new_events =
+        queue_diag_total_ >= queue_diag_seen_ ? queue_diag_total_ - queue_diag_seen_ : 0;
+    queue_diag_seen_ = queue_diag_total_;
+    const unsigned long long new_fresh =
+        queue_diag_fresh_total_ >= queue_diag_fresh_seen_
+            ? queue_diag_fresh_total_ - queue_diag_fresh_seen_
+            : 0;
+    queue_diag_fresh_seen_ = queue_diag_fresh_total_;
+    if (ai_worker_active_ && ai_worker_) {
+        LogPrintf(LogLevel::Info,
+                  "aiworker: session=%llu pid=%lu submitted=%llu outputs=%llu pending=%d "
+                  "submit_ms=%.3f delivery_ms=%.2f delivery_p95=%.2f sr_only=%d",
+                  static_cast<unsigned long long>(ai_worker_->session()),
+                  ai_worker_->worker_pid(),
+                  static_cast<unsigned long long>(ai_worker_->submitted()),
+                  static_cast<unsigned long long>(ai_worker_->outputs()),
+                  ai_worker_pending_ ? 1 : 0, ai_worker_->last_submit_ms(),
+                  ai_worker_last_delivery_ms_,
+                  ai_worker_delivery_.Percentile(0.95),
+                  ai_worker_sr_only_ ? 1 : 0);
+    }
+    if (settings_.ai.frame_generation &&
+        (dlss_fg_dx12_ || fsr_fg_dx12_ || ai_worker_active_)) {
+        brp::media::AsyncNeural::Stats async_stats{};
+        if (nr_async_) {
+            async_stats = nr_async_->stats();
+        }
+        LogPrintf(
+            LogLevel::Info,
+            "fgdeadline: pairs sub %d comp %d abort %d | late p50 %.2f p95 %.2f "
+            "p99 %.2f max %.2f miss %llu | ready_late p50 %.2f p95 %.2f max %.2f | "
+            "age p50 %.2f p95 %.2f p99 %.2f max %.2f | stages p95 nr %.2f sr %.2f "
+            "fg %.2f | cause nr %llu fg %llu sr %llu submit %llu sched %llu source "
+            "%llu | gate p95 %.2f qmax %d | nrasync sub %llu comp %llu fail %llu "
+            "rep %llu disc %llu skip %llu stale %llu proc %.2f",
+            fg_pairs_submitted_, fg_pairs_completed_, fg_pairs_aborted_,
+            fg_pair_late_.Percentile(0.50), fg_pair_late_.Percentile(0.95),
+            fg_pair_late_.Percentile(0.99), fg_pair_late_.Max(),
+            static_cast<unsigned long long>(fg_deadline_misses_),
+            fg_ready_late_.Percentile(0.50), fg_ready_late_.Percentile(0.95),
+            fg_ready_late_.Max(), fg_frame_age_.Percentile(0.50),
+            fg_frame_age_.Percentile(0.95), fg_frame_age_.Percentile(0.99),
+            fg_frame_age_.Max(), fg_stage_nr_.Percentile(0.95),
+            fg_stage_sr_.Percentile(0.95), fg_stage_fg_.Percentile(0.95),
+            static_cast<unsigned long long>(fg_late_nr_),
+            static_cast<unsigned long long>(fg_late_fg_),
+            static_cast<unsigned long long>(fg_late_sr_),
+            static_cast<unsigned long long>(fg_late_submit_),
+            static_cast<unsigned long long>(fg_late_scheduler_),
+            static_cast<unsigned long long>(fg_late_source_),
+            fg_gate_wait_.Percentile(0.95), fg_queue_max_,
+            static_cast<unsigned long long>(async_stats.submitted),
+            static_cast<unsigned long long>(async_stats.completed),
+            static_cast<unsigned long long>(async_stats.failed),
+            static_cast<unsigned long long>(async_stats.replaced_pending),
+            static_cast<unsigned long long>(async_stats.discarded_result),
+            static_cast<unsigned long long>(nr_late_skips_),
+            static_cast<unsigned long long>(nr_stale_results_),
+            async_stats.last_process_ms);
+    }
+    LogPrintf(
+        LogLevel::Info,
+        "frame: wgpu p50 %.2f p95 %.2f p99 %.2f max %.2f calls %llu blocked %llu "
+        "timeouts %llu | fence p95 %.2f max %.2f | begin p95 %.2f | reset "
+        "%.2f/%.2f | record p95 %.2f acquire p95 %.2f | close %.2f exec %.2f signal %.2f | "
+        "present p50 %.2f p95 %.2f "
+        "p99 %.2f max %.2f calls %llu hrfail %llu hr 0x%08lX flags %d bb %d | pint p95 %.2f sint p95 %.2f | "
+        "waitable p95 %.2f calls %llu timeouts %llu | framewait p95 %.2f | fgwait "
+        "p95 %.2f | nr p95 %.2f prep p95 %.2f | q3ev %llu (+%llu) q3frm fresh %llu stale %llu dup %llu peak %d | fg "
+        "proc p95 %.2f wait p95 %.2f qmax %d late %llu itemdrop %llu gendrop %d realdrop %d gatepolls %llu | "
+        "pairs sub %d comp %d abort %d resident p95 %.2f | uniq recv %llu sub %llu rej %llu disc %llu dup %llu | "
+        "cadence p50 %.1f p95 %.1f | loop p95 %.2f | out %.1f fps",
+        d.wait_gpu.Percentile(0.50), d.wait_gpu.Percentile(0.95),
+        d.wait_gpu.Percentile(0.99), d.wait_gpu.Max(),
+        static_cast<unsigned long long>(d.wait_calls),
+        static_cast<unsigned long long>(d.wait_blocked),
+        static_cast<unsigned long long>(d.wait_timeouts),
+        d.fence_wait.Percentile(0.95), d.fence_wait.Max(),
+        d.begin_total.Percentile(0.95), d.allocator_reset.Mean(),
+        d.list_reset.Mean(), d.record.Percentile(0.95),
+        d.acquire.Percentile(0.95), d.list_close.Mean(), d.execute.Mean(),
+        d.signal.Mean(), d.present.Percentile(0.50),
+        d.present.Percentile(0.95), d.present.Percentile(0.99), d.present.Max(),
+        static_cast<unsigned long long>(d.present_calls),
+        static_cast<unsigned long long>(d.present_fail),
+        static_cast<unsigned long>(d.last_present_hr), d.last_present_flags,
+        d.last_backbuffer_index,
+        d.present_interval.Percentile(0.95), d.submit_interval.Percentile(0.95),
+        d.waitable.Percentile(0.95),
+        static_cast<unsigned long long>(d.waitable_calls),
+        static_cast<unsigned long long>(d.waitable_timeouts),
+        stream_frame_wait_.Percentile(0.95), fg_due_wait_.Percentile(0.95),
+        nr_process_.Percentile(0.95), prep_.Percentile(0.95),
+        static_cast<unsigned long long>(queue_diag_total_), new_events,
+        static_cast<unsigned long long>(snap.queue3_fresh_drops),
+        static_cast<unsigned long long>(snap.queue3_stale_drops),
+        static_cast<unsigned long long>(snap.queue3_duplicate_drops),
+        queue_diag_peak_, fg ? fg->process_total.Percentile(0.95) : 0.0,
+        fg ? fg->entry_wait.Percentile(0.95) : 0.0, fg_queue_max_,
+        static_cast<unsigned long long>(fg_deadline_misses_),
+        static_cast<unsigned long long>(fg_pairs_dropped_),
+        fg_generated_drops_,
+        fg_real_drops_,
+        static_cast<unsigned long long>(fg_gate_blocks_),
+        fg_pairs_submitted_, fg_pairs_completed_, fg_pairs_aborted_,
+        fg_gate_wait_.Percentile(0.95),
+        streaming_ ? static_cast<unsigned long long>(streaming_->UniqueReceived()) : 0ULL,
+        streaming_ ? static_cast<unsigned long long>(streaming_->UniqueSubmitted()) : 0ULL,
+        streaming_ ? static_cast<unsigned long long>(streaming_->UniqueDrops()) : 0ULL,
+        streaming_ ? static_cast<unsigned long long>(streaming_->UniqueDiscarded()) : 0ULL,
+        streaming_ ? static_cast<unsigned long long>(streaming_->DuplicateDrops()) : 0ULL,
+        source_interval_diag_.Percentile(0.50),
+        source_interval_diag_.Percentile(0.95),
+        loop_wait_.Percentile(0.95),
+        static_cast<double>(display_rate_));
+    if (new_events > 0 && queue_diag_total_ > 0) {
+        const int last = (queue_diag_head_ + kQueueDiagCapacity - 1) % kQueueDiagCapacity;
+        const QueueDiagEvent& e = queue_diag_[static_cast<std::size_t>(last)];
+        LogPrintf(
+            LogLevel::Info,
+            "q3last: seq %llu depth %d allowed %d remaining %d cfg %d age %.1f/%.1f "
+            "headdup %d anydup %d | drop total %d unique_any %d fresh_any %d stale_any %d dup_any "
+            "%d emergency %d target %d | prev_wgpu %.2f prev_present %.2f prev_fgproc %.2f "
+            "prev_nr %.2f prev_prep %.2f fgqueue %d bb %d state %d pullgap %.1f loopwait %.1f fgdue %.1f span %.1f",
+            static_cast<unsigned long long>(e.sample.seq), e.sample.depth,
+            e.sample.allowed, e.sample.remaining_depth,
+            e.sample.configured_buffer, e.sample.oldest_age_ms,
+            e.sample.newest_age_ms, e.sample.head_duplicate ? 1 : 0,
+            e.sample.any_duplicate ? 1 : 0, e.sample.dropped_total,
+            e.sample.dropped_unique ? 1 : 0, e.sample.dropped_fresh ? 1 : 0,
+            e.sample.dropped_stale ? 1 : 0, e.sample.dropped_duplicate ? 1 : 0,
+            e.sample.emergency_raised ? 1 : 0, e.sample.target_raised ? 1 : 0,
+            e.wait_gpu_ms, e.present_ms, e.fg_process_ms, e.nr_ms, e.prep_ms,
+            e.fg_queue, e.backbuffer, e.presenter_state, e.pull_gap_ms,
+            e.loop_wait_ms, e.fg_due_wait_ms, span);
+    }
+    if (new_fresh > 0 && have_fresh_diag_) {
+        const QueueDiagEvent& e = last_fresh_diag_;
+        LogPrintf(
+            LogLevel::Info,
+            "q3fresh: events %llu depth %d allowed %d remaining %d cfg %d age "
+            "%.1f/%.1f anydup %d | drop total %d unique_any %d fresh_any %d stale_any %d dup_any "
+            "%d | prev_wgpu %.2f prev_present %.2f prev_fgproc %.2f prev_nr %.2f prev_prep %.2f "
+            "fgqueue %d bb %d state %d pullgap %.1f loopwait %.1f fgdue %.1f",
+            static_cast<unsigned long long>(queue_diag_fresh_total_), e.sample.depth,
+            e.sample.allowed, e.sample.remaining_depth, e.sample.configured_buffer,
+            e.sample.oldest_age_ms, e.sample.newest_age_ms,
+            e.sample.any_duplicate ? 1 : 0, e.sample.dropped_total,
+            e.sample.dropped_unique ? 1 : 0, e.sample.dropped_fresh ? 1 : 0,
+            e.sample.dropped_stale ? 1 : 0, e.sample.dropped_duplicate ? 1 : 0,
+            e.wait_gpu_ms, e.present_ms, e.fg_process_ms, e.nr_ms, e.prep_ms,
+            e.fg_queue, e.backbuffer, e.presenter_state, e.pull_gap_ms,
+            e.loop_wait_ms, e.fg_due_wait_ms);
+    }
+}
+
 void NextApp::RecordVideoShown() {
     content_changed_ = true;
     display_shown_.fetch_add(1);
@@ -6765,5 +8562,3 @@ void NextApp::RecordVideoShown() {
     last_video_shown_at_ = now_;
 }
 }  // namespace brp::next
-
-

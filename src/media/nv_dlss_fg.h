@@ -1,5 +1,7 @@
 #pragma once
 
+#include "diagnostics/frame_diag.h"
+
 #include <windows.h>
 
 #include <d3d11.h>
@@ -48,6 +50,23 @@ public:
                bool official_only = false);
     void Stop();
 
+    // Session reuse: NGX feature creation/release is the expensive, driver-
+    // private allocation path. Remote Play reconnects use the same device and
+    // (usually) the same geometry, so the feature can stay alive. This waits
+    // for submitted work, drops every handle/resource that belongs to the old
+    // stream, and forces a temporal reset on the next evaluation. The feature,
+    // device, queue and output textures remain allocated.
+    // keep_shared_inputs is used when the upstream SR feature is retained too:
+    // its NT handles still name the same textures, so reopening them every
+    // reconnect would only churn driver-side resource metadata.
+    void SuspendSession(bool keep_shared_inputs = false);
+    // Upstream SR was recreated and its shared output handles no longer name the
+    // same textures. Retire the cached wrappers before the next ProcessShared.
+    void InvalidateSharedInputs();
+    bool session_suspended() const { return session_suspended_; }
+    // Bytes held by Veyla-created D3D12 resources (not NGX internals).
+    std::uint64_t resource_bytes() const;
+
     // Uploads RGBA, evaluates the feature and waits for the GPU. Frames() is
     // valid until the next Process/Stop.
     bool Process(const std::uint8_t* rgba, int width, int height, bool reset,
@@ -73,6 +92,12 @@ public:
     bool interpolation_enabled() const { return interpolation_ok_; }
 
     const std::vector<Frame>& Frames() const { return frames_; }
+    // Stable shared handles for cross-process presentation. index 0 is the
+    // real output, 1..generated are interpolated. The handles stay valid until
+    // Stop().
+    HANDLE output_handle(int set, int index) const;
+    int output_count(int set) const;
+    int output_set_count() const { return kOutputSets; }
     int width() const { return width_; }
     int height() const { return height_; }
     // What the caller asked for, before the driver clamps the frame count. The
@@ -89,6 +114,9 @@ public:
     bool HasOpticalFlow() const { return of_ != nullptr; }
     const std::string& status() const { return status_; }
     double last_ms() const { return last_ms_; }
+
+    const brp::diag::DlssFgDiag& diag() const { return diag_; }
+    void ResetDiag() { diag_.Reset(); }
 
 private:
     struct Api;
@@ -128,6 +156,9 @@ private:
 
     Microsoft::WRL::ComPtr<ID3D12Resource> input_;
     Microsoft::WRL::ComPtr<ID3D12Resource> previous_input_;
+    // Native DX12 path uses shared SR outputs; keep the previous one alive for
+    // the per-pixel Optical Flow estimate.
+    Microsoft::WRL::ComPtr<ID3D12Resource> previous_shared_input_;
     // DLSS SR rotates two shared output textures; reopen each handle once and
     // keep the D3D12 views instead of opening every frame.
     struct SharedInput {
@@ -167,6 +198,8 @@ private:
     std::uint64_t frame_id_ = 0;
     bool have_previous_ = false;
     bool of_failed_ = false;
+    bool session_suspended_ = false;
+    bool session_reset_ = true;
     ID3D12Resource* eval_input_ = nullptr;
     std::unique_ptr<NvOf> of_;
 
@@ -174,6 +207,7 @@ private:
     int capture_index_ = 0;
     std::string capture_dir_;
     Microsoft::WRL::ComPtr<ID3D12Resource> capture_readback_;
+    brp::diag::DlssFgDiag diag_;
 };
 
 }  // namespace brp::media

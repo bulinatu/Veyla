@@ -235,6 +235,8 @@ bool NvDlssFg::Start(ID3D11Device* device, const std::wstring& feature_dir, int 
         // the production fallback.
         of_.reset();
         of_failed_ = true;
+    } else {
+        std::fprintf(stderr, "[nvof] enabled by VEYLA_NVOF\n");
     }
     motion_source_ = motion_.Get();
     feature_event_ = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -565,6 +567,8 @@ bool NvDlssFg::CreateFeature(std::string& detail) {
         return false;
     }
     feature_ = feature;
+    session_reset_ = true;
+    NgxFeatureCreated("dlssg");
     return true;
 }
 
@@ -586,6 +590,11 @@ bool NvDlssFg::Process(const std::uint8_t* rgba, int width, int height, bool res
             input_slot_ == 0 ? input_.Get() : previous_input_.Get();
         if (of_->Execute(completed, older, motion_of_.Get(), detail)) {
             motion_source_ = motion_of_.Get();
+            static bool logged_ok = false;
+            if (!logged_ok) {
+                logged_ok = true;
+                std::fprintf(stderr, "[nvof] execute ok %.2f ms\n", of_->last_ms());
+            }
         } else {
             static bool logged = false;
             if (!logged) {
@@ -634,9 +643,11 @@ bool NvDlssFg::Process(const std::uint8_t* rgba, int width, int height, bool res
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
     list_->ResourceBarrier(1, &barrier);
     eval_input_ = current;
-    if (!Evaluate(reset, detail)) {
+    if (!Evaluate(reset || session_reset_, detail)) {
         return false;
     }
+    session_reset_ = false;
+    session_suspended_ = false;
     input_slot_ ^= 1;
     have_previous_ = true;
     ++frames_fed_;
@@ -650,8 +661,19 @@ bool NvDlssFg::ProcessShared(HANDLE shared, int width, int height, bool reset,
         detail = "DLSS-G shared input is not initialized for this frame size";
         return false;
     }
+    const bool enabled = brp::diag::FrameDiagEnabled();
+    const long long total_start = enabled ? brp::diag::QpcNow() : 0;
+    const long long wait_start = enabled ? brp::diag::QpcNow() : 0;
     if (!Wait(detail)) {
+        if (enabled) {
+            diag_.process_fail++;
+        }
         return false;
+    }
+    if (enabled) {
+        const double wait_ms = brp::diag::QpcDeltaMs(wait_start, brp::diag::QpcNow());
+        diag_.last_entry_wait_ms = wait_ms;
+        diag_.entry_wait.Add(wait_ms);
     }
     ID3D12Resource* input = nullptr;
     for (auto& entry : shared_inputs_) {
@@ -674,18 +696,57 @@ bool NvDlssFg::ProcessShared(HANDLE shared, int width, int height, bool reset,
         input = entry.resource.Get();
         shared_inputs_.push_back(std::move(entry));
     }
+    motion_source_ = motion_.Get();
+    if (frames_fed_ >= 2 && of_ && previous_shared_input_ &&
+        previous_shared_input_.Get() != input) {
+        if (of_->Execute(input, previous_shared_input_.Get(), motion_of_.Get(), detail)) {
+            motion_source_ = motion_of_.Get();
+            if (enabled) {
+                diag_.last_ofa_ms = of_->last_ms();
+                diag_.ofa.Add(of_->last_ms());
+            }
+            static bool logged_ok = false;
+            if (!logged_ok) {
+                logged_ok = true;
+                std::fprintf(stderr, "[nvof] shared execute ok %.2f ms\n",
+                             of_->last_ms());
+            }
+        } else {
+            static bool logged_fail = false;
+            if (!logged_fail) {
+                logged_fail = true;
+                std::fprintf(stderr, "[dlssg] NVOFA shared execute failed: %s\n",
+                             detail.c_str());
+            }
+            motion_source_ = motion_.Get();
+            of_.reset();
+            of_failed_ = true;
+        }
+    }
+    previous_shared_input_ = input;
     if (FAILED(allocator_->Reset()) || FAILED(list_->Reset(allocator_.Get(), nullptr))) {
         detail = "DLSS-G shared command reset failed";
         return false;
     }
     const double started = NowMs();
     eval_input_ = input;
-    motion_source_ = motion_.Get();
-    if (!Evaluate(reset, detail)) {
+    if (!Evaluate(reset || session_reset_, detail)) {
+        if (enabled) {
+            diag_.process_fail++;
+        }
         return false;
     }
+    session_reset_ = false;
+    session_suspended_ = false;
     ++frames_fed_;
     last_ms_ = NowMs() - started;
+    if (enabled) {
+        const double total_ms = brp::diag::QpcDeltaMs(total_start, brp::diag::QpcNow());
+        diag_.process_calls++;
+        diag_.generated_frames += static_cast<std::uint64_t>(generated_);
+        diag_.last_process_ms = total_ms;
+        diag_.process_total.Add(total_ms);
+    }
     return true;
 }
 
@@ -699,7 +760,29 @@ bool NvDlssFg::ProcessTexture(ID3D12Resource* color, int width, int height, bool
     return false;
 }
 
+HANDLE NvDlssFg::output_handle(int set, int index) const {
+    if (set < 0 || set >= kOutputSets || index < 0) {
+        return nullptr;
+    }
+    if (index == 0) {
+        return real_handle_[set];
+    }
+    const int generated_index = index - 1;
+    if (generated_index >= static_cast<int>(generated_handles_[set].size())) {
+        return nullptr;
+    }
+    return generated_handles_[set][static_cast<std::size_t>(generated_index)];
+}
+
+int NvDlssFg::output_count(int set) const {
+    if (set < 0 || set >= kOutputSets) {
+        return 0;
+    }
+    return 1 + static_cast<int>(generated_handles_[set].size());
+}
+
 bool NvDlssFg::Evaluate(bool reset, std::string& detail) {
+    const bool enabled = brp::diag::FrameDiagEnabled();
     const int set = output_set_;
     auto& real_out = real_[set];
     auto& gen_tex = generated_tex_[set];
@@ -855,6 +938,7 @@ bool NvDlssFg::Evaluate(bool reset, std::string& detail) {
     params->Set(NVSDK_NGX_Parameter_Width, static_cast<unsigned>(width_));
     params->Set(NVSDK_NGX_Parameter_Height, static_cast<unsigned>(height_));
 
+    const long long evaluate_start = enabled ? brp::diag::QpcNow() : 0;
     for (int i = 0; i < evaluate_count; ++i) {
         params->Set("DLSSG.OutputInterpolated", gen_tex[i].Get());
         params->Set("DLSSG.OutputInterpolatedSubrectBaseX", 0u);
@@ -871,6 +955,12 @@ bool NvDlssFg::Evaluate(bool reset, std::string& detail) {
             detail = "DLSS-G EvaluateFeature failed (0x" + std::to_string(result) + ")";
             return false;
         }
+    }
+    if (enabled) {
+        const double evaluate_ms = brp::diag::QpcDeltaMs(
+            evaluate_start, brp::diag::QpcNow());
+        diag_.last_evaluate_ms = evaluate_ms;
+        diag_.evaluate.Add(evaluate_ms);
     }
     // The offscreen mode can leave OutputReal empty; the real frame is the
     // current color frame, so copy it explicitly. This is also what makes the
@@ -1083,6 +1173,8 @@ void NvDlssFg::CaptureFrames(int set, std::uint64_t frame_id) {
 }
 
 bool NvDlssFg::Submit(std::string& detail) {
+    const bool enabled = brp::diag::FrameDiagEnabled();
+    const long long start = enabled ? brp::diag::QpcNow() : 0;
     const HRESULT close = list_->Close();
     if (FAILED(close)) {
         char text[96];
@@ -1098,6 +1190,11 @@ bool NvDlssFg::Submit(std::string& detail) {
         detail = "DLSS-G queue signal failed";
         return false;
     }
+    if (enabled) {
+        const double submit_ms = brp::diag::QpcDeltaMs(start, brp::diag::QpcNow());
+        diag_.last_submit_ms = submit_ms;
+        diag_.submit.Add(submit_ms);
+    }
     return true;
 }
 
@@ -1105,22 +1202,126 @@ bool NvDlssFg::Wait(std::string& detail) {
     if (!submitted_ || !fence_event_) {
         return true;
     }
+    const bool enabled = brp::diag::FrameDiagEnabled();
+    const long long start = enabled ? brp::diag::QpcNow() : 0;
+    bool waited = false;
+    bool failed = false;
     if (fence_->GetCompletedValue() < submitted_) {
+        waited = true;
         if (FAILED(fence_->SetEventOnCompletion(submitted_, fence_event_)) ||
             ::WaitForSingleObject(fence_event_, 5000) != WAIT_OBJECT_0) {
             detail = "DLSS-G fence timed out";
-            return false;
+            failed = true;
         }
     }
-    return true;
+    if (enabled) {
+        const double wait_ms = brp::diag::QpcDeltaMs(start, brp::diag::QpcNow());
+        diag_.fence_calls++;
+        diag_.last_fence_wait_ms = wait_ms;
+        diag_.fence_wait.Add(wait_ms);
+        if (waited) {
+            diag_.fence_waited++;
+        }
+        if (failed) {
+            diag_.fence_timeouts++;
+        }
+    }
+    return !failed;
+}
+
+void NvDlssFg::SuspendSession(bool keep_shared_inputs) {
+    if (!ready_) {
+        return;
+    }
+    std::string ignored;
+    Wait(ignored);
+    // The old stream's shared SR outputs are owned by the caller. When SR is
+    // retained, its handles still name the same textures and the opened
+    // wrappers stay valid; reopening them per reconnect only churns driver
+    // resource metadata. Temporal history is reset either way.
+    if (!keep_shared_inputs) {
+        shared_inputs_.clear();
+    }
+    previous_shared_input_.Reset();
+    previous_input_.Reset();
+    motion_of_.Reset();
+    motion_source_ = motion_.Get();
+    frames_.clear();
+    output_set_ = 0;
+    last_set_ = 0;
+    input_slot_ = 0;
+    frames_fed_ = 0;
+    have_previous_ = false;
+    frame_id_ = 0;
+    eval_input_ = nullptr;
+    session_reset_ = true;
+    session_suspended_ = true;
+    diag_.Reset();
+    status_ = "DLSS-G suspended (feature retained)";
+}
+
+void NvDlssFg::InvalidateSharedInputs() {
+    // Called after DLSS SR is re-created: the producer closed its old NT
+    // handles, and a recycled handle value must not alias the old texture.
+    if (!ready_) {
+        return;
+    }
+    std::string ignored;
+    Wait(ignored);
+    shared_inputs_.clear();
+    previous_shared_input_.Reset();
+    frames_.clear();
+    input_slot_ = 0;
+    frames_fed_ = 0;
+    have_previous_ = false;
+    session_reset_ = true;
+    motion_source_ = motion_.Get();
+}
+
+std::uint64_t NvDlssFg::resource_bytes() const {
+    if (width_ <= 0 || height_ <= 0) {
+        return 0;
+    }
+    const std::uint64_t texel = static_cast<std::uint64_t>(width_) *
+                                static_cast<std::uint64_t>(height_) * 4ull;
+    std::uint64_t bytes = 0;
+    // Inputs and guides.
+    bytes += texel * (input_ ? 1ull : 0ull);
+    bytes += texel * (previous_input_ ? 1ull : 0ull);
+    bytes += texel * (upload_ ? 1ull : 0ull);
+    bytes += static_cast<std::uint64_t>(width_) *
+             static_cast<std::uint64_t>(height_) * 4ull * (depth_ ? 1ull : 0ull);
+    bytes += static_cast<std::uint64_t>(width_) *
+             static_cast<std::uint64_t>(height_) * 4ull * (motion_ ? 1ull : 0ull);
+    bytes += static_cast<std::uint64_t>(width_) *
+             static_cast<std::uint64_t>(height_) * 4ull * (motion_of_ ? 1ull : 0ull);
+    // Output ring: real + generated for each set.
+    for (int set = 0; set < kOutputSets; ++set) {
+        if (real_[set]) {
+            bytes += texel;
+        }
+        bytes += texel * static_cast<std::uint64_t>(generated_tex_[set].size());
+    }
+    bytes += texel * static_cast<std::uint64_t>(shared_inputs_.size());
+    return bytes;
 }
 
 void NvDlssFg::Stop() {
     ready_ = false;
+    // Evaluate() normally waits for its own submission, but Start()/Stop() can
+    // be called around a failed or interrupted frame. Retire the fence before
+    // releasing the feature and its shared output textures.
+    {
+        std::string ignored;
+        Wait(ignored);
+    }
     if (feature_ && api_ && api_->release) {
         api_->release(static_cast<NVSDK_NGX_Handle*>(feature_));
+        NgxFeatureReleased("dlssg");
         feature_ = nullptr;
     }
+    session_reset_ = true;
+    session_suspended_ = false;
     if (fence_event_) {
         ::CloseHandle(fence_event_);
         fence_event_ = nullptr;
@@ -1150,6 +1351,7 @@ void NvDlssFg::Stop() {
     shared_inputs_.clear();
     of_.reset();
     previous_input_.Reset();
+    previous_shared_input_.Reset();
     motion_.Reset();
     depth_.Reset();
     upload_.Reset();
@@ -1157,6 +1359,13 @@ void NvDlssFg::Stop() {
     upload_ptr_ = nullptr;
     frames_.clear();
     input_ready_ = false;
+    input_slot_ = 0;
+    frames_fed_ = 0;
+    frame_id_ = 0;
+    have_previous_ = false;
+    eval_input_ = nullptr;
+    output_set_ = 0;
+    last_set_ = 0;
     submitted_ = 0;
     parameters_ = nullptr;
     capture_remaining_ = 0;

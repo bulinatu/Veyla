@@ -11,6 +11,11 @@ namespace brp {
 namespace {
 
 constexpr UINT kMaxBuffers = 3;
+// DLSS-G rotates three output sets of one real plus up to five generated
+// frames, and DLSS SR contributes two more handles. Four entries forced the
+// cache to evict a live handle every frame. Keep enough for the whole active
+// ring; the entries are D3D12 resource wrappers, not extra texture copies.
+constexpr std::size_t kMaxSharedSources = 32;
 
 std::wstring AdapterName(IDXGIAdapter* adapter) {
     if (!adapter) {
@@ -33,6 +38,8 @@ void SetDebugName(ID3D12Object* object, const wchar_t* name) {
 
 Dx12Video::~Dx12Video() {
     WaitGpu();
+    pending_leases_.clear();
+    shared_fences_.clear();
     ReleaseShared();
     if (frame_waitable_) {
         ::CloseHandle(frame_waitable_);
@@ -49,6 +56,9 @@ bool Dx12Video::Init(HWND hwnd, int width, int height, ID3D11Device* decode_devi
     hwnd_ = hwnd;
     width_ = std::max(1, width);
     height_ = std::max(1, height);
+    shared_sources_.reserve(kMaxSharedSources);
+    shared_fences_.reserve(8);
+    pending_leases_.reserve(32);
     if (!CreateDevice(decode_device, detail)) {
         return false;
     }
@@ -355,22 +365,70 @@ void Dx12Video::WaitGpu() {
     if (!fence_ || !fence_event_ || submitted_value_ == 0) {
         return;
     }
+    const bool enabled = brp::diag::FrameDiagEnabled();
+    const long long start = enabled ? brp::diag::QpcNow() : 0;
+    bool waited = false;
+    long long fence_start = 0;
+    bool timed_out = false;
     if (fence_->GetCompletedValue() < submitted_value_) {
+        waited = true;
+        fence_start = enabled ? brp::diag::QpcNow() : 0;
         if (SUCCEEDED(fence_->SetEventOnCompletion(submitted_value_, fence_event_))) {
-            ::WaitForSingleObject(fence_event_, 2000);
+            timed_out = ::WaitForSingleObject(fence_event_, 2000) != WAIT_OBJECT_0;
+        } else {
+            timed_out = true;
         }
     }
+    if (enabled) {
+        const long long end = brp::diag::QpcNow();
+        const double total_ms = brp::diag::QpcDeltaMs(start, end);
+        diag_.wait_calls++;
+        diag_.last_waited = waited;
+        diag_.last_wait_gpu_ms = total_ms;
+        diag_.last_wait_qpc = end;
+        diag_.wait_gpu.Add(total_ms);
+        if (waited) {
+            diag_.wait_blocked++;
+            const double fence_ms = brp::diag::QpcDeltaMs(fence_start, end);
+            diag_.last_fence_wait_ms = fence_ms;
+            diag_.fence_wait.Add(fence_ms);
+        } else {
+            diag_.last_fence_wait_ms = 0.0;
+        }
+        if (timed_out) {
+            diag_.wait_timeouts++;
+        }
+    }
+    PollResourceRetirement();
 }
 
 bool Dx12Video::BeginFrame(bool clear) {
+    const bool enabled = brp::diag::FrameDiagEnabled();
+    const long long begin_start = enabled ? brp::diag::QpcNow() : 0;
     WaitGpu();
+    const long long after_wait = enabled ? brp::diag::QpcNow() : 0;
     const HRESULT ar = allocator_->Reset();
+    const long long after_alloc = enabled ? brp::diag::QpcNow() : 0;
     const HRESULT lr = FAILED(ar) ? E_FAIL : list_->Reset(allocator_.Get(), nullptr);
+    const long long after_list = enabled ? brp::diag::QpcNow() : 0;
+    if (enabled) {
+        diag_.frame_calls++;
+        diag_.last_allocator_reset_ms = brp::diag::QpcDeltaMs(after_wait, after_alloc);
+        diag_.last_list_reset_ms = brp::diag::QpcDeltaMs(after_alloc, after_list);
+        diag_.allocator_reset.Add(diag_.last_allocator_reset_ms);
+        diag_.list_reset.Add(diag_.last_list_reset_ms);
+    }
     if (FAILED(ar) || FAILED(lr)) {
         status_ = "DX12 command reset failed";
         return false;
     }
     const UINT index = swapchain_->GetCurrentBackBufferIndex();
+    if (enabled) {
+        const long long acquire_end = brp::diag::QpcNow();
+        diag_.last_acquire_ms = brp::diag::QpcDeltaMs(after_list, acquire_end);
+        diag_.acquire.Add(diag_.last_acquire_ms);
+        diag_.last_backbuffer_index = static_cast<int>(index);
+    }
     D3D12_RESOURCE_BARRIER barrier{};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     barrier.Transition.pResource = backbuffers_[index].Get();
@@ -385,6 +443,12 @@ bool Dx12Video::BeginFrame(bool clear) {
     if (clear) {
         const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
         list_->ClearRenderTargetView(rtv, black, 0, nullptr);
+    }
+    if (enabled) {
+        const double begin_ms = brp::diag::QpcDeltaMs(begin_start, brp::diag::QpcNow());
+        diag_.last_begin_ms = begin_ms;
+        diag_.begin_total.Add(begin_ms);
+        diag_.record_start_qpc = brp::diag::QpcNow();
     }
     return true;
 }
@@ -423,6 +487,15 @@ void Dx12Video::DrawFullscreen(ID3D12Resource* source, int width, int height) {
 }
 
 bool Dx12Video::EndFrame() {
+    const bool enabled = brp::diag::FrameDiagEnabled();
+    const long long submit_start = enabled ? brp::diag::QpcNow() : 0;
+    if (enabled && diag_.record_start_qpc != 0) {
+        const double record_ms =
+            brp::diag::QpcDeltaMs(diag_.record_start_qpc, submit_start);
+        diag_.last_record_ms = record_ms;
+        diag_.record.Add(record_ms);
+        diag_.record_start_qpc = 0;
+    }
     const UINT index = swapchain_->GetCurrentBackBufferIndex();
     D3D12_RESOURCE_BARRIER barrier{};
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -432,6 +505,7 @@ bool Dx12Video::EndFrame() {
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
     list_->ResourceBarrier(1, &barrier);
     const HRESULT close_hr = list_->Close();
+    const long long after_close = enabled ? brp::diag::QpcNow() : 0;
     if (FAILED(close_hr)) {
         char text[128];
         std::snprintf(text, sizeof(text), "DX12 command list close failed 0x%08lX",
@@ -441,10 +515,31 @@ bool Dx12Video::EndFrame() {
     }
     ID3D12CommandList* lists[] = {list_.Get()};
     queue_->ExecuteCommandLists(1, lists);
+    const long long after_execute = enabled ? brp::diag::QpcNow() : 0;
     submitted_value_ = ++fence_value_;
     if (FAILED(queue_->Signal(fence_.Get(), submitted_value_))) {
+        // The list has been executed but cannot be retired by a fence. Stop the
+        // surface rather than allowing a lease to be reused unsafely.
         status_ = "DX12 queue signal failed";
+        device_lost_ = true;
         return false;
+    }
+    if (enabled) {
+        const long long end = brp::diag::QpcNow();
+        const double close_ms = brp::diag::QpcDeltaMs(submit_start, after_close);
+        const double execute_ms = brp::diag::QpcDeltaMs(after_close, after_execute);
+        const double signal_ms = brp::diag::QpcDeltaMs(after_execute, end);
+        diag_.last_list_close_ms = close_ms;
+        diag_.last_execute_ms = execute_ms;
+        diag_.last_signal_ms = signal_ms;
+        diag_.list_close.Add(close_ms);
+        diag_.execute.Add(execute_ms);
+        diag_.signal.Add(signal_ms);
+        if (diag_.last_submit_qpc != 0) {
+            diag_.last_submit_interval_ms = brp::diag::QpcDeltaMs(diag_.last_submit_qpc, end);
+            diag_.submit_interval.Add(diag_.last_submit_interval_ms);
+        }
+        diag_.last_submit_qpc = end;
     }
     has_frame_ = true;
     return true;
@@ -532,6 +627,7 @@ bool Dx12Video::OpenShared(HANDLE handle, std::string& detail) {
     for (auto& entry : shared_sources_) {
         if (entry.handle == handle) {
             shared_resource_ = entry.resource;
+            ++shared_cache_hits_;
             return true;
         }
     }
@@ -540,12 +636,48 @@ bool Dx12Video::OpenShared(HANDLE handle, std::string& detail) {
         detail = "OpenSharedHandle failed";
         return false;
     }
+    ++shared_cache_misses_;
     SetDebugName(resource.Get(), L"Veyla shared source");
-    if (shared_sources_.size() >= 4) {
+    if (shared_sources_.size() >= kMaxSharedSources) {
+        // Eviction releases an ID3D12Resource. The GPU may still be sampling
+        // that resource from the previous submission, so retire the prior
+        // command list before dropping the ComPtr. If the fence does not
+        // complete, keep the cache intact rather than freeing live memory.
+        WaitGpu();
+        if (fence_ && submitted_value_ != 0 &&
+            fence_->GetCompletedValue() < submitted_value_) {
+            status_ = "shared cache retirement timed out";
+            device_lost_ = true;
+            return false;
+        }
         shared_sources_.erase(shared_sources_.begin());
+        ++shared_cache_evictions_;
     }
     shared_sources_.push_back({handle, resource});
     shared_resource_ = std::move(resource);
+    return true;
+}
+
+bool Dx12Video::OpenSharedFence(HANDLE handle, ID3D12Fence** fence,
+                                std::string& detail) {
+    if (!handle || !fence) {
+        detail = "shared fence handle is null";
+        return false;
+    }
+    for (auto& entry : shared_fences_) {
+        if (entry.handle == handle) {
+            *fence = entry.fence.Get();
+            return true;
+        }
+    }
+    Microsoft::WRL::ComPtr<ID3D12Fence> opened;
+    if (FAILED(device_->OpenSharedHandle(handle, IID_PPV_ARGS(&opened)))) {
+        detail = "OpenSharedHandle(fence) failed";
+        return false;
+    }
+    SetDebugName(opened.Get(), L"Veyla producer fence");
+    shared_fences_.push_back({handle, opened});
+    *fence = opened.Get();
     return true;
 }
 
@@ -554,7 +686,35 @@ void Dx12Video::ReleaseShared() {
     shared_resource_.Reset();
 }
 
-bool Dx12Video::DrawShared(HANDLE shared, int width, int height, bool pq) {
+void Dx12Video::PollResourceRetirement() {
+    if (!fence_ || pending_leases_.empty()) {
+        return;
+    }
+    const UINT64 completed = fence_->GetCompletedValue();
+    auto end = std::remove_if(
+        pending_leases_.begin(), pending_leases_.end(),
+        [completed](const PendingLease& pending) {
+            return pending.fence_value <= completed;
+        });
+    pending_leases_.erase(end, pending_leases_.end());
+}
+
+void Dx12Video::ResetSharedCache() {
+    WaitGpu();
+    if (fence_ && submitted_value_ != 0 &&
+        fence_->GetCompletedValue() < submitted_value_) {
+        status_ = "shared cache retirement timed out";
+        device_lost_ = true;
+        return;
+    }
+    pending_leases_.clear();
+    shared_fences_.clear();
+    ReleaseShared();
+}
+
+bool Dx12Video::DrawShared(HANDLE shared, int width, int height, bool pq,
+                           HANDLE producer_fence, std::uint64_t producer_value,
+                           std::shared_ptr<void> lease) {
     (void)pq;
     if (!shared || width <= 0 || height <= 0) {
         return false;
@@ -564,8 +724,21 @@ bool Dx12Video::DrawShared(HANDLE shared, int width, int height, bool pq) {
         status_ = detail;
         return false;
     }
+    ID3D12Fence* fence12 = nullptr;
+    if (producer_fence &&
+        !OpenSharedFence(producer_fence, &fence12, detail)) {
+        status_ = detail;
+        return false;
+    }
     if (!BeginFrame(true)) {
         return false;
+    }
+    if (fence12 && producer_value != 0) {
+        const HRESULT wait = queue_->Wait(fence12, producer_value);
+        if (FAILED(wait)) {
+            status_ = "DX12 shared producer fence wait failed";
+            return false;
+        }
     }
     // The producer transitions the texture to COMMON before signalling.
     D3D12_RESOURCE_BARRIER barrier{};
@@ -599,7 +772,11 @@ bool Dx12Video::DrawShared(HANDLE shared, int width, int height, bool pq) {
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
     list_->ResourceBarrier(1, &barrier);
-    return EndFrame();
+    const bool ok = EndFrame();
+    if (ok && lease) {
+        pending_leases_.push_back({std::move(lease), submitted_value_});
+    }
+    return ok;
 }
 
 bool Dx12Video::DrawTexture(ID3D12Resource* texture, int width, int height) {
@@ -758,13 +935,43 @@ bool Dx12Video::Present(bool vsync) {
     if (!swapchain_ || device_lost_) {
         return false;
     }
+    const bool enabled = brp::diag::FrameDiagEnabled();
+    const long long start = enabled ? brp::diag::QpcNow() : 0;
     UINT flags = 0;
     if (!vsync && tearing_) {
         flags |= DXGI_PRESENT_ALLOW_TEARING;
     }
     const HRESULT hr = swapchain_->Present(vsync ? 1 : 0, flags);
+    if (enabled) {
+        const long long end = brp::diag::QpcNow();
+        const double present_ms = brp::diag::QpcDeltaMs(start, end);
+        diag_.present_calls++;
+        diag_.last_present_ms = present_ms;
+        diag_.last_present_hr = static_cast<long>(hr);
+        diag_.last_present_flags = static_cast<int>(flags);
+        diag_.present.Add(present_ms);
+        if (diag_.last_present_qpc != 0) {
+            diag_.last_present_interval_ms =
+                brp::diag::QpcDeltaMs(diag_.last_present_qpc, end);
+            diag_.present_interval.Add(diag_.last_present_interval_ms);
+        }
+        diag_.last_present_qpc = end;
+        if (vsync) {
+            diag_.present_vsync++;
+        } else {
+            diag_.present_tearing++;
+        }
+        if (SUCCEEDED(hr)) {
+            diag_.present_ok++;
+        } else {
+            diag_.present_fail++;
+        }
+    }
     if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET) {
         device_lost_ = true;
+        if (enabled) {
+            diag_.device_lost++;
+        }
         std::fprintf(stderr, "[dx12] device lost (0x%08lX)\n",
                      static_cast<unsigned long>(hr));
         return false;
@@ -782,7 +989,7 @@ void Dx12Video::UpdatePresentStats() {
         const UINT presents = stats.PresentCount - last_stats_.PresentCount;
         const UINT refreshes = stats.PresentRefreshCount - last_stats_.PresentRefreshCount;
         if (refreshes > presents) {
-            present_misses_ += refreshes - presents;
+            refresh_holds_ += refreshes - presents;
         }
     }
     last_stats_ = stats;
@@ -831,12 +1038,27 @@ bool Dx12Video::WaitForFrame(DWORD timeout_ms) {
     if (!frame_waitable_) {
         return true;
     }
-    return ::WaitForSingleObject(frame_waitable_, timeout_ms) == WAIT_OBJECT_0;
+    const bool enabled = brp::diag::FrameDiagEnabled();
+    const long long start = enabled ? brp::diag::QpcNow() : 0;
+    const DWORD result = ::WaitForSingleObject(frame_waitable_, timeout_ms);
+    if (enabled) {
+        const double waited_ms = brp::diag::QpcDeltaMs(start, brp::diag::QpcNow());
+        diag_.waitable.Add(waited_ms);
+        diag_.waitable_calls++;
+        diag_.last_waitable_ms = waited_ms;
+        if (result != WAIT_OBJECT_0) {
+            diag_.waitable_timeouts++;
+        }
+    }
+    return result == WAIT_OBJECT_0;
 }
 
 bool Dx12Video::Resize(int width, int height) {
     if (!swapchain_) {
         return false;
+    }
+    if (brp::diag::FrameDiagEnabled()) {
+        diag_.resize_calls++;
     }
     width = std::max(1, width);
     height = std::max(1, height);
@@ -862,10 +1084,17 @@ bool Dx12Video::Resize(int width, int height) {
     }
     if (FAILED(hr)) {
         status_ = "ResizeBuffers failed";
+        if (brp::diag::FrameDiagEnabled()) {
+            diag_.resize_fail++;
+        }
         return false;
     }
     std::string detail;
-    return CreateRtvHeap(detail);
+    const bool ok = CreateRtvHeap(detail);
+    if (!ok && brp::diag::FrameDiagEnabled()) {
+        diag_.resize_fail++;
+    }
+    return ok;
 }
 
 }  // namespace brp

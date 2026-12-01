@@ -12,6 +12,16 @@ if (-not (Test-Path -LiteralPath $cargo -PathType Leaf)) {
     throw "cargo.exe not found: $cargo"
 }
 
+# Release hygiene: panic locations otherwise embed the builder's home path and
+# Cargo registry path. Remap them to a neutral root before compiling; this does
+# not change behavior or symbols, only the readable path prefix.
+$remap = "--remap-path-prefix=$($env:USERPROFILE)=veyla"
+if ([string]::IsNullOrWhiteSpace($env:RUSTFLAGS)) {
+    $env:RUSTFLAGS = $remap
+} elseif ($env:RUSTFLAGS -notmatch 'remap-path-prefix') {
+    $env:RUSTFLAGS = "$($env:RUSTFLAGS) $remap"
+}
+
 Push-Location (Join-Path $PSScriptRoot "..\ui")
 $cargoExit = 1
 try {

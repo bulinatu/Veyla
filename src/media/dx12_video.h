@@ -1,5 +1,7 @@
 #pragma once
 
+#include "diagnostics/frame_diag.h"
+
 #include <windows.h>
 
 #include <d3d11.h>
@@ -8,6 +10,7 @@
 #include <wrl/client.h>
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -41,9 +44,19 @@ public:
     bool DrawCpu(const std::uint8_t* rgba, int width, int height, bool pq);
 
     // A DX12 texture shared from another device (NT handle). The producer must
-    // have transitioned it to COMMON and waited for its GPU work before the
-    // handle is used.
-    bool DrawShared(HANDLE shared, int width, int height, bool pq);
+    // have transitioned it to COMMON. When producer_fence/value are supplied,
+    // the DX12 queue waits for that signal before sampling the texture. The
+    // optional lease keeps the producer slot alive until this queue's fence
+    // confirms the read completed; PollResourceRetirement() releases finished
+    // leases without blocking.
+    bool DrawShared(HANDLE shared, int width, int height, bool pq,
+                    HANDLE producer_fence = nullptr,
+                    std::uint64_t producer_value = 0,
+                    std::shared_ptr<void> lease = {});
+
+    // Non-blocking retirement of shared-texture leases whose consumer fence has
+    // completed. Call once per presentation-loop iteration.
+    void PollResourceRetirement();
 
     // A texture owned by this device.
     bool DrawTexture(ID3D12Resource* texture, int width, int height);
@@ -52,8 +65,9 @@ public:
     bool WaitForFrame(DWORD timeout_ms);
     // Drop opened NT handles after an upscaler/generator reinitializes. The
     // numeric HANDLE value can be reused by the producer, and the old
-    // ID3D12Resource would then show a stale frame forever.
-    void ResetSharedCache() { ReleaseShared(); }
+    // ID3D12Resource would then show a stale frame forever. Waits for the
+    // last submitted command list before releasing anything.
+    void ResetSharedCache();
 
     // Debug: copies the just-drawn backbuffer to a 32-bit BMP. Call between a
     // Draw* call and Present.
@@ -65,16 +79,31 @@ public:
     int width() const { return width_; }
     int height() const { return height_; }
 
+    // Shared-handle cache counters. A stable ring should produce one miss per
+    // distinct producer handle and no evictions after the warm-up round.
+    unsigned long long shared_cache_hits() const { return shared_cache_hits_; }
+    unsigned long long shared_cache_misses() const { return shared_cache_misses_; }
+    unsigned long long shared_cache_evictions() const {
+        return shared_cache_evictions_;
+    }
+
     ID3D12Device* device() const { return device_.Get(); }
     ID3D12CommandQueue* queue() const { return queue_.Get(); }
     IDXGISwapChain3* swapchain() const { return swapchain_.Get(); }
 
-    // Number of refreshes the display repeated while presents were pending.
-    unsigned long long present_misses() const { return present_misses_; }
+    // Number of display refreshes that repeated the current picture because
+    // no new frame was presented. This is a refresh-hold count, not a count of
+    // dropped or lost source frames.
+    unsigned long long refresh_holds() const { return refresh_holds_; }
     UINT present_refresh_count() const { return last_refresh_; }
     bool present_stats_available() const { return have_stats_; }
     double present_lag_ms() const { return present_lag_ms_; }
     int present_queue() const { return present_queue_; }
+
+    // Phase 1.3 diagnostics: appended only when BRP_FRAME_DIAG is enabled (the
+    // default). Reset() rebaselines the session histograms.
+    const brp::diag::PresenterDiag& diag() const { return diag_; }
+    void ResetDiag() { diag_.Reset(); }
 
     const std::string& status() const { return status_; }
     const std::string& shader_model() const { return shader_model_; }
@@ -86,6 +115,7 @@ private:
     bool CreateRtvHeap(std::string& detail);
     bool EnsureSource(int width, int height, std::string& detail);
     bool OpenShared(HANDLE handle, std::string& detail);
+    bool OpenSharedFence(HANDLE handle, ID3D12Fence** fence, std::string& detail);
     void ReleaseShared();
 
     bool BeginFrame(bool clear);
@@ -141,11 +171,24 @@ private:
     };
     std::vector<SharedSource> shared_sources_;
     Microsoft::WRL::ComPtr<ID3D12Resource> shared_resource_;
+    struct SharedFence {
+        HANDLE handle = nullptr;
+        Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+    };
+    std::vector<SharedFence> shared_fences_;
+    struct PendingLease {
+        std::shared_ptr<void> lease;
+        std::uint64_t fence_value = 0;
+    };
+    std::vector<PendingLease> pending_leases_;
+    unsigned long long shared_cache_hits_ = 0;
+    unsigned long long shared_cache_misses_ = 0;
+    unsigned long long shared_cache_evictions_ = 0;
 
     // Present statistics, same meaning as in Presenter.
     bool have_stats_ = false;
     DXGI_FRAME_STATISTICS last_stats_{};
-    unsigned long long present_misses_ = 0;
+    unsigned long long refresh_holds_ = 0;
     UINT last_refresh_ = 0;
     UINT64 present_qpc_ = 0;
     double refresh_period_ms_ = 0.0;
@@ -154,6 +197,8 @@ private:
     bool have_sync_ = false;
     UINT last_sync_refresh_ = 0;
     LARGE_INTEGER last_sync_qpc_{};
+
+    brp::diag::PresenterDiag diag_;
 };
 
 }  // namespace brp

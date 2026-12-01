@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use gpui::{div, prelude::*, px, relative, rgba, Animation, AnimationExt as _, AnyElement, Div};
 
-use crate::theme::{self, BG_DEEP};
+use crate::theme;
 
 #[derive(Clone, Copy)]
 struct Blob {
@@ -26,54 +26,54 @@ struct Blob {
 }
 
 fn blobs() -> [Blob; 6] {
-    let p = theme::palette();
+    let scale = if theme::with_current(|item| item.is_dark()) { 1.0 } else { 0.30 };
     [
     Blob {
-        color: p.blobs[0],
+        color: theme::aurora_color(0),
         size: 780.0,
         x: -180.0,
         y: -220.0,
-        alpha: 54.0,
+        alpha: 54.0 * scale,
         phase: 0.0,
         seconds: 34.0,
         drift: 46.0,
     },
     Blob {
-        color: p.blobs[1],
+        color: theme::aurora_color(1),
         size: 640.0,
         x: 900.0,
         y: -160.0,
-        alpha: 42.0,
+        alpha: 42.0 * scale,
         phase: 1.7,
         seconds: 41.0,
         drift: 38.0,
     },
     Blob {
-        color: p.blobs[2],
+        color: theme::aurora_color(2),
         size: 560.0,
         x: 520.0,
         y: 560.0,
-        alpha: 22.0,
+        alpha: 22.0 * scale,
         phase: 3.1,
         seconds: 47.0,
         drift: 30.0,
     },
     Blob {
-        color: p.blobs[3],
+        color: theme::aurora_color(3),
         size: 520.0,
         x: -120.0,
         y: 520.0,
-        alpha: 20.0,
+        alpha: 20.0 * scale,
         phase: 4.6,
         seconds: 39.0,
         drift: 34.0,
     },
     Blob {
-        color: p.blobs[4],
+        color: theme::aurora_color(4),
         size: 420.0,
         x: 760.0,
         y: 260.0,
-        alpha: 10.0,
+        alpha: 10.0 * scale,
         phase: 5.9,
         seconds: 29.0,
         drift: 26.0,
@@ -81,11 +81,11 @@ fn blobs() -> [Blob; 6] {
     // Very large, very weak wash: fills the middle so the background reads as
     // one soft field instead of separate circles.
     Blob {
-        color: p.blobs[5],
+        color: theme::aurora_color(5),
         size: 1500.0,
         x: 120.0,
         y: -140.0,
-        alpha: 10.0,
+        alpha: 10.0 * scale,
         phase: 2.2,
         seconds: 58.0,
         drift: 18.0,
@@ -161,15 +161,15 @@ pub fn aurora(animated: bool, reduce_motion: bool) -> AnyElement {
         .absolute()
         .size_full()
         .overflow_hidden()
-        .bg(rgba(0x050509FF));
+        .bg(rgba(theme::bg_deep_packed()));
 
     // Base wash: a deep violet-to-black gradient gives the black surfaces
     // something to sit on instead of flat #000.
     root = root.child(
         div().absolute().size_full().bg(gpui::linear_gradient(
             155.0,
-            gpui::linear_color_stop(rgba((theme::palette().wash << 8) | 0xFF), 0.0),
-            gpui::linear_color_stop(rgba(0x050509FF), 1.0),
+            gpui::linear_color_stop(rgba(theme::alpha_color(theme::Role::Wash, if theme::with_current(|item| item.is_dark()) { 0xFF } else { 0x55 })), 0.0),
+            gpui::linear_color_stop(rgba(theme::bg_deep_packed()), 1.0),
         )),
     );
 
@@ -188,8 +188,8 @@ pub fn aurora(animated: bool, reduce_motion: bool) -> AnyElement {
     root = root.child(
         div().absolute().size_full().bg(gpui::linear_gradient(
             180.0,
-            gpui::linear_color_stop(rgba(0x07070D00), 0.35),
-            gpui::linear_color_stop(rgba(BG_DEEP << 8 | 0xF2), 1.0),
+            gpui::linear_color_stop(rgba(theme::alpha_color(theme::Role::Bg, 0x00)), 0.35),
+            gpui::linear_color_stop(rgba(theme::alpha_color(theme::Role::BgDeep, 0xF2)), 1.0),
         )),
     );
 
@@ -201,7 +201,7 @@ pub fn aurora(animated: bool, reduce_motion: bool) -> AnyElement {
             .left(px(0.0))
             .right(px(0.0))
             .h(px(1.0))
-            .bg(rgba(0xFFFFFF12)),
+            .bg(theme::ink_rgba(0x12)),
     );
 
     let _ = relative;

@@ -168,6 +168,7 @@ void DlssFg::Stop() {
         nr_->Stop();
     }
     nr_.reset();
+    std::vector<std::uint8_t>().swap(ignored_output_);
     CloseWindow();
     ready_ = false;
     failed_.store(false);
@@ -179,14 +180,19 @@ void DlssFg::SetMultiplier(int multiplier) {
     multiplier_.store(std::clamp(multiplier, 2, 6));
 }
 
-void DlssFg::Submit(std::vector<std::uint8_t> rgba, int width, int height) {
+void DlssFg::Submit(std::vector<std::uint8_t> rgba, int width, int height,
+                    std::shared_ptr<brp::media::CpuFramePool> pool) {
     if (!ready_ || rgba.empty() || width != width_ || height != height_) {
+        if (pool && !rgba.empty()) {
+            pool->Give(std::move(rgba));
+        }
         return;
     }
     Job job;
     job.rgba = std::move(rgba);
     job.width = width;
     job.height = height;
+    job.pool = std::move(pool);
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (pending_) {
@@ -238,11 +244,10 @@ void DlssFg::WorkerMain() {
             }
         }
         nr_->SetFrameGeneration(multiplier_.load());
-        std::vector<std::uint8_t> ignored;
         std::string detail;
         const auto process_started = std::chrono::steady_clock::now();
-        const bool processed =
-            nr_->Process(job.rgba.data(), job.width, job.height, ignored, detail);
+        const bool processed = nr_->Process(job.rgba.data(), job.width, job.height,
+                                            ignored_output_, detail);
         process_ms_.store(std::chrono::duration<double, std::milli>(
                               std::chrono::steady_clock::now() - process_started)
                               .count());

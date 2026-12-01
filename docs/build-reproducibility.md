@@ -44,19 +44,20 @@ absent.
 
 ## FFmpeg SDK
 
-Pinned asset:
+Pinned asset (LGPL shared build, safe to bundle with notice):
 
 ```text
-URL:    https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-full_build-shared.zip
-SHA256: D010A19B78D5EAE62DCA8D4C7F195ACD56DAE8ED6FB85F72821EDD9437DA2898
-Size:   104,990,867 bytes
-Root:   ffmpeg-9.1-full_build-shared/
+URL:    https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip
+SHA256: 8BDAF6DD7E4F884FC24112967EBE3880AB1F3EA77B31333BB274D9DCB37CEC4F
+Size:   82,785,730 bytes
+Root:   ffmpeg-n9.1-latest-win64-lgpl-shared-9.1/
 ```
 
-The archive is Gyan's `9.1-full_build` shared build. The x64 MSVC import
+The archive is BtbN's `n9.1-latest` **LGPLv3 shared** build. The x64 import
 libraries report avcodec `63.24.100` and avutil `61.19.100`; the matching DLL
 names are `avcodec-63`, `avformat-63`, `avutil-61`, `swscale-10` and
-`swresample-7`.
+`swresample-7`. The archive contains `LICENSE.txt` (LGPLv3), which packaging
+copies into the release package.
 
 Required layout:
 
@@ -66,24 +67,25 @@ third_party/ffmpeg/
   lib/avcodec.lib, avformat.lib, avutil.lib, swscale.lib, swresample.lib
   bin/avcodec-63.dll, avformat-63.dll, avutil-61.dll,
       swresample-7.dll, swscale-10.dll
+  LICENSE.txt
 ```
 
 Provisioning:
 
 ```powershell
-$zip = Join-Path $env:TEMP "ffmpeg-9.1-full_build-shared.zip"
+$zip = Join-Path $env:TEMP "ffmpeg-n9.1-lgpl-shared.zip"
 Invoke-WebRequest `
-  -Uri "https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-full_build-shared.zip" `
+  -Uri "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip" `
   -OutFile $zip -UseBasicParsing
-$expected = "D010A19B78D5EAE62DCA8D4C7F195ACD56DAE8ED6FB85F72821EDD9437DA2898"
+$expected = "8BDAF6DD7E4F884FC24112967EBE3880AB1F3EA77B31333BB274D9DCB37CEC4F"
 if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $expected) {
     throw "FFmpeg archive hash mismatch"
 }
-$tmp = Join-Path $env:TEMP "ffmpeg-9.1-full_build-shared"
+$tmp = Join-Path $env:TEMP "ffmpeg-n9.1-lgpl-shared"
 Expand-Archive -LiteralPath $zip -DestinationPath $tmp -Force
 New-Item -ItemType Directory -Force third_party\ffmpeg | Out-Null
-foreach ($part in @("include", "lib", "bin")) {
-    Copy-Item "$tmp\ffmpeg-9.1-full_build-shared\$part" `
+foreach ($part in @("include", "lib", "bin", "LICENSE.txt")) {
+    Copy-Item "$tmp\ffmpeg-n9.1-latest-win64-lgpl-shared-9.1\$part" `
       third_party\ffmpeg -Recurse -Force
 }
 ```
@@ -93,10 +95,10 @@ CMake checks every required header, import library and runtime DLL. A partial
 or different-major SDK fails at configure time instead of producing a binary
 that cannot start.
 
-**Licensing:** the Gyan `full_build` packaging includes GPL components and is
-distributed under GPLv3 terms. Local use is fine, but do not bundle these DLLs
-or assets in a release until the GPLv3 source/notice obligations are reviewed
-and satisfied.
+**Licensing:** this is the LGPLv3 shared build. The package ships the separate
+DLLs, the LGPL text and the exact source/build location, so users can replace
+the library. Do not substitute a GPL `full_build`; `tools/package_release.ps1`
+checks the license text and refuses a non-LGPL runtime.
 
 ## NVIDIA NGX / DLSS SDK
 
@@ -187,6 +189,12 @@ by this repository.
 5. Provisioned NGX/DLSS headers, passed through `NGX_SDK_INC`.
 6. CMake Release configure; it applies the tracked Chiaki patch.
 7. Optional NVIDIA/AMD runtime DLLs only for the corresponding features.
+
+The corresponding-source ZIP intentionally omits Git metadata. In that archive,
+run `powershell -File tools\source-bootstrap.ps1` once before configuring; it
+creates a local `vendor/chiaki-ng` Git tree, after which CMake applies the
+tracked patch. This is a local build repository only, not a Veyla release
+commit or tag.
 
 A clean-clone Release build at
 `3efc438b55e864f47b9d58784fdcaa1d74ec01f2` passed configuration, native engine

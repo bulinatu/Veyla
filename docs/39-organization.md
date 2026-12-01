@@ -1,6 +1,6 @@
 # 39 - Repository organization
 
-The working tree is split into what the current 2.5.0 build actually uses and a
+The working tree is split into what the current 3.0.0 build actually uses and a
 kept-for-later area.
 
 ## Used by the build
@@ -12,15 +12,14 @@ kept-for-later area.
 | `src/session/**` | chiaki-ng session wrapper, profile, PSN |
 | `src/platform/**` | Win32 window, gamepad |
 | `src/audio/**` | WASAPI event-driven output |
-| `src/app/**` | legacy `brp.exe` UI (still a build target) |
-| `ui/**` | Rust/GPUI shell |
-| `third_party/**` | FFmpeg libs/headers, NGX headers, NeuralScreen runtime |
+| `ui/**` | Rust/GPUI launcher, the only supported graphical app |
+| `tools/ai_worker/**` | disposable per-session AI worker |
+| `third_party/**` | FFmpeg LGPL SDK, NGX headers, AMD FSR SDK; optional user runtimes |
 | `vendor/chiaki-ng/**` | vendored protocol core |
 | `tools/**` | release scripts, probes, icon generator |
 | `docs/**` | design and audit notes |
 | `assets/**` | fonts and app icon |
-| `dist/BetterRemotePlay/` | current packaged tree |
-| `dist/BetterRemotePlay-2.5.0-*` | current release artifacts |
+| `dist/Veyla/` | current packaged tree (gitignored build artifact) |
 
 ## Moved to `attic/` (not used by CMake)
 
@@ -37,4 +36,4 @@ link/runtime directory used by CMake and the packager.
 
 `build/`, `build-perf/`, `ui/target/`, `dist/` and `attic/` are build or
 archive output. The package script reads `build/Release` and
-`ui/target/release/brpnext-ui.exe`; do not delete those while packaging.
+`ui/target/release/veyla.exe`; do not delete those while packaging.

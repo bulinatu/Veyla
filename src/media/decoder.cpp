@@ -16,6 +16,7 @@ extern "C" {
 #include <thread>
 
 #include <d3d11.h>
+#include <d3d11_4.h>
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 #include <libavutil/hwcontext_d3d11va.h>
@@ -186,6 +187,130 @@ bool SameContent(const std::vector<std::uint8_t>& current,
 }  // namespace
 }  // namespace
 
+// Two shared textures plus a lease per decoded frame. A slot is never written
+// while any queue/presenter copy of its lease exists. The shared D3D11 fence is
+// signalled after VideoProcessorBlt so the DX12 consumer can queue a wait
+// without a CPU sleep; the ring itself stays alive through the lease owner.
+class GpuFrameRing : public std::enable_shared_from_this<GpuFrameRing> {
+public:
+    static constexpr int kSlots = 2;
+
+    static std::shared_ptr<GpuFrameRing> Create(ID3D11Device* device,
+                                                ID3D11DeviceContext* context,
+                                                int width, int height) {
+        if (!device || !context || width <= 0 || height <= 0) {
+            return {};
+        }
+        std::shared_ptr<GpuFrameRing> ring(new GpuFrameRing(width, height));
+        if (!ring->Init(device, context)) {
+            return {};
+        }
+        return ring;
+    }
+
+    ~GpuFrameRing() {
+        for (HANDLE& handle : texture_handles_) {
+            if (handle) {
+                ::CloseHandle(handle);
+                handle = nullptr;
+            }
+        }
+        if (fence_handle_) {
+            ::CloseHandle(fence_handle_);
+            fence_handle_ = nullptr;
+        }
+    }
+
+    std::shared_ptr<GpuFrameLease> TryAcquire() {
+        return pool_.TryAcquire(shared_from_this());
+    }
+
+    ID3D11Texture2D* texture(int slot) const {
+        return slot >= 0 && slot < kSlots ? textures_[slot].Get() : nullptr;
+    }
+    ID3D11ShaderResourceView* srv(int slot) const {
+        return slot >= 0 && slot < kSlots ? srvs_[slot].Get() : nullptr;
+    }
+    HANDLE shared_handle(int slot) const {
+        return slot >= 0 && slot < kSlots ? texture_handles_[slot] : nullptr;
+    }
+    HANDLE fence_handle() const { return fence_handle_; }
+    int width() const { return width_; }
+    int height() const { return height_; }
+
+    // Queues the fence signal after the caller's video-processor blit. The
+    // caller must call this immediately after the successful blit on the same
+    // immediate context. Returns 0 on failure (the caller must fall back).
+    std::uint64_t Signal() {
+        if (!fence_ || !context4_ || !context_) {
+            return 0;
+        }
+        const std::uint64_t value = ++fence_value_;
+        if (FAILED(context4_->Signal(fence_.Get(), value))) {
+            return 0;
+        }
+        context_->Flush();
+        return value;
+    }
+
+private:
+    GpuFrameRing(int width, int height)
+        : pool_(kSlots), width_(width), height_(height) {}
+
+    bool Init(ID3D11Device* device, ID3D11DeviceContext* context) {
+        Microsoft::WRL::ComPtr<ID3D11Device5> device5;
+        if (FAILED(device->QueryInterface(IID_PPV_ARGS(&device5))) ||
+            FAILED(context->QueryInterface(IID_PPV_ARGS(&context4_)))) {
+            return false;
+        }
+        context_ = context;
+
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = static_cast<UINT>(width_);
+        desc.Height = static_cast<UINT>(height_);
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_DEFAULT;
+        desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        desc.MiscFlags =
+            D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+        for (int i = 0; i < kSlots; ++i) {
+            if (FAILED(device->CreateTexture2D(&desc, nullptr, &textures_[i])) ||
+                FAILED(device->CreateShaderResourceView(textures_[i].Get(), nullptr,
+                                                        &srvs_[i]))) {
+                return false;
+            }
+            Microsoft::WRL::ComPtr<IDXGIResource1> dxgi;
+            if (FAILED(textures_[i].As(&dxgi)) ||
+                FAILED(dxgi->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr,
+                                                &texture_handles_[i]))) {
+                return false;
+            }
+        }
+        if (FAILED(device5->CreateFence(0, D3D11_FENCE_FLAG_SHARED,
+                                        IID_PPV_ARGS(&fence_))) ||
+            FAILED(fence_->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr,
+                                              &fence_handle_))) {
+            return false;
+        }
+        return true;
+    }
+
+    GpuFrameLeasePool pool_;
+    int width_ = 0;
+    int height_ = 0;
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> textures_[kSlots];
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srvs_[kSlots];
+    HANDLE texture_handles_[kSlots] = {};
+    Microsoft::WRL::ComPtr<ID3D11Fence> fence_;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext4> context4_;
+    Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
+    HANDLE fence_handle_ = nullptr;
+    std::uint64_t fence_value_ = 0;
+};
+
 Decoder::~Decoder() {
     Close();
 }
@@ -248,8 +373,20 @@ void Decoder::Close() {
     hardware_ = false;
     need_keyframe_ = false;
     stream_index_ = -1;
+    // A new stream gets a fresh chance at the hardware video processor. This
+    // latch is session-scoped; leaving it set after Close() made every later
+    // reconnect stay on swscale after one transient VP failure.
+    ResetVideoProcessorAttempt(vp_failed_, vp_logged_);
     last_sample_.clear();
     have_sample_ = false;
+    pending_frames_.clear();
+    // Outstanding DecodedFrames keep the pool state alive through their
+    // shared_ptr, but Give() sees the shutdown and frees instead of retaining
+    // storage after disconnect.
+    if (cpu_pool_) {
+        cpu_pool_->Shutdown();
+        cpu_pool_.reset();
+    }
     last_distinct_zero_ = 0;
     last_was_duplicate_ = false;
 }
@@ -434,6 +571,7 @@ bool Decoder::InitCodec(const void* codec_ptr, const void* params_ptr, std::stri
 
 bool Decoder::Open(const std::string& path, std::string& error) {
     Close();
+    cpu_pool_ = std::make_shared<CpuFramePool>();
 
     if (avformat_open_input(reinterpret_cast<AVFormatContext**>(&format_), path.c_str(), nullptr,
                             nullptr) < 0) {
@@ -474,6 +612,7 @@ bool Decoder::Open(const std::string& path, std::string& error) {
 
 bool Decoder::OpenStream(StreamCodec codec, std::string& error) {
     Close();
+    cpu_pool_ = std::make_shared<CpuFramePool>();
     streaming_ = true;
 
     const AVCodecID id = codec == StreamCodec::Hevc ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264;
@@ -497,7 +636,7 @@ bool Decoder::OpenStream(StreamCodec codec, std::string& error) {
 }
 
 bool Decoder::Feed(const uint8_t* data, size_t size) {
-    if (!streaming_ || !parser_ || !codec_ || !data || size == 0) {
+    if (!streaming_ || !parser_ || !codec_ || !packet_ || !data || size == 0) {
         return false;
     }
 
@@ -517,22 +656,37 @@ bool Decoder::Feed(const uint8_t* data, size_t size) {
         offset += static_cast<size_t>(consumed);
 
         if (parsed_size > 0) {
-            AVPacket* packet = av_packet_alloc();
-            if (!packet) {
-                return false;
-            }
+            // The live path has one decoder thread and one packet in flight.
+            // Reusing the member packet removes an AVPacket alloc/free pair
+            // from every access unit; the payload allocation remains because
+            // FFmpeg may keep it referenced until the frame is received.
+            AVPacket* packet = Pkt(packet_);
+            av_packet_unref(packet);
             if (av_new_packet(packet, parsed_size) < 0) {
-                av_packet_free(&packet);
                 return false;
             }
             std::memcpy(packet->data, parsed, parsed_size);
             packet->pts = AV_NOPTS_VALUE;
             packet->dts = AV_NOPTS_VALUE;
 
-            const int sent = avcodec_send_packet(Ctx(codec_), packet);
-            av_packet_free(&packet);
+            const int sent_first = avcodec_send_packet(Ctx(codec_), packet);
+            int sent = sent_first;
+            if (sent == AVERROR(EAGAIN) && pending_frames_.empty() &&
+                DrainPendingFrame()) {
+                // FFmpeg requires the caller to receive output before retrying
+                // a packet that returned EAGAIN. The drained frame is queued and
+                // returned by Receive() first, so no picture is lost.
+                sent = avcodec_send_packet(Ctx(codec_), packet);
+            }
+            av_packet_unref(packet);
 
-            if (sent < 0 && sent != AVERROR(EAGAIN)) {
+            if (sent == AVERROR(EAGAIN)) {
+                // Still refused after a successful receive: the input queue is
+                // genuinely stuck. Do not pretend it was accepted; the caller
+                // will request an IDR and resynchronise.
+                need_keyframe_ = true;
+                accepted = false;
+            } else if (sent < 0) {
                 need_keyframe_ = true;
                 accepted = false;
             }
@@ -546,10 +700,27 @@ bool Decoder::Feed(const uint8_t* data, size_t size) {
 }
 
 bool Decoder::Receive(DecodedFrame& frame) {
+    if (!pending_frames_.empty()) {
+        frame = std::move(pending_frames_.front());
+        pending_frames_.pop_front();
+        return true;
+    }
     if (!codec_) {
         return false;
     }
     return Drain(frame);
+}
+
+bool Decoder::DrainPendingFrame() {
+    if (!codec_) {
+        return false;
+    }
+    DecodedFrame frame;
+    if (!Drain(frame)) {
+        return false;
+    }
+    pending_frames_.push_back(std::move(frame));
+    return true;
 }
 
 bool Decoder::Drain(DecodedFrame& out) {
@@ -575,28 +746,18 @@ bool Decoder::Drain(DecodedFrame& out) {
 }
 
 void Decoder::ReleaseVideoProcessor() {
-    for (auto& srv : vp_gpu_srv_) {
-        if (srv) {
-            static_cast<ID3D11ShaderResourceView*>(srv)->Release();
-            srv = nullptr;
-        }
-    }
-    for (auto& texture : vp_gpu_tex_) {
-        if (texture) {
-            static_cast<ID3D11Texture2D*>(texture)->Release();
-            texture = nullptr;
-        }
-    }
-    for (auto& handle : vp_gpu_handle_) {
-        if (handle) {
-            ::CloseHandle(handle);
-            handle = nullptr;
-        }
-    }
-    vp_gpu_slot_ = 0;
+    // Outstanding frame leases keep the ring (and its shared handles/fence)
+    // alive; this only drops the decoder's own reference.
+    gpu_ring_.reset();
+    gpu_ring_failed_ = false;
+    gpu_lease_pressure_logged_ = false;
     if (vp_stage_) {
         static_cast<ID3D11Texture2D*>(vp_stage_)->Release();
         vp_stage_ = nullptr;
+    }
+    if (vp_out_view_) {
+        static_cast<ID3D11VideoProcessorOutputView*>(vp_out_view_)->Release();
+        vp_out_view_ = nullptr;
     }
     if (vp_out_) {
         static_cast<ID3D11Texture2D*>(vp_out_)->Release();
@@ -618,6 +779,54 @@ void Decoder::ReleaseVideoProcessor() {
     vp_out_w_ = 0;
     vp_out_h_ = 0;
     vp_in_format_ = 0;
+}
+
+void Decoder::EnsureCpuFrame(DecodedFrame& out, std::size_t bytes) {
+    if (bytes == 0) {
+        return;
+    }
+    // Diagnostic A/B switch: BRP_CPU_FRAME_POOL=0 reproduces the old fresh-vector
+    // path without changing production defaults.
+    static const bool pool_disabled = [] {
+        const char* value = std::getenv("BRP_CPU_FRAME_POOL");
+        return value != nullptr && std::atoi(value) == 0;
+    }();
+    if (pool_disabled || !cpu_pool_) {
+        out.cpu_pool.reset();
+        return;
+    }
+    const bool already_counted = out.cpu_pool == cpu_pool_;
+    if (out.rgba.size() >= bytes) {
+        if (out.rgba.size() != bytes) {
+            out.rgba.resize(bytes);  // shrink only; no new bytes to initialize
+        }
+        out.cpu_pool = cpu_pool_;
+        if (!already_counted) {
+            cpu_pool_->NoteFallback(out.rgba.size());
+        }
+        return;
+    }
+    if (!out.rgba.empty()) {
+        if (out.cpu_pool) {
+            out.cpu_pool->Give(std::move(out.rgba));
+        } else {
+            out.rgba.clear();
+        }
+    }
+    out.cpu_pool = cpu_pool_;
+    std::vector<std::uint8_t> buffer = cpu_pool_->Acquire(bytes);
+    if (!buffer.empty()) {
+        if (buffer.size() != bytes) {
+            buffer.resize(bytes);  // the pool only returns size >= request
+        }
+        out.rgba = std::move(buffer);
+    } else {
+        // Acquire() counts only a real pool hit. The caller will allocate the
+        // vector at the requested size, so record that fallback now: it is a
+        // live frame lease like any other, not an invisible allocation.
+        out.rgba.clear();
+        cpu_pool_->NoteFallback(bytes);
+    }
 }
 
 // Converts the decoder's own D3D11 NV12/P010 surface to tightly packed RGBA on
@@ -708,6 +917,17 @@ bool Decoder::ConvertWithVideoProcessor(const void* frame_ptr, DecodedFrame& out
             ReleaseVideoProcessor();
             return false;
         }
+        // The CPU-output view is tied to vp_out_ and is reused every frame.
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC cached_ovd{};
+        cached_ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        cached_ovd.Texture2D.MipSlice = 0;
+        hr = video_device->CreateVideoProcessorOutputView(
+            static_cast<ID3D11Texture2D*>(vp_out_), vp_enum, &cached_ovd,
+            reinterpret_cast<ID3D11VideoProcessorOutputView**>(&vp_out_view_));
+        if (FAILED(hr) || !vp_out_view_) {
+            ReleaseVideoProcessor();
+            return false;
+        }
         D3D11_TEXTURE2D_DESC sd = od;
         sd.Usage = D3D11_USAGE_STAGING;
         sd.BindFlags = 0;
@@ -718,38 +938,6 @@ bool Decoder::ConvertWithVideoProcessor(const void* frame_ptr, DecodedFrame& out
             ReleaseVideoProcessor();
             return false;
         }
-        // Two GPU-resident targets for the AI-off path. The presenter samples
-        // these directly, so the picture never returns to system memory. The
-        // NT handle lets the DX12 surface sample the same texture without a
-        // copy.
-        D3D11_TEXTURE2D_DESC gd = od;
-        gd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-        gd.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
-        for (int i = 0; i < 2; ++i) {
-            hr = dev->device->CreateTexture2D(
-                &gd, nullptr, reinterpret_cast<ID3D11Texture2D**>(&vp_gpu_tex_[i]));
-            if (FAILED(hr) || !vp_gpu_tex_[i]) {
-                ReleaseVideoProcessor();
-                return false;
-            }
-            hr = dev->device->CreateShaderResourceView(
-                reinterpret_cast<ID3D11Texture2D*>(vp_gpu_tex_[i]), nullptr,
-                reinterpret_cast<ID3D11ShaderResourceView**>(&vp_gpu_srv_[i]));
-            if (FAILED(hr) || !vp_gpu_srv_[i]) {
-                ReleaseVideoProcessor();
-                return false;
-            }
-            Microsoft::WRL::ComPtr<IDXGIResource1> dxgi;
-            if (SUCCEEDED(reinterpret_cast<ID3D11Texture2D*>(vp_gpu_tex_[i])
-                              ->QueryInterface(IID_PPV_ARGS(&dxgi)))) {
-                HANDLE handle = nullptr;
-                if (SUCCEEDED(dxgi->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr,
-                                                       &handle))) {
-                    vp_gpu_handle_[i] = handle;
-                }
-            }
-        }
-        vp_gpu_slot_ = 0;
         vp_in_w_ = static_cast<int>(td.Width);
         vp_in_h_ = static_cast<int>(td.Height);
         vp_out_w_ = out_w;
@@ -768,9 +956,36 @@ bool Decoder::ConvertWithVideoProcessor(const void* frame_ptr, DecodedFrame& out
     auto* video_context = static_cast<ID3D11VideoContext*>(vp_context_);
     auto* vp_enum = static_cast<ID3D11VideoProcessorEnumerator*>(vp_enum_);
     auto* vp = static_cast<ID3D11VideoProcessor*>(vp_processor_);
-    const bool gpu_only = !cpu_pixels_ && vp_gpu_tex_[0] != nullptr;
-    const int gpu_slot = vp_gpu_slot_ & 1;
-    auto* out_tex = gpu_only ? static_cast<ID3D11Texture2D*>(vp_gpu_tex_[gpu_slot])
+
+    // The GPU-only path acquires one lease before writing its slot. If both
+    // slots are still owned by queued/presented frames, fall back to the CPU
+    // RGBA path for this frame; never wait on the decode thread.
+    std::shared_ptr<GpuFrameLease> gpu_lease;
+    if (!cpu_pixels_) {
+        if (!gpu_ring_ && !gpu_ring_failed_) {
+            gpu_ring_ = GpuFrameRing::Create(dev->device, dev->device_context,
+                                             out_w, out_h);
+            if (!gpu_ring_) {
+                gpu_ring_failed_ = true;
+                std::fprintf(stderr,
+                             "[decode] GPU frame lease ring unavailable; "
+                             "using CPU RGBA\n");
+            }
+        }
+        if (gpu_ring_ && gpu_ring_->width() == out_w &&
+            gpu_ring_->height() == out_h) {
+            gpu_lease = gpu_ring_->TryAcquire();
+            if (!gpu_lease && !gpu_lease_pressure_logged_) {
+                gpu_lease_pressure_logged_ = true;
+                std::fprintf(stderr,
+                             "[decode] GPU slots fully leased; CPU fallback for "
+                             "pressure frames\n");
+            }
+        }
+    }
+    bool gpu_only = gpu_lease != nullptr;
+    const int gpu_slot = gpu_only ? gpu_lease->slot() : -1;
+    auto* out_tex = gpu_only ? gpu_ring_->texture(gpu_slot)
                              : static_cast<ID3D11Texture2D*>(vp_out_);
     auto* stage = static_cast<ID3D11Texture2D*>(vp_stage_);
 
@@ -788,10 +1003,36 @@ bool Decoder::ConvertWithVideoProcessor(const void* frame_ptr, DecodedFrame& out
     ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
     ovd.Texture2D.MipSlice = 0;
     ID3D11VideoProcessorOutputView* out_view = nullptr;
-    hr = video_device->CreateVideoProcessorOutputView(out_tex, vp_enum, &ovd, &out_view);
-    if (FAILED(hr) || !out_view) {
-        in_view->Release();
-        return false;
+    bool release_out_view = false;
+    if (out_tex == static_cast<ID3D11Texture2D*>(vp_out_) && vp_out_view_) {
+        out_view = static_cast<ID3D11VideoProcessorOutputView*>(vp_out_view_);
+    } else {
+        hr = video_device->CreateVideoProcessorOutputView(out_tex, vp_enum, &ovd,
+                                                          &out_view);
+        if (FAILED(hr) || !out_view) {
+            if (gpu_only) {
+                // A shared-ring output view is optional; the CPU path uses the
+                // already-created vp_out_ view. Do not disable the whole video
+                // processor because one shared output format was rejected.
+                gpu_only = false;
+                gpu_lease.reset();
+                out_tex = static_cast<ID3D11Texture2D*>(vp_out_);
+                if (vp_out_view_) {
+                    out_view = static_cast<ID3D11VideoProcessorOutputView*>(
+                        vp_out_view_);
+                } else {
+                    hr = video_device->CreateVideoProcessorOutputView(
+                        out_tex, vp_enum, &ovd, &out_view);
+                    release_out_view = SUCCEEDED(hr) && out_view != nullptr;
+                }
+            }
+            if (!out_view) {
+                in_view->Release();
+                return false;
+            }
+        } else {
+            release_out_view = true;
+        }
     }
 
     RECT source_rect{0, 0, out_w, out_h};
@@ -834,37 +1075,50 @@ bool Decoder::ConvertWithVideoProcessor(const void* frame_ptr, DecodedFrame& out
     stream.FutureFrames = 0;
     stream.pInputSurface = in_view;
     hr = video_context->VideoProcessorBlt(vp, out_view, 0, 1, &stream);
-    out_view->Release();
+    if (release_out_view) {
+        out_view->Release();
+    }
     in_view->Release();
     if (FAILED(hr)) {
         return false;
     }
 
     if (gpu_only) {
-        // The presenter samples this texture on the same device. The two-slot
-        // ring keeps the previous frame alive while the next one is decoded.
-        out.rgba.clear();
-        out.content_hash = 0;
-        out.duplicate = false;
-        out.near_duplicate = false;
-        have_sample_ = false;
-        last_sample_.clear();
-        last_distinct_zero_ = 0;
-    last_was_duplicate_ = false;
-        out.gpu_view = vp_gpu_srv_[gpu_slot];
-        out.gpu_shared = vp_gpu_handle_[gpu_slot];
-        vp_gpu_slot_ = (gpu_slot + 1) & 1;
-        out.width = out_w;
-        out.height = out_h;
-        out.pq = false;
-        width_ = out_w;
-        height_ = out_h;
-        ++frame_count_;
-        return true;
+        const std::uint64_t fence_value = gpu_ring_->Signal();
+        if (fence_value == 0) {
+            // The blit may have queued, but without a completion signal the
+            // consumer must not sample it. Keep the lease until this same
+            // context has copied the result to staging, then use the CPU path.
+            gpu_only = false;
+        } else {
+            out.rgba.clear();
+            out.content_hash = 0;
+            out.duplicate = false;
+            out.near_duplicate = false;
+            have_sample_ = false;
+            last_sample_.clear();
+            last_distinct_zero_ = 0;
+            last_was_duplicate_ = false;
+            out.gpu_view = gpu_ring_->srv(gpu_slot);
+            out.gpu_shared = gpu_ring_->shared_handle(gpu_slot);
+            out.gpu_fence = gpu_ring_->fence_handle();
+            out.gpu_fence_value = fence_value;
+            out.gpu_lease = std::move(gpu_lease);
+            out.width = out_w;
+            out.height = out_h;
+            out.pq = false;
+            width_ = out_w;
+            height_ = out_h;
+            ++frame_count_;
+            return true;
+        }
     }
 
     out.gpu_view = nullptr;
     out.gpu_shared = nullptr;
+    out.gpu_fence = nullptr;
+    out.gpu_fence_value = 0;
+    out.gpu_lease.reset();
     auto* immediate = static_cast<ID3D11DeviceContext*>(vp_immediate_);
     immediate->CopyResource(stage, out_tex);
     D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -873,6 +1127,7 @@ bool Decoder::ConvertWithVideoProcessor(const void* frame_ptr, DecodedFrame& out
         return false;
     }
     const size_t row = static_cast<size_t>(out_w) * 4;
+    EnsureCpuFrame(out, row * static_cast<size_t>(out_h));
     out.rgba.resize(row * static_cast<size_t>(out_h));
     const auto* src = static_cast<const uint8_t*>(mapped.pData);
     for (int y = 0; y < out_h; ++y) {
@@ -880,11 +1135,10 @@ bool Decoder::ConvertWithVideoProcessor(const void* frame_ptr, DecodedFrame& out
                     src + static_cast<size_t>(mapped.RowPitch) * static_cast<size_t>(y), row);
     }
     immediate->Unmap(stage, 0);
-    std::vector<std::uint8_t> sample;
-    SampleFrameGray(out.rgba.data(), out_w, out_h, sample);
+    SampleFrameGray(out.rgba.data(), out_w, out_h, sample_scratch_);
     out.content_hash = 0;
-    out.duplicate = ClassifySample(sample, out.near_duplicate);
-    last_sample_ = std::move(sample);
+    out.duplicate = ClassifySample(sample_scratch_, out.near_duplicate);
+    std::swap(last_sample_, sample_scratch_);
     have_sample_ = true;
     out.width = out_w;
     out.height = out_h;
@@ -896,6 +1150,13 @@ bool Decoder::ConvertWithVideoProcessor(const void* frame_ptr, DecodedFrame& out
 }
 
 bool Decoder::Convert(const void* frame_ptr, DecodedFrame& out) {
+    // A reused output object must not keep a previous GPU lease or raw handle
+    // when this frame takes the software path.
+    out.gpu_view = nullptr;
+    out.gpu_shared = nullptr;
+    out.gpu_fence = nullptr;
+    out.gpu_fence_value = 0;
+    out.gpu_lease.reset();
     auto* frame = static_cast<AVFrame*>(const_cast<void*>(frame_ptr));
     AVFrame* source = frame;
 
@@ -938,7 +1199,10 @@ bool Decoder::Convert(const void* frame_ptr, DecodedFrame& out) {
     out.width = source->width;
     out.height = source->height;
     out.pq = source->color_trc == AVCOL_TRC_SMPTE2084;
-    out.rgba.resize(static_cast<size_t>(source->width) * source->height * 4);
+    const std::size_t output_bytes =
+        static_cast<size_t>(source->width) * source->height * 4;
+    EnsureCpuFrame(out, output_bytes);
+    out.rgba.resize(output_bytes);
     const auto resize_done = std::chrono::steady_clock::now();
     if (g_decode_probe.enabled) {
         g_decode_probe.resize += DecodeProbe::Ms(transfer_done, resize_done);
@@ -998,11 +1262,10 @@ bool Decoder::Convert(const void* frame_ptr, DecodedFrame& out) {
     sws_scale(Sws(scaler_), source->data, source->linesize, 0, source->height, dst, dst_linesize);
     out.gpu_view = nullptr;
     out.gpu_shared = nullptr;
-    std::vector<std::uint8_t> sample;
-    SampleFrameGray(out.rgba.data(), out.width, out.height, sample);
+    SampleFrameGray(out.rgba.data(), out.width, out.height, sample_scratch_);
     out.content_hash = 0;
-    out.duplicate = ClassifySample(sample, out.near_duplicate);
-    last_sample_ = std::move(sample);
+    out.duplicate = ClassifySample(sample_scratch_, out.near_duplicate);
+    std::swap(last_sample_, sample_scratch_);
     have_sample_ = true;
     width_ = out.width;
     height_ = out.height;

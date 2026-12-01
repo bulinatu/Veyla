@@ -70,6 +70,15 @@ fn swatch(color: u32) -> AnyElement {
         .into_any_element()
 }
 
+fn theme_swatches() -> [u32; 24] {
+    [
+        0xFFFFFF, 0xD4D4DC, 0xA1A1AD, 0x6B6B78, 0x3F3F4A, 0x1A1A21,
+        0x0A0A0F, 0x8B5CF6, 0xA78BFA, 0x6366F1, 0x3B82F6, 0x22D3EE,
+        0x06B6D4, 0x10B981, 0x34D399, 0x84CC16, 0xFBBF24, 0xF97316,
+        0xEF4444, 0xF472B6, 0xEC4899, 0xD946EF, 0x14B8A6, 0x94A3B8,
+    ]
+}
+
 impl Root {
     /// First-run console setup: discovery, PIN pairing and the PSN account link.
     fn console_setup(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -153,12 +162,12 @@ impl Root {
             .h(px(38.0))
             .px(px(12.0))
             .rounded(px(9.0))
-            .bg(rgba(0x00000059))
+            .bg(theme::field())
             .border_1()
             .border_color(if pin_focused {
                 theme::accent_rgba(0xCC)
             } else {
-                rgba(0xFFFFFF14)
+                theme::border()
             })
             .font_family(theme::MONO_FONT)
             .text_size(theme::body())
@@ -190,12 +199,12 @@ impl Root {
             .h(px(38.0))
             .px(px(12.0))
             .rounded(px(9.0))
-            .bg(rgba(0x00000059))
+            .bg(theme::field())
             .border_1()
             .border_color(if psn_focused {
                 theme::accent_rgba(0xCC)
             } else {
-                rgba(0xFFFFFF14)
+                theme::border()
             })
             .text_size(theme::small())
             .text_color(if self.psn_redirect.is_empty() {
@@ -245,6 +254,21 @@ impl Root {
                     )),
             )
             .child(discovered)
+            .when(!self.status.pairing_message.is_empty(), |el| {
+                let color = if self.status.pairing_kind == "error" {
+                    rgb(theme::error_u32())
+                } else if self.status.pairing_kind == "success" {
+                    rgb(theme::success_u32())
+                } else {
+                    theme::muted()
+                };
+                el.child(
+                    div()
+                        .text_size(theme::tiny())
+                        .text_color(color)
+                        .child(self.status.pairing_message.clone()),
+                )
+            })
             .child(widgets::divider())
             .child(widgets::row(
                 "Pairing PIN",
@@ -367,10 +391,10 @@ impl Root {
             .bg(theme::accent_rgba(0xFF))
             .text_size(px(16.0))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(0xFFFFFF))
+            .text_color(theme::accent_fg())
             .cursor_pointer()
             .shadow_lg()
-            .hover(|s| s.bg(rgba(0x9D74FFFF)))
+            .hover(|s| s.bg(theme::accent_hover()))
             .active(|s| s.opacity(0.85))
             .on_click(cx.listener(|this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
                 this.action_connect(cx);
@@ -414,11 +438,11 @@ impl Root {
                     .items_center()
                     .gap(px(9.0))
                     .child(widgets::dot(if streaming {
-                        theme::GREEN
+                        theme::success_u32()
                     } else if connected {
-                        theme::AMBER
+                        theme::warning_u32()
                     } else {
-                        theme::TEXT_MUTED
+                        theme::muted_u32()
                     }))
                     .child(
                         div()
@@ -429,10 +453,10 @@ impl Root {
                     )
                     .child(widgets::chip(
                         if streaming { "Live" } else { "Ready" },
-                        if streaming { theme::GREEN } else { theme::accent_bright_u32() },
+                        if streaming { theme::success_u32() } else { theme::accent_bright_u32() },
                     ))
                     .when(self.status.restart_pending, |el| {
-                        el.child(widgets::chip("Stream restart required", theme::AMBER))
+                        el.child(widgets::chip("Stream restart required", theme::warning_u32()))
                     }),
             )
             .child(
@@ -442,6 +466,21 @@ impl Root {
                     .text_color(theme::dim())
                     .child(address),
             )
+            .when(!self.status.message.is_empty(), |el| {
+                let color = if self.status.message_kind == "error" {
+                    rgb(theme::error_u32())
+                } else if self.status.message_kind == "success" {
+                    rgb(theme::success_u32())
+                } else {
+                    theme::muted()
+                };
+                el.child(
+                    div()
+                        .text_size(theme::tiny())
+                        .text_color(color)
+                        .child(self.status.message.clone()),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -468,8 +507,8 @@ impl Root {
         let stats = div()
             .flex()
             .gap(px(12.0))
-            .child(widgets::stat_tile("Source", source, theme::TEXT))
-            .child(widgets::stat_tile("Frame rate", fps, theme::TEXT))
+            .child(widgets::stat_tile("Source", source, theme::text_u32()))
+            .child(widgets::stat_tile("Frame rate", fps, theme::text_u32()))
             .child(widgets::stat_tile(
                 "Bitrate",
                 if self.status.bitrate_kbps > 0.0 {
@@ -477,7 +516,7 @@ impl Root {
                 } else {
                     format!("{} Mbps", self.settings.i("streaming.bitrate_kbps", 50000) / 1000)
                 },
-                theme::TEXT,
+                theme::text_u32(),
             ))
             .child({
                 // The real frame is the last one in the generated pair. At
@@ -505,7 +544,7 @@ impl Root {
                     } else {
                         "\u{2014}".to_string()
                     },
-                    if total > 12.0 { theme::AMBER } else { theme::GREEN },
+                    if total > 12.0 { theme::warning_u32() } else { theme::success_u32() },
                 )
             });
 
@@ -530,7 +569,7 @@ impl Root {
                             .min_w(px(0.0))
                             .p(px(12.0))
                             .cursor_pointer()
-                            .hover(|s| s.bg(rgba(0xFFFFFF16)).border_color(theme::accent_rgba(0x66)))
+                            .hover(|s| s.bg(theme::hover_bg()).border_color(theme::accent_rgba(0x66)))
                             .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
                                 this.preset(preset, cx);                            }))
                             .child(
@@ -558,18 +597,9 @@ impl Root {
         let saved_profiles = self.profiles();
         let saved_count = saved_profiles.len();
         let at_limit = saved_count >= Root::PROFILE_LIMIT;
-        let mut saved_rows = div()
-            .id("saved-profiles")
-            .flex()
-            .flex_col()
-            .gap(px(4.0))
-            .when(saved_count > 5, |el| {
-                // Cap the card: twelve rows would otherwise push Live and the
-                // console card off the page.
-                el.max_h(px(232.0)).overflow_y_scroll()
-            });
+        let mut saved_inner = div().flex().flex_col().gap(px(4.0));
         if saved_profiles.is_empty() {
-            saved_rows = saved_rows.child(
+            saved_inner = saved_inner.child(
                 div()
                     .text_size(theme::small())
                     .text_color(theme::muted())
@@ -584,7 +614,7 @@ impl Root {
                 let delete_id = format!("profile-delete-{id}");
                 let delete_id_click = id.clone();
                 let apply_click = id.clone();
-                saved_rows = saved_rows.child(
+                saved_inner = saved_inner.child(
                     div()
                         .flex()
                         .items_center()
@@ -629,6 +659,26 @@ impl Root {
                 );
             }
         }
+        let mut saved_rows = div().id("saved-profiles");
+        if saved_count > 5 {
+            // Cap the card: twelve rows would otherwise push Live and the
+            // console card off the page.
+            saved_rows = saved_rows
+                .max_h(px(232.0))
+                .overflow_y_scroll()
+                .track_scroll(self.saved_scroll.handle())
+                .on_scroll_wheel(cx.listener(
+                    |this, _: &gpui::ScrollWheelEvent, _window, cx| {
+                        this.begin_saved_scroll(cx);
+                    },
+                ));
+        }
+        let saved_rows = saved_rows.child(
+            div()
+                .relative()
+                .top(self.saved_scroll.visual())
+                .child(saved_inner),
+        );
         let profiles_group = widgets::card_pad()
             .flex()
             .flex_col()
@@ -741,7 +791,7 @@ impl Root {
                                 .chars()
                                 .take(30)
                                 .collect::<String>(),
-                            theme::GREEN,
+                            theme::success_u32(),
                         ))
                     }),
             );
@@ -824,7 +874,7 @@ impl Root {
                 let progress = self.status.update_progress.clamp(0.0, 1.0) as f32;
                 let (accent, headline, detail) = match state {
                     "ready" => (
-                        theme::GREEN,
+                        theme::success_u32(),
                         format!("v{} is ready to install", self.status.update_version),
                         "Install and restart to apply it".to_string(),
                     ),
@@ -834,13 +884,13 @@ impl Root {
                         format!("{:.0}%", progress * 100.0),
                     ),
                     _ => (
-                        theme::AMBER,
+                        theme::warning_u32(),
                         format!("v{} is available", self.status.update_version),
                         self.status
                             .update_notes
                             .lines()
                             .next()
-                            .unwrap_or("Download the updater when you are ready")
+                            .unwrap_or("Download the signed setup when you are ready")
                             .to_string(),
                     ),
                 };
@@ -865,19 +915,7 @@ impl Root {
                         Tone::Primary,
                         cx.listener(
                             |this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                                if let Some(engine) = &this.engine {
-                                    engine.send("install-update");
-                                }
-                                // Do not quit on the spot: the command travels
-                                // over the bridge, and quitting first could drop
-                                // it, leaving the user with no app and no update.
-                                cx.spawn(async move |this, cx| {
-                                    cx.background_executor()
-                                        .timer(Duration::from_millis(1500))
-                                        .await;
-                                    let _ = this.update(cx, |_, cx| cx.quit());
-                                })
-                                .detach();
+                                this.request_update_install(cx);
                             },
                         ),
                     ));
@@ -925,7 +963,7 @@ impl Root {
                             .w_full()
                             .h(px(5.0))
                             .rounded(px(3.0))
-                            .bg(rgba(0xFFFFFF14))
+                            .bg(theme::border())
                             .child(
                                 div()
                                     .h_full()
@@ -981,6 +1019,14 @@ impl Root {
     }
 
     pub(crate) fn page_stream(&self, cx: &mut Context<Self>) -> AnyElement {
+        let active_address = {
+            let value = self.settings.s("console.address", "");
+            if value.is_empty() {
+                "Not set".to_string()
+            } else {
+                value
+            }
+        };
         let console = group(
             "Console",
             "Pairing and reconnect",
@@ -993,13 +1039,45 @@ impl Root {
                     220.0,
                     cx,
                 ),
+                widgets::row(
+                    "Active address",
+                    "Committed or discovered host used by Connect",
+                    widgets::chip(active_address, theme::accent_bright_u32()),
+                ),
                 self.text_row(
-                    "console.address",
-                    "Address",
-                    "IPv4 address of the console",
+                    "console.manual_address",
+                    "Candidate address",
+                    "Only used after \"Use address\" is pressed",
                     "192.168.1.21",
                     220.0,
                     cx,
+                ),
+                widgets::row(
+                    "Manual address",
+                    "Explicitly override the committed endpoint without changing console identity",
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(widgets::button(
+                            "Use address",
+                            Tone::Ghost,
+                            cx.listener(
+                                |this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                                    this.setup_manual_address(cx);
+                                },
+                            ),
+                        ))
+                        .child(widgets::button(
+                            "Use discovered",
+                            Tone::Subtle,
+                            cx.listener(
+                                |this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                                    this.setup_clear_manual_address(cx);
+                                },
+                            ),
+                        ))
+                        .into_any_element(),
                 ),
                 self.toggle_row(
                     "console.auto_discover",
@@ -1609,9 +1687,9 @@ impl Root {
                     .items_center()
                     .gap(px(8.0))
                     .child(widgets::dot(if self.status.nr_runtime {
-                        theme::GREEN
+                        theme::success_u32()
                     } else {
-                        theme::AMBER
+                        theme::warning_u32()
                     }))
                     .child(
                         div()
@@ -1619,7 +1697,7 @@ impl Root {
                             .text_color(theme::text())
                             .child(runtime_text),
                     )
-                    .child(widgets::chip("2D guides", theme::AMBER)),
+                    .child(widgets::chip("2D guides", theme::warning_u32())),
             )
             .child(self.toggle_row(
                 "ai.neural_render",
@@ -1700,15 +1778,15 @@ impl Root {
             .gap(px(8.0))
             .p(px(18.0))
             .rounded(px(16.0))
-            .bg(rgba(0xFBBF2410))
+            .bg(theme::status_bg(theme::Role::Warning, 0x10))
             .border_1()
-            .border_color(rgba(0xFBBF2440))
+            .border_color(theme::status_bg(theme::Role::Warning, 0x40))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(9.0))
-                    .child(widgets::dot(theme::AMBER))
+                    .child(widgets::dot(theme::warning_u32()))
                     .child(
                         div()
                             .text_size(theme::body())
@@ -1737,9 +1815,9 @@ impl Root {
             .gap(px(8.0))
             .p(px(16.0))
             .rounded(px(14.0))
-            .bg(rgba(0xF8717112))
+            .bg(theme::status_bg(theme::Role::Error, 0x12))
             .border_1()
-            .border_color(rgba(0xF8717140))
+            .border_color(theme::status_bg(theme::Role::Error, 0x40))
             .child(
                 div()
                     .flex()
@@ -1749,7 +1827,7 @@ impl Root {
                         div()
                             .text_size(theme::tiny())
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::RED))
+                            .text_color(rgb(theme::error_u32()))
                             .child("USE AT YOUR OWN RISK"),
                     )
                     .child(div().flex_1())
@@ -1890,27 +1968,27 @@ impl Root {
                 "Reading the latest tag and its assets".to_string(),
             ),
             "available" => (
-                theme::AMBER,
+                theme::warning_u32(),
                 format!("v{} is available", self.status.update_version),
-                "Download it when you are ready; the app restarts into the new version".to_string(),
+                "Download it when you are ready; the installer opens and can restart Veyla".to_string(),
             ),
             "downloading" => (
                 theme::accent_bright_u32(),
                 format!("Downloading v{}", self.status.update_version),
-                format!("{:.0}% of the updater", progress * 100.0),
+                format!("{:.0}% of the signed setup", progress * 100.0),
             ),
             "ready" => (
-                theme::GREEN,
+                theme::success_u32(),
                 format!("v{} is ready", self.status.update_version),
                 "Install and restart to apply it".to_string(),
             ),
             "up-to-date" => (
-                theme::GREEN,
+                theme::success_u32(),
                 "You are on the latest release".to_string(),
                 format!("Installed version {}", crate::model::APP_VERSION),
             ),
             "error" => (
-                theme::RED,
+                theme::error_u32(),
                 "Update check failed".to_string(),
                 if self.status.update_error.is_empty() {
                     "Try again in a moment".to_string()
@@ -1919,7 +1997,7 @@ impl Root {
                 },
             ),
             _ => (
-                theme::TEXT_MUTED,
+                theme::muted_u32(),
                 "Updates".to_string(),
                 "Check GitHub for a newer release".to_string(),
             ),
@@ -1952,18 +2030,7 @@ impl Root {
                 "Install & restart",
                 Tone::Primary,
                 cx.listener(|this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                    if let Some(engine) = &this.engine {
-                        engine.send("install-update");
-                    }
-                    // The updater waits for this process, then restarts the app.
-                    // Quit a moment later so the command is on the wire first.
-                    cx.spawn(async move |this, cx| {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(1500))
-                            .await;
-                        let _ = this.update(cx, |_, cx| cx.quit());
-                    })
-                    .detach();
+                    this.request_update_install(cx);
                 }),
             ));
         }
@@ -2069,9 +2136,9 @@ impl Root {
                     .gap(px(8.0))
                     .p(px(12.0))
                     .rounded(px(10.0))
-                    .bg(rgba(0xFFFFFF08))
+                    .bg(theme::panel())
                     .border_1()
-                    .border_color(rgba(0xFFFFFF12))
+                    .border_color(theme::border_soft())
                     .child(notes_block),
             );
         }
@@ -2085,8 +2152,8 @@ impl Root {
                 .w(px(46.0))
                 .bg(gpui::linear_gradient(
                     90.0,
-                    gpui::linear_color_stop(rgba(0xFFFFFF00), 0.0),
-                    gpui::linear_color_stop(rgba(0xFFFFFF66), 1.0),
+                    gpui::linear_color_stop(rgba(theme::alpha_color(theme::Role::Text, 0x00)), 0.0),
+                    gpui::linear_color_stop(rgba(theme::alpha_color(theme::Role::Text, 0x66)), 1.0),
                 ))
                 .with_animation(
                     "update-shimmer",
@@ -2101,7 +2168,7 @@ impl Root {
                         .h(px(6.0))
                         .rounded(px(3.0))
                         .overflow_hidden()
-                        .bg(rgba(0xFFFFFF14))
+                        .bg(theme::border())
                         .child(
                             div()
                                 .h_full()
@@ -2153,49 +2220,252 @@ impl Root {
     }
 
     fn theme_group(&self, cx: &mut Context<Self>) -> AnyElement {
-        let current = self.settings.i("ui.palette", 0).max(0) as usize;
-        let mut grid = div().flex().flex_wrap().gap(px(10.0));
-        for (index, palette) in theme::PALETTES.iter().enumerate() {
-            let active = index == current;
-            grid = grid.child(
+        if let Some(editor) = self.theme_editor.as_ref() {
+            return self.theme_editor_panel(editor, cx);
+        }
+
+        let mut builtins = div().flex().flex_wrap().gap(px(10.0));
+        for item in theme::builtins() {
+            builtins = builtins.child(self.theme_card(item, true, cx));
+        }
+
+        let mut customs = div().flex().flex_wrap().gap(px(10.0));
+        if self.custom_themes.is_empty() {
+            customs = customs.child(
                 div()
-                    .id(("theme", index))
                     .flex()
                     .flex_col()
-                    .gap(px(9.0))
-                    .w(px(152.0))
-                    .p(px(12.0))
+                    .gap(px(4.0))
+                    .p(px(14.0))
                     .rounded(px(12.0))
-                    .bg(if active {
-                        theme::accent_rgba(0x1F)
-                    } else {
-                        rgba(0xFFFFFF08)
-                    })
+                    .bg(theme::panel())
                     .border_1()
-                    .border_color(if active {
-                        theme::accent_rgba(0x99)
-                    } else {
-                        rgba(0xFFFFFF14)
-                    })
-                    .cursor_pointer()
-                    .hover(|style| style.bg(rgba(0xFFFFFF10)))
-                    .on_click(cx.listener(
-                        move |this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                            this.settings.set_int("ui.palette", index as i64);
-                            this.persist();
-                            cx.notify();
-                        },
-                    ))
+                    .border_color(theme::border_soft())
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .child(swatch(palette.accent))
-                            .child(swatch(palette.accent_bright))
-                            .child(swatch(palette.accent_deep))
-                            .child(swatch(palette.pink)),
+                            .text_size(theme::small())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child("No custom themes yet"),
                     )
+                    .child(
+                        div()
+                            .text_size(theme::tiny())
+                            .text_color(theme::muted())
+                            .child("Open any preset and choose Customize to make a personal palette."),
+                    ),
+            );
+        } else {
+            for item in &self.custom_themes {
+                customs = customs.child(self.theme_card(item, false, cx));
+            }
+        }
+
+        let active_custom = self
+            .custom_themes
+            .iter()
+            .find(|item| item.id == self.theme_active)
+            .cloned();
+        let mut header_actions = div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(widgets::button(
+                "New custom",
+                Tone::Primary,
+                cx.listener(|this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                    let base = theme::current();
+                    this.open_theme_editor(base, None, cx);
+                }),
+            ));
+        if let Some(active) = active_custom {
+            let id = active.id.clone();
+            header_actions = header_actions.child(widgets::button_compact(
+                "Edit active",
+                "Edit active",
+                Tone::Subtle,
+                cx.listener(move |this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                    this.open_theme_editor(active.clone(), Some(id.clone()), cx);
+                }),
+            ));
+        }
+        header_actions = header_actions.child(widgets::button(
+            "Default",
+            Tone::Ghost,
+            cx.listener(|this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                this.apply_theme("aurora", cx);
+            }),
+        ));
+        let header = widgets::card_pad()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(16.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(theme::h2())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child("Themes"),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme::small())
+                            .text_color(theme::dim())
+                            .child("Built-in presets and your own complete semantic palettes."),
+                    ),
+            )
+            .child(header_actions);
+
+        let actions = widgets::card_pad()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .text_size(theme::tiny())
+                    .text_color(theme::muted())
+                    .child("Custom themes are saved in next-settings.json. Import/export uses themes-export.json in the settings folder."),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(widgets::button(
+                        "Import",
+                        Tone::Ghost,
+                        cx.listener(|this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                            this.import_custom_themes(cx);
+                        }),
+                    ))
+                    .child(widgets::button(
+                        "Export",
+                        Tone::Ghost,
+                        cx.listener(|this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                            this.export_custom_themes(cx);
+                        }),
+                    )),
+            );
+
+        let mut column = div().flex().flex_col().gap(px(16.0)).child(header);
+        column = column.child(group(
+            "Built-in themes",
+            "Complete palettes; built-ins are never edited in place",
+            vec![builtins.into_any_element()],
+        ));
+        column = column.child(group(
+            "Custom themes",
+            "Your own palettes; edit, duplicate, or delete them",
+            vec![customs.into_any_element()],
+        ));
+        column = column.child(actions);
+        column.into_any_element()
+    }
+
+    fn theme_card(&self, item: &theme::Theme, builtin: bool, cx: &mut Context<Self>) -> AnyElement {
+        let active = self.theme_active == item.id;
+        let id = item.id.clone();
+        let name = item.name.clone();
+        let preview_bg = rgb(item.rgb(theme::Role::Bg));
+        let panel = rgba(item.color(theme::Role::Panel));
+        let accent = rgb(item.rgb(theme::Role::Accent));
+        let text = rgb(item.rgb(theme::Role::Text));
+        let muted = rgb(item.rgb(theme::Role::TextMuted));
+        let border = rgba(item.color(theme::Role::Border));
+
+        let apply = {
+            let id = id.clone();
+            widgets::button_compact(
+                format!("theme-apply-{id}"),
+                if active { "Active" } else { "Apply" },
+                if active { Tone::Subtle } else { Tone::Ghost },
+                cx.listener(move |this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                    this.apply_theme(&id, cx);
+                }),
+            )
+        };
+        let edit = {
+            let id = id.clone();
+            let source = if builtin { None } else { Some(id.clone()) };
+            let seed = (*item).clone();
+            widgets::button_compact(
+                format!("theme-edit-{id}"),
+                if builtin { "Customize" } else { "Edit" },
+                Tone::Subtle,
+                cx.listener(move |this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                    this.open_theme_editor(seed.clone(), source.clone(), cx);
+                }),
+            )
+        };
+        let duplicate = if builtin {
+            None
+        } else {
+            let id = id.clone();
+            let seed = (*item).clone();
+            Some(widgets::button_compact(
+                format!("theme-duplicate-{id}"),
+                "Duplicate",
+                Tone::Subtle,
+                cx.listener(move |this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                    this.open_theme_editor(seed.clone(), None, cx);
+                }),
+            ))
+        };
+        let delete = if builtin {
+            None
+        } else {
+            let id = id.clone();
+            Some(widgets::button_compact(
+                format!("theme-delete-{id}"),
+                if self
+                    .theme_delete_confirm
+                    .as_ref()
+                    .map(|(pending, _)| pending == &id)
+                    .unwrap_or(false)
+                {
+                    "Confirm"
+                } else {
+                    "Delete"
+                },
+                Tone::Danger,
+                cx.listener(move |this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                    this.request_delete_theme(id.clone(), cx);
+                }),
+            ))
+        };
+
+        div()
+            .id(SharedString::from(format!("theme-card-{id}")))
+            .flex()
+            .flex_col()
+            .gap(px(9.0))
+            .flex_1()
+            .min_w(px(190.0))
+            .max_w(px(224.0))
+            .p(px(10.0))
+            .rounded(px(14.0))
+            .bg(theme::panel())
+            .border_1()
+            .border_color(if active {
+                theme::accent_rgba(0x99)
+            } else {
+                theme::border()
+            })
+            .hover(|style| style.bg(theme::hover_bg()))
+            .child(
+                div()
+                    .rounded(px(10.0))
+                    .p(px(9.0))
+                    .bg(preview_bg)
+                    .border_1()
+                    .border_color(border)
                     .child(
                         div()
                             .flex()
@@ -2203,20 +2473,871 @@ impl Root {
                             .justify_between()
                             .child(
                                 div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(swatch(item.rgb(theme::Role::Accent)))
+                                    .child(swatch(item.rgb(theme::Role::AccentSecondary)))
+                                    .child(swatch(item.rgb(theme::Role::Info))),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme::tiny())
+                                    .text_color(muted)
+                                    .child(if item.is_dark() { "dark" } else { "light" }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .mt(px(9.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .text_size(theme::small())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(text)
+                                    .child("Sample heading"),
+                            )
+                            .child(
+                                div()
+                                    .w(px(112.0))
+                                    .h(px(4.0))
+                                    .rounded(px(2.0))
+                                    .bg(muted),
+                            )
+                            .child(
+                                div()
+                                    .mt(px(3.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .w(px(58.0))
+                                            .h(px(16.0))
+                                            .rounded(px(5.0))
+                                            .bg(rgba(item.color(theme::Role::SelectedBg)))
+                                            .border_1()
+                                            .border_color(accent)
+                                            .child(
+                                                div()
+                                                    .pt(px(2.0))
+                                                    .pl(px(5.0))
+                                                    .text_size(px(9.0))
+                                                    .text_color(rgb(item.rgb(theme::Role::SelectedFg)))
+                                                    .child("Selected"),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(52.0))
+                                            .h(px(16.0))
+                                            .rounded(px(5.0))
+                                            .bg(panel)
+                                            .border_1()
+                                            .border_color(border),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w(px(0.0))
+                            .child(
+                                div()
                                     .text_size(theme::small())
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme::text())
-                                    .child(theme::PALETTE_NAMES[index]),
+                                    .child(name),
                             )
-                            .when(active, |el| el.child(widgets::dot(theme::accent_u32()))),
+                            .child(
+                                div()
+                                    .text_size(theme::tiny())
+                                    .text_color(theme::muted())
+                                    .child(if builtin { "Built-in" } else { "Custom" }),
+                            ),
+                    )
+                    .when(active, |el| el.child(widgets::dot(theme::accent_u32()))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.0))
+                    .child(apply)
+                    .child(edit)
+                    .when_some(duplicate, |el, duplicate| el.child(duplicate))
+                    .when_some(delete, |el, delete| el.child(delete)),
+            )
+            .into_any_element()
+    }
+
+    fn theme_editor_panel(
+        &self,
+        editor: &crate::app::ThemeEditor,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let name_editing = editor.name_edit;
+        let name_shown = if name_editing {
+            format!("{}\u{258F}", editor.name_text)
+        } else {
+            editor.name.clone()
+        };
+        let focus_name = self.focus.clone();
+
+        let header = widgets::card_pad()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(16.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(theme::h2())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::text())
+                            .child(if editor.is_new { "New custom theme" } else { "Edit custom theme" }),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme::small())
+                            .text_color(theme::dim())
+                            .child("Every picker updates the whole shell immediately. Nothing is saved until you press Save."),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(widgets::button(
+                        "Save",
+                        Tone::Primary,
+                        cx.listener(|this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                            this.save_theme_editor(cx);
+                        }),
+                    ))
+                    .child(widgets::button(
+                        "Cancel",
+                        Tone::Ghost,
+                        cx.listener(|this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                            this.cancel_theme_editor(cx);
+                        }),
+                    )),
+            );
+
+        let name_field = div()
+            .id("theme-name-field")
+            .flex()
+            .items_center()
+            .w(px(280.0))
+            .h(px(38.0))
+            .px(px(11.0))
+            .rounded(px(9.0))
+            .bg(theme::field())
+            .border_1()
+            .border_color(if name_editing {
+                theme::accent_rgba(0xCC)
+            } else {
+                theme::border()
+            })
+            .font_family(theme::MONO_FONT)
+            .text_size(theme::mono())
+            .text_color(theme::text())
+            .cursor_text()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    if let Some(editor) = this.theme_editor.as_mut() {
+                        editor.name_edit = true;
+                        editor.name_text = editor.name.clone();
+                    }
+                    window.focus(&focus_name);
+                    cx.notify();
+                }),
+            )
+            .child(name_shown);
+
+        let identity = widgets::card_pad()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(16.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .text_size(theme::tiny())
+                            .text_color(theme::muted())
+                            .child("THEME NAME"),
+                    )
+                    .child(name_field),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(widgets::button(
+                        "Reset theme",
+                        Tone::Ghost,
+                        cx.listener(|this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                            this.reset_theme_editor(cx);
+                        }),
+                    ))
+                    .child(widgets::button(
+                        "Back",
+                        Tone::Subtle,
+                        cx.listener(|this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                            this.cancel_theme_editor(cx);
+                        }),
+                    )),
+            );
+
+        let preview = self.theme_preview_card(&editor.theme);
+        let editor_card = self.theme_color_editor(editor, cx);
+        let controls = div()
+            .flex()
+            .items_start()
+            .gap(px(16.0))
+            .child(div().flex_1().min_w(px(0.0)).child(preview))
+            .child(div().w(px(420.0)).flex_none().child(editor_card));
+
+        let mut role_groups = div().flex().flex_col().gap(px(14.0));
+        for &(title, roles) in theme::ROLE_GROUPS {
+            let mut grid = div().flex().flex_wrap().gap(px(7.0));
+            for role in roles {
+                grid = grid.child(self.theme_role_row(
+                    &editor.theme,
+                    *role,
+                    editor.selected == *role,
+                    cx,
+                ));
+            }
+            role_groups = role_groups.child(group(
+                title,
+                "Each role is applied everywhere it is used",
+                vec![grid.into_any_element()],
+            ));
+        }
+
+        let warnings = theme::contrast_warnings(&editor.theme);
+        let checks = theme::contrast_checks(&editor.theme);
+        let mut contrast = div().flex().flex_col().gap(px(6.0));
+        if warnings.is_empty() {
+            contrast = contrast.child(
+                div()
+                    .text_size(theme::small())
+                    .text_color(theme::success())
+                    .child(format!(
+                        "Contrast checks pass \u{2014} all {} pairs meet 4.5:1.",
+                        checks.len()
+                    )),
+            );
+        } else {
+            contrast = contrast.child(
+                div()
+                    .text_size(theme::small())
+                    .text_color(theme::warning())
+                    .child(format!(
+                        "{} contrast warning{} below 4.5:1. Suggestions are optional.",
+                        warnings.len(),
+                        if warnings.len() == 1 { "" } else { "s" }
+                    )),
+            );
+            for check in warnings {
+                let role = check.fg;
+                let suggested = check.suggested;
+                contrast = contrast.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .py(px(3.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(7.0))
+                                .child(swatch(check.suggested))
+                                .child(
+                                    div()
+                                        .text_size(theme::tiny())
+                                        .text_color(theme::text())
+                                        .child(format!("{} \u{2014} {:.2}:1", check.label, check.ratio)),
+                                ),
+                        )
+                        .child(widgets::button_with_id(
+                            format!("contrast-fix-{}", role.key()),
+                            "Use suggested",
+                            Tone::Subtle,
+                            cx.listener(move |this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                                this.set_theme_role(role, suggested, cx);
+                            }),
+                        )),
+                );
+            }
+        }
+
+        let mut column = div()
+            .flex()
+            .flex_col()
+            .gap(px(16.0))
+            .child(header)
+            .child(identity)
+            .child(controls)
+            .child(role_groups)
+            .child(group(
+                "Accessibility",
+                "WCAG contrast is checked against the current draft",
+                vec![contrast.into_any_element()],
+            ));
+        column = column.child(
+            widgets::card_pad()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_size(theme::tiny())
+                        .text_color(theme::muted())
+                        .child("Built-in presets are read-only. Saving creates or updates a custom theme."),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(widgets::button(
+                            "Save theme",
+                            Tone::Primary,
+                            cx.listener(|this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                                this.save_theme_editor(cx);
+                            }),
+                        ))
+                        .child(widgets::button(
+                            "Cancel",
+                            Tone::Ghost,
+                            cx.listener(|this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                                this.cancel_theme_editor(cx);
+                            }),
+                        )),
+                ),
+        );
+        column.into_any_element()
+    }
+
+    fn theme_role_row(
+        &self,
+        item: &theme::Theme,
+        role: theme::Role,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let color = item.color(role);
+        div()
+            .id(SharedString::from(format!("theme-role-{}", role.key())))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .w(px(348.0))
+            .min_h(px(40.0))
+            .p(px(6.0))
+            .rounded(px(9.0))
+            .bg(if selected {
+                theme::accent_rgba(0x1A)
+            } else {
+                theme::panel()
+            })
+            .border_1()
+            .border_color(if selected {
+                theme::accent_rgba(0x99)
+            } else {
+                theme::border_soft()
+            })
+            .cursor_pointer()
+            .hover(|style| style.bg(theme::hover_bg()))
+            .on_click(cx.listener(move |this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                if let Some(editor) = this.theme_editor.as_mut() {
+                    editor.selected = role;
+                    editor.hex_edit = false;
+                    editor.hex_error = None;
+                    editor.hex_text = theme::hex(editor.theme.color(role));
+                }
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(px(20.0))
+                    .h(px(20.0))
+                    .flex_none()
+                    .rounded(px(5.0))
+                    .bg(rgba(color))
+                    .border_1()
+                    .border_color(theme::border()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .min_w(px(0.0))
+                    .flex_1()
+                    .child(
+                        div()
+                            .text_size(theme::tiny())
+                            .text_color(theme::dim())
+                            .child(role.label()),
+                    )
+                    .child(
+                        div()
+                            .font_family(theme::MONO_FONT)
+                            .text_size(theme::mono())
+                            .text_color(theme::text())
+                            .child(theme::hex(color)),
+                    ),
+            )
+            .when(role.supports_alpha(), |el| {
+                el.child(
+                    div()
+                        .font_family(theme::MONO_FONT)
+                        .text_size(theme::tiny())
+                        .text_color(theme::muted())
+                        .child(format!("{:02X}", theme::alpha_of(color))),
+                )
+            })
+            .when(selected, |el| el.child(widgets::dot(theme::accent_u32())))
+            .into_any_element()
+    }
+
+    fn theme_color_editor(
+        &self,
+        editor: &crate::app::ThemeEditor,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let role = editor.selected;
+        let color = editor.theme.color(role);
+        let alpha = theme::alpha_of(color);
+        let hex_shown = if editor.hex_edit {
+            format!("{}\u{258F}", editor.hex_text)
+        } else {
+            theme::hex(color)
+        };
+        let focus = self.focus.clone();
+        let mut sliders = div().flex().flex_col().gap(px(8.0));
+        for (index, label) in ["R", "G", "B"].iter().enumerate() {
+            let value = theme::channel_value(color, index) as i64;
+            let weak = cx.entity().downgrade();
+            let slider = widgets::slider(
+                format!("theme-slider-{}-{index}", role.key()),
+                value,
+                0,
+                255,
+                180.0,
+                move |next, _, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        if let Some(editor) = this.theme_editor.as_ref() {
+                            let packed = theme::with_channel(editor.theme.color(role), index, next as u8);
+                            this.set_theme_role(role, packed, cx);
+                        }
+                    });
+                },
+            );
+            sliders = sliders.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .w(px(16.0))
+                            .text_size(theme::tiny())
+                            .text_color(theme::muted())
+                            .child(*label),
+                    )
+                    .child(slider)
+                    .child(
+                        div()
+                            .w(px(30.0))
+                            .text_size(theme::tiny())
+                            .font_family(theme::MONO_FONT)
+                            .text_color(theme::dim())
+                            .child(value.to_string()),
                     ),
             );
         }
-        group(
-            "Theme",
-            "Colour scheme for the shell and the control center",
-            vec![grid.into_any_element()],
-        )
+        if role.supports_alpha() {
+            let weak = cx.entity().downgrade();
+            let slider = widgets::slider(
+                format!("theme-slider-{}-a", role.key()),
+                alpha as i64,
+                0,
+                255,
+                180.0,
+                move |next, _, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        if let Some(editor) = this.theme_editor.as_ref() {
+                            let packed = theme::with_alpha(editor.theme.color(role), next as u8);
+                            this.set_theme_role(role, packed, cx);
+                        }
+                    });
+                },
+            );
+            sliders = sliders.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .w(px(16.0))
+                            .text_size(theme::tiny())
+                            .text_color(theme::muted())
+                            .child("A"),
+                    )
+                    .child(slider)
+                    .child(
+                        div()
+                            .w(px(30.0))
+                            .text_size(theme::tiny())
+                            .font_family(theme::MONO_FONT)
+                            .text_color(theme::dim())
+                            .child(alpha.to_string()),
+                    ),
+            );
+        }
+
+        let mut swatches = div().flex().flex_wrap().gap(px(5.0));
+        for swatch_rgb in theme_swatches() {
+            swatches = swatches.child(
+                div()
+                    .id(SharedString::from(format!("theme-swatch-{swatch_rgb:06X}")))
+                    .w(px(18.0))
+                    .h(px(18.0))
+                    .rounded(px(4.0))
+                    .bg(rgb(swatch_rgb))
+                    .border_1()
+                    .border_color(theme::border())
+                    .cursor_pointer()
+                    .on_click(cx.listener(
+                        move |this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                            if let Some(editor) = this.theme_editor.as_ref() {
+                                let packed = theme::pack(swatch_rgb, theme::alpha_of(editor.theme.color(role)));
+                                this.set_theme_role(role, packed, cx);
+                            }
+                        },
+                    )),
+            );
+        }
+
+        widgets::card_pad()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(9.0))
+                            .child(
+                                div()
+                                    .w(px(48.0))
+                                    .h(px(48.0))
+                                    .rounded(px(10.0))
+                                    .bg(rgba(color))
+                                    .border_1()
+                                    .border_color(theme::border()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(theme::small())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme::text())
+                                            .child(role.label()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(theme::tiny())
+                                            .text_color(theme::muted())
+                                            .child(role.key()),
+                                    ),
+                            ),
+                    )
+                    .child(widgets::button(
+                        "Reset colour",
+                        Tone::Subtle,
+                        cx.listener(move |this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                            this.reset_theme_role(role, cx);
+                        }),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(theme::tiny())
+                            .text_color(theme::muted())
+                            .child("HEX"),
+                    )
+                    .child(
+                        div()
+                            .id("theme-hex-field")
+                            .flex()
+                            .items_center()
+                            .flex_1()
+                            .h(px(34.0))
+                            .px(px(9.0))
+                            .rounded(px(8.0))
+                            .bg(theme::field())
+                            .border_1()
+                            .border_color(if editor.hex_edit {
+                                theme::accent_rgba(0xCC)
+                            } else {
+                                theme::border()
+                            })
+                            .font_family(theme::MONO_FONT)
+                            .text_size(theme::mono())
+                            .text_color(theme::text())
+                            .cursor_text()
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    if let Some(editor) = this.theme_editor.as_mut() {
+                                        editor.hex_edit = true;
+                                        editor.hex_text = theme::hex(editor.theme.color(role));
+                                        editor.hex_fresh = false;
+                                        editor.hex_error = None;
+                                    }
+                                    window.focus(&focus);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(hex_shown),
+                    )
+                    .child(widgets::button(
+                        "Apply HEX",
+                        Tone::Ghost,
+                        cx.listener(move |this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                            this.commit_theme_hex(role, cx);
+                        }),
+                    )),
+            )
+            .when(editor.hex_error.is_some(), |el| {
+                el.child(
+                    div()
+                        .text_size(theme::tiny())
+                        .text_color(theme::error())
+                        .child(editor.hex_error.clone().unwrap_or_default()),
+                )
+            })
+            .child(sliders)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .text_size(theme::tiny())
+                            .text_color(theme::muted())
+                            .child("QUICK COLOURS"),
+                    )
+                    .child(swatches),
+            )
+            .into_any_element()
+    }
+
+    fn theme_preview_card(&self, item: &theme::Theme) -> AnyElement {
+        let bg = rgb(item.rgb(theme::Role::Bg));
+        let panel = rgba(item.color(theme::Role::Panel));
+        let panel_strong = rgba(item.color(theme::Role::PanelStrong));
+        let text = rgb(item.rgb(theme::Role::Text));
+        let dim = rgb(item.rgb(theme::Role::TextDim));
+        let muted = rgb(item.rgb(theme::Role::TextMuted));
+        let accent = rgb(item.rgb(theme::Role::Accent));
+        let accent_fg = rgb(item.rgb(theme::Role::AccentFg));
+        let border = rgba(item.color(theme::Role::Border));
+        let field = rgba(item.color(theme::Role::Field));
+
+        widgets::card_pad()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .text_size(theme::tiny())
+                    .text_color(theme::muted())
+                    .child("LIVE PREVIEW"),
+            )
+            .child(
+                div()
+                    .rounded(px(12.0))
+                    .p(px(14.0))
+                    .bg(bg)
+                    .border_1()
+                    .border_color(border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(theme::h3())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(text)
+                                    .child("Home"),
+                            )
+                            .child(widgets::chip("Live", item.rgb(theme::Role::Success))),
+                    )
+                    .child(
+                        div()
+                            .mt(px(10.0))
+                            .flex()
+                            .items_start()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .p(px(11.0))
+                                    .rounded(px(10.0))
+                                    .bg(panel)
+                                    .border_1()
+                                    .border_color(border)
+                                    .child(
+                                        div()
+                                            .text_size(theme::small())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(text)
+                                            .child("Console ready"),
+                                    )
+                                    .child(
+                                        div()
+                                            .mt(px(3.0))
+                                            .text_size(theme::tiny())
+                                            .text_color(dim)
+                                            .child("192.168.1.21  \u{2022}  Wi-Fi"),
+                                    )
+                                    .child(
+                                        div()
+                                            .mt(px(8.0))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .child(
+                                                div()
+                                                    .px(px(10.0))
+                                                    .h(px(24.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .rounded(px(7.0))
+                                                    .bg(accent)
+                                                    .text_size(theme::tiny())
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(accent_fg)
+                                                    .child("Connect"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(10.0))
+                                                    .h(px(24.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .rounded(px(7.0))
+                                                    .bg(panel_strong)
+                                                    .border_1()
+                                                    .border_color(border)
+                                                    .text_size(theme::tiny())
+                                                    .text_color(dim)
+                                                    .child("Settings"),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(132.0))
+                                    .p(px(9.0))
+                                    .rounded(px(10.0))
+                                    .bg(rgba(item.color(theme::Role::Dock)))
+                                    .border_1()
+                                    .border_color(border)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .justify_between()
+                                            .child(swatch(item.rgb(theme::Role::Accent)))
+                                            .child(swatch(item.rgb(theme::Role::Info)))
+                                            .child(swatch(item.rgb(theme::Role::Success))),
+                                    )
+                                    .child(
+                                        div()
+                                            .mt(px(7.0))
+                                            .text_size(px(9.0))
+                                            .text_color(muted)
+                                            .child("Navigation Dock"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .mt(px(10.0))
+                            .h(px(30.0))
+                            .px(px(10.0))
+                            .flex()
+                            .items_center()
+                            .rounded(px(8.0))
+                            .bg(field)
+                            .border_1()
+                            .border_color(border)
+                            .text_size(theme::tiny())
+                            .text_color(muted)
+                            .child("Input field"),
+                    )
+                    .child(
+                        div()
+                            .mt(px(10.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(widgets::chip("Success", item.rgb(theme::Role::Success)))
+                            .child(widgets::chip("Warning", item.rgb(theme::Role::Warning)))
+                            .child(widgets::chip("Error", item.rgb(theme::Role::Error)))
+                            .child(widgets::chip("Info", item.rgb(theme::Role::Info))),
+                    ),
+            )
+            .into_any_element()
     }
 
     pub(crate) fn page_advanced(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -2227,7 +3348,7 @@ impl Root {
                 self.text_row(
                     "general.update_repo",
                     "Repository",
-                    "owner/name; releases carry a single-file update exe",
+                    "owner/name; releases carry the signed setup.exe and .sig",
                     "owner/repo",
                     220.0,
                     cx,
@@ -2412,7 +3533,7 @@ impl Root {
                 ),
                 div()
                     .text_size(theme::tiny())
-                    .text_color(rgb(theme::AMBER))
+                    .text_color(rgb(theme::warning_u32()))
                     .child("Only power settings are changed. Screen timeout, display shutdown and sleep are never touched.")
                     .into_any_element(),
             ],
@@ -2439,13 +3560,18 @@ impl Root {
                     },
                 ),
                 widgets::kv(
-                    "Present misses",
-                    // A refresh that repeats the last picture is expected when the
-                    // source is slower than the display (30 fps on 240 Hz = 210/s).
-                    // Only the repeats beyond that are real misses.
+                    "Refresh holds",
+                    format!("{:.0}/s", self.status.refresh_holds_per_s),
+                ),
+                widgets::kv(
+                    "Excess refresh holds",
+                    // A refresh repeating the last picture is expected when the
+                    // source is slower than the display (30 fps on 240 Hz).
+                    // Only holds beyond that budget are excess holds; they are
+                    // not dropped source frames.
                     {
                         let expected = (self.status.scanout_hz - self.status.shown_fps).max(0.0);
-                        format!("{:.0}/s", (self.status.present_misses - expected).max(0.0))
+                        format!("{:.0}/s", (self.status.refresh_holds_per_s - expected).max(0.0))
                     },
                 ),
                 widgets::kv("Shown", format!("{:.0} fps", self.status.shown_fps)),

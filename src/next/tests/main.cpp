@@ -8,16 +8,28 @@
 #include "config/settings.h"
 #include "core/models.h"
 #include "diagnostics/metrics.h"
+#include "../../diagnostics/frame_diag.h"
+#include "../../media/ai_worker_ipc.h"
+#include "../../media/cpu_frame_pool.h"
+#include "../../media/decoder.h"
+#include "../../media/gpu_frame_lease.h"
 #include "../../session/adaptive.h"
 #include "ui/theme.h"
+#include "update/update_service.h"
 
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <iterator>
+#include <limits>
+#include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -423,9 +435,559 @@ void TestAdaptiveBuffers() {
            "buffer 0 stays zero while the link is calm");
     Expect(AdaptiveZeroBuffer(2) == 1,
            "buffer 0 grows one frame after a loss/stall");
+    Expect(BufferedQueueTarget(0, 1, 0) == 0,
+           "buffer 0 keeps no steady-state spare");
+    Expect(BufferedQueueTarget(0, 2, 0) == 1,
+           "buffer 0 buys one temporary spare after a loss");
+    Expect(BufferedQueueTarget(1, 1, 1) == 1,
+           "buffer 1 keeps a one-frame target");
+    Expect(BufferedQueueTarget(2, 1, 2) == 2,
+           "a configured buffer is a floor for the target");
+    Expect(std::abs(StaleDropThresholdMs(60) - 33.3333) < 0.01,
+           "60 fps unique frames stay fresh for two intervals");
+    Expect(std::abs(StaleDropThresholdMs(30) - 66.6666) < 0.01,
+           "30 fps unique frames get the longer freshness window");
+    Expect(IsFreshUniqueDrop(30.0, 60),
+           "a 30 ms unique frame is still fresh at 60 fps");
+    Expect(!IsFreshUniqueDrop(40.0, 60),
+           "a 40 ms unique frame is stale at 60 fps");
+    struct RepeatFrame {
+        bool duplicate = false;
+        bool near_duplicate = false;
+    };
+    const std::vector<RepeatFrame> mixed = {
+        {false, false}, {true, false}, {false, false}, {false, true}};
+    const auto exact_repeat = [](const RepeatFrame& frame) { return frame.duplicate; };
+    const auto any_repeat = [](const RepeatFrame& frame) {
+        return frame.duplicate || frame.near_duplicate;
+    };
+    Expect(FindRepeatedFrameIndex(mixed, exact_repeat) == 1,
+           "a duplicate behind a unique frame is selected before the unique");
+    Expect(FindRepeatedFrameIndex(mixed, any_repeat) == 1,
+           "near-duplicate preference includes exact repeats");
+    const std::vector<RepeatFrame> unique_only = {
+        {false, false}, {false, false}, {false, false}};
+    Expect(FindRepeatedFrameIndex(unique_only, any_repeat) == -1,
+           "all-unique queues do not invent a repeat");
+    const std::vector<RepeatFrame> burst = {
+        {false, false}, {false, false}, {true, false}, {false, false}};
+    Expect(FindRepeatedFrameIndex(burst, exact_repeat) == 2,
+           "a burst trims the duplicate instead of the oldest unique");
+
+    bool vp_failed = true;
+    bool vp_logged = true;
+    brp::media::ResetVideoProcessorAttempt(vp_failed, vp_logged);
+    Expect(!vp_failed && !vp_logged,
+           "decoder restart clears the video-processor failure latch");
+
+    double phase = 0.0;
+    Expect(!PacerFrameDue(phase, 0.010, 60.0),
+           "a 10 ms tick is before the first 60 fps source slot");
+    Expect(PacerFrameDue(phase, 0.010, 60.0),
+           "the next tick releases one source frame");
+    Expect(std::abs(phase - 0.2) < 1e-9,
+           "pacer phase advances by real elapsed time");
+    phase = 3.0;
+    Expect(PacerFrameDue(phase, 0.0, 60.0),
+           "a missed deadline still releases at most one frame");
+    Expect(phase <= 1.0, "a long stall cannot build a catch-up burst");
+
+    EncodedBufferPool pool(2);
+    Expect(pool.Take().empty(), "empty encoded pool hands out no buffer");
+    std::vector<std::uint8_t> first;
+    first.resize(4096);
+    const std::size_t capacity = first.capacity();
+    pool.Give(std::move(first));
+    std::vector<std::uint8_t> reused = pool.Take();
+    Expect(reused.capacity() >= capacity, "encoded buffer capacity is reused");
+    Expect(pool.reused() == 1, "encoded buffer reuse is counted");
+    pool.Give(std::move(reused));
+    for (int i = 0; i < 4; ++i) {
+        std::vector<std::uint8_t> extra;
+        extra.resize(128);
+        pool.Give(std::move(extra));
+    }
+    Expect(pool.free_count() <= 2, "encoded buffer pool stays bounded");
 }
 
 }  // namespace
+
+void TestFrameDiag() {
+    using namespace brp::session;
+    std::cout << "Frame delivery diagnostics\n";
+    Expect(QueuePressureObserved(2) == false,
+           "two-frame queue is below the pressure threshold");
+    Expect(QueuePressureObserved(3) == true,
+           "three-frame queue is a pressure event");
+    Expect(FrameAgeMs(100.0, 140.0) == 40.0, "frame age is now minus decode time");
+    Expect(FrameAgeMs(140.0, 100.0) == 0.0, "future timestamps clamp to zero");
+
+    brp::diag::Histogram histogram;
+    Expect(histogram.Percentile(0.95) == 0.0 && histogram.Count() == 0,
+           "empty histogram reports zero");
+    for (int i = 1; i <= 100; ++i) {
+        histogram.Add(static_cast<double>(i));
+    }
+    Expect(histogram.Count() == 100, "histogram counts every sample");
+    Expect(Near(histogram.Mean(), 50.5, 0.001), "histogram mean is exact");
+    Expect(histogram.Max() == 100.0, "histogram keeps the exact maximum");
+    Expect(histogram.Percentile(0.50) >= 49.0 && histogram.Percentile(0.50) <= 52.0,
+           "p50 lands on the median bin");
+    Expect(histogram.Percentile(0.95) >= 94.0 && histogram.Percentile(0.95) <= 96.0,
+           "p95 lands on the 95th sample");
+    histogram.Add(500.0);
+    Expect(histogram.Max() == 500.0 && histogram.Overflow() == 1,
+           "overflow keeps the maximum without widening the bins");
+    histogram.Add(std::numeric_limits<double>::max());
+    Expect(histogram.Overflow() == 2,
+           "extreme samples go to overflow without an out-of-range cast");
+    histogram.Reset();
+    Expect(histogram.Count() == 0 && histogram.Max() == 0.0,
+           "histogram reset clears session state");
+
+    brp::diag::Histogram zeros;
+    zeros.Add(0.0);
+    zeros.Add(0.0);
+    Expect(zeros.Percentile(0.50) == 0.0 && zeros.Percentile(0.95) == 0.0 &&
+               zeros.Max() == 0.0,
+           "zero-sample percentiles never exceed the exact maximum");
+    brp::diag::Histogram tiny;
+    tiny.Add(0.01);
+    tiny.Add(0.02);
+    Expect(tiny.Percentile(0.95) <= tiny.Max(),
+           "percentiles are bounded by the exact maximum");
+
+    brp::diag::PresenterDiag presenter;
+    presenter.wait_gpu.Add(1.5);
+    presenter.wait_gpu.Add(3.5);
+    presenter.last_wait_gpu_ms = 3.5;
+    Expect(presenter.wait_gpu.Count() == 2 && presenter.last_wait_gpu_ms == 3.5,
+           "presenter diagnostic keeps stage samples and last wait");
+    presenter.Reset();
+    Expect(presenter.wait_gpu.Count() == 0 && presenter.present_calls == 0,
+           "presenter diagnostic reset clears counters");
+}
+
+void TestFgPacerTiming() {
+    using namespace brp::session;
+    std::cout << "FG pacer timing\n";
+
+    Expect(Near(FgPairContentFps(30.0, 33.333), 30.0, 0.01),
+           "stable 30 fps keeps the 30 fps pair grid");
+    Expect(Near(FgPairContentFps(30.0, 16.667), 60.0, 0.01),
+           "a 60 fps unique interval raises the pair rate");
+    Expect(Near(FgPairContentFps(60.0, 33.333), 60.0, 0.01),
+           "a measured 60 fps average is not lowered by one slow interval");
+    Expect(Near(FgPairContentFps(30.0, 0.0), 30.0, 0.01),
+           "an invalid interval keeps the average");
+    Expect(Near(FgPairContentFps(30.0, 100.0), 30.0, 0.01),
+           "a long pause does not slow the pair grid");
+    Expect(Near(FgPairIntervalSeconds(30.0, 16.667), 1.0 / 60.0, 0.0001),
+           "pair interval is the inverse of the burst content rate");
+    Expect(Near(FgStepMs(31.94, 2), 15.97, 0.001),
+           "pair step formatting converts milliseconds once, not twice");
+    Expect(Near(FgStepMs(1000.0 / 30.0, 4), 8.333, 0.001),
+           "four-slot pair step is one quarter of the pair interval");
+    Expect(Near(FgStepMs(31.94, 4) * 3.0, 23.955, 0.001),
+           "last real offset for a 4-slot pair uses slots-1");
+    Expect(Near(FgStepMs(0.0, 2), 0.0, 0.001),
+           "an idle pair step is zero");
+
+    Expect(Near(PacerBurstFps(30.0, 33.333), 30.0, 0.01),
+           "stable 30 fps keeps the source phase on 30 fps");
+    Expect(Near(PacerBurstFps(30.0, 16.667), 60.0, 0.01),
+           "a 60 fps unique interval lifts the source phase");
+    Expect(Near(PacerBurstFps(45.0, 22.222), 45.0, 0.01),
+           "a 45 fps source is not held on the 30 fps phase grid");
+    Expect(Near(PacerBurstFps(60.0, 33.333), 60.0, 0.01),
+           "the source phase is never lowered below its base rate");
+
+    FgBurstRate burst_rate;
+    Expect(Near(burst_rate.Update(33.333, 30.0), 30.0, 0.01),
+           "stable 30 fps does not trigger a burst");
+    Expect(Near(burst_rate.Update(16.667, 30.0), 60.0, 0.01),
+           "a short interval triggers a 60 fps burst");
+    Expect(Near(burst_rate.Update(33.333, 30.0), 60.0, 0.01),
+           "the burst survives the first slower interval");
+    Expect(Near(burst_rate.Update(33.333, 30.0), 60.0, 0.01),
+           "the burst survives the second slower interval");
+    Expect(Near(burst_rate.Update(33.333, 30.0), 30.0, 0.01),
+           "the burst releases after the hold window");
+    Expect(Near(burst_rate.Update(16.667, 30.0), 60.0, 0.01),
+           "a new short interval re-arms the burst");
+    Expect(Near(burst_rate.Update(0.0, 30.0), 30.0, 0.01),
+           "a pause or timestamp discontinuity clears the burst");
+
+    Expect(SourceIntervalMs(0.0, 16.667) == 0.0,
+           "source interval needs a previous decoded timestamp");
+    Expect(Near(SourceIntervalMs(100.0, 116.667), 16.667, 0.001),
+           "source interval is current minus previous decode time");
+    Expect(SourceIntervalMs(100.0, 99.0) == 0.0,
+           "a backward timestamp discontinuity is ignored");
+    Expect(SourceIntervalMs(100.0, 1000.0) == 0.0,
+           "a long timestamp gap is ignored");
+
+    Expect(Near(FgOutputBase(-1.0, 10.0), 10.001, 0.0001),
+           "first pair starts one ready-lead ahead");
+    Expect(Near(FgOutputBase(10.004, 10.0), 10.004, 0.0001),
+           "an on-time pair keeps the phase-locked base");
+    Expect(Near(FgOutputBase(9.0, 10.0), 10.001, 0.0001),
+           "a pair late by more than 5 ms re-anchors instead of accumulating debt");
+
+    // Deterministic pacer model: arrivals are unique source frames. The queue
+    // holds at most two frames, matching TakeFrameOrdered's emergency spare.
+    auto simulate = [](const std::vector<double>& arrivals, double nominal_fps,
+                       bool adapt, double completion_ms = 0.0) {
+        struct Result {
+            int submitted = 0;
+            int rejected = 0;
+            int max_queue = 0;
+        } result;
+        std::deque<double> queue;
+        double next_pull = 0.0;
+        double output_due = -1.0;
+        double last_submitted = -1.0;
+        double last_interval = 0.0;
+        FgBurstRate burst_rate;
+        std::size_t index = 0;
+        const double end = arrivals.empty() ? 0.0 : arrivals.back() + 500.0;
+        for (double t = 0.0; t <= end; t += 0.25) {
+            while (index < arrivals.size() && arrivals[index] <= t + 1e-9) {
+                queue.push_back(arrivals[index++]);
+            }
+            result.max_queue = std::max(result.max_queue,
+                                        static_cast<int>(queue.size()));
+            if (t + 1e-9 < next_pull || queue.empty()) {
+                continue;
+            }
+            while (queue.size() > 2) {
+                queue.pop_front();
+                ++result.rejected;
+            }
+            const double decoded = queue.front();
+            queue.pop_front();
+            ++result.submitted;
+            last_interval = SourceIntervalMs(last_submitted, decoded);
+            last_submitted = decoded;
+            const double content =
+                adapt ? burst_rate.Update(last_interval, nominal_fps) : nominal_fps;
+            const double interval = 1000.0 / content;
+            output_due = FgOutputBase(output_due, t);
+            // The real frame is the last item of a two-slot pair. The next
+            // source pull happens when that real frame is presented, not at
+            // the next pair's base.
+            const double step = interval / 2.0;
+            next_pull = std::max(t + 0.25, output_due + step + completion_ms);
+            output_due = output_due + interval;
+        }
+        return result;
+    };
+
+    std::vector<double> stable30;
+    std::vector<double> stable60;
+    for (int i = 0; i < 120; ++i) {
+        stable30.push_back(i * (1000.0 / 30.0));
+    }
+    for (int i = 0; i < 240; ++i) {
+        stable60.push_back(i * (1000.0 / 60.0));
+    }
+    const auto s30 = simulate(stable30, 30.0, true);
+    Expect(s30.rejected == 0 && s30.max_queue <= 2,
+           "stable 30 fps source is presented without unique drops");
+    const auto fixed60 = simulate(stable60, 30.0, false);
+    const auto adapted60 = simulate(stable60, 30.0, true);
+    Expect(fixed60.rejected > 0,
+           "fixed 30 fps grid rejects unique frames from a 60 fps source");
+    Expect(adapted60.rejected == 0 && adapted60.max_queue <= 2,
+           "source-interval adaptation consumes a 60 fps source without drops");
+
+    std::vector<double> burst;
+    for (int i = 0; i < 18; ++i) {
+        burst.push_back(i * (1000.0 / 30.0));
+    }
+    const double burst_start = burst.back() + 1000.0 / 60.0;
+    for (int i = 1; i <= 18; ++i) {
+        burst.push_back(burst_start + i * (1000.0 / 60.0));
+    }
+    double tail = burst.back();
+    for (int i = 0; i < 18; ++i) {
+        tail += 1000.0 / 30.0;
+        burst.push_back(tail);
+    }
+    const auto fixed_burst = simulate(burst, 30.0, false);
+    const auto adapted_burst = simulate(burst, 30.0, true);
+    Expect(adapted_burst.rejected < fixed_burst.rejected,
+           "a 30 fps stream with a 60 fps burst rejects fewer unique frames");
+    Expect(adapted_burst.rejected <= 1 && adapted_burst.max_queue <= 2,
+           "the burst transition costs at most one frame and the queue stays bounded");
+
+    const auto delayed = simulate(stable60, 30.0, true, 8.0);
+    Expect(delayed.submitted + delayed.rejected == static_cast<int>(stable60.size()),
+           "delayed pair completion accounts for every unique source frame");
+    Expect(delayed.max_queue <= 3,
+           "delayed pair completion cannot grow the queue without bound");
+
+    std::vector<double> variable;
+    double variable_t = 0.0;
+    for (int i = 0; i < 90; ++i) {
+        variable_t += (i % 3 == 0) ? (1000.0 / 60.0) : (1000.0 / 30.0);
+        variable.push_back(variable_t);
+    }
+    const auto variable_result = simulate(variable, 30.0, true);
+    Expect(variable_result.submitted + variable_result.rejected ==
+               static_cast<int>(variable.size()),
+           "variable source intervals account for every unique frame");
+    Expect(variable_result.max_queue <= 3,
+           "variable source intervals keep the queue bounded");
+
+    std::vector<double> late_decoder = stable30;
+    late_decoder[10] += 10.0;
+    const auto late_result = simulate(late_decoder, 30.0, true);
+    Expect(late_result.submitted + late_result.rejected ==
+               static_cast<int>(late_decoder.size()),
+           "delayed decoder completion preserves frame accounting");
+}
+
+void TestCpuFramePool() {
+    std::cout << "CpuFramePool\n";
+    brp::media::CpuFramePool pool(2, 64);
+    std::vector<std::uint8_t> initial(16, 0xAB);
+    pool.Give(std::move(initial));
+
+    auto held = pool.Acquire(16);
+    Expect(held.size() == 16 && held[0] == 0xAB,
+           "pool returns a reusable full-size frame buffer");
+    auto missing = pool.Acquire(16);
+    Expect(missing.empty(), "a buffer cannot be acquired twice");
+
+    std::vector<std::uint8_t> fallback(16, 0xCD);
+    pool.Give(std::move(fallback));
+    auto second = pool.Acquire(16);
+    Expect(second.size() == 16, "allocation fallback can be returned to the pool");
+    held[0] = 0x11;
+    second[0] = 0x22;
+    pool.Give(std::move(held));
+    pool.Give(std::move(second));
+
+    auto x = pool.Acquire(16);
+    auto y = pool.Acquire(16);
+    Expect(x.size() == 16 && y.size() == 16, "two frames fit the bounded pool");
+    auto stats = pool.Stats();
+    Expect(stats.hits >= 4 && stats.misses >= 1, "pool hit and miss counters move");
+    Expect(stats.retained_bytes <= 64, "retained pool bytes stay bounded");
+    Expect(stats.free_buffers <= 2, "free-list count stays bounded");
+
+    // A different logical size must not reuse a smaller buffer.
+    auto wrong_size = pool.Acquire(32);
+    Expect(wrong_size.empty(), "size change falls back instead of zero-filling a smaller block");
+
+    // A one-slot pool under pressure must return empty rather than overwrite.
+    brp::media::CpuFramePool tight(1, 16);
+    tight.Give(std::vector<std::uint8_t>(16, 0x7));
+    auto tight_a = tight.Acquire(16);
+    auto tight_b = tight.Acquire(16);
+    Expect(!tight_a.empty() && tight_b.empty(), "exhausted pool uses allocation fallback");
+    std::vector<std::uint8_t> normal_allocation(16, 0x9);
+    tight.Give(std::move(normal_allocation));
+    tight.Give(std::move(tight_a));
+    Expect(tight.Stats().free_buffers <= 1, "exhaustion cannot grow the free list");
+
+    // Deterministic concurrent decoder/consumer access: no sleeps.
+    brp::media::CpuFramePool concurrent(1, 64);
+    concurrent.Give(std::vector<std::uint8_t>(16, 0x5A));
+    std::promise<void> acquired;
+    std::promise<void> release;
+    auto acquired_future = acquired.get_future();
+    auto release_future = release.get_future();
+    std::thread worker([&]() {
+        auto buffer = concurrent.Acquire(16);
+        acquired.set_value();
+        release_future.wait();
+        concurrent.Give(std::move(buffer));
+    });
+    acquired_future.wait();
+    auto blocked = concurrent.Acquire(16);
+    Expect(blocked.empty(), "a concurrent holder prevents reuse");
+    release.set_value();
+    worker.join();
+    auto after_release = concurrent.Acquire(16);
+    Expect(!after_release.empty(), "the concurrent buffer is reusable after release");
+
+    // Frame destruction and replacement return the vector to the pool.
+    auto frame_pool = std::make_shared<brp::media::CpuFramePool>(2, 64);
+    frame_pool->Give(std::vector<std::uint8_t>(16, 0x33));
+    brp::media::DecodedFrame first;
+    first.cpu_pool = frame_pool;
+    first.rgba = frame_pool->Acquire(16);
+    Expect(first.rgba.size() == 16, "decoded frame takes a pooled buffer");
+    brp::media::DecodedFrame moved_frame = std::move(first);
+    Expect(moved_frame.rgba.size() == 16 && first.rgba.empty(),
+           "moving a decoded frame transfers the buffer");
+    brp::media::DecodedFrame third;
+    third = std::move(moved_frame);
+    Expect(third.rgba.size() == 16, "move assignment preserves the buffer");
+    third = brp::media::DecodedFrame{};
+    Expect(frame_pool->Stats().free_buffers == 1,
+           "frame replacement returns the buffer to the pool");
+
+    // Queue trimming and shutdown both release without retaining active data.
+    frame_pool->Give(std::vector<std::uint8_t>(16, 0x44));
+    brp::media::DecodedFrame queued;
+    queued.cpu_pool = frame_pool;
+    queued.rgba = frame_pool->Acquire(16);
+    std::deque<brp::media::DecodedFrame> queue;
+    queue.push_back(std::move(queued));
+    queue.pop_front();
+    Expect(frame_pool->Stats().free_buffers >= 1, "queue trim returns its frame buffer");
+
+    auto retained_before = frame_pool->Stats().free_buffers;
+    frame_pool->Give(std::vector<std::uint8_t>(16, 0x66));
+    auto outstanding = frame_pool->Acquire(16);
+    frame_pool->Shutdown();
+    Expect(frame_pool->Stats().free_buffers == 0,
+           "shutdown releases the retained free list");
+    Expect(retained_before > 0, "shutdown test had a retained buffer");
+    frame_pool->Give(std::move(outstanding));
+    Expect(frame_pool->Stats().free_buffers == 0 && frame_pool->Stats().drops >= 1,
+           "a buffer returned after shutdown is freed, not retained");
+
+    // A fresh pool after disconnect starts empty and is independent of the old
+    // pool; no old vector can be reused by the new session.
+    brp::media::CpuFramePool reconnected(1, 64);
+    auto fresh = reconnected.Acquire(16);
+    Expect(fresh.empty(), "reconnect starts with no borrowed buffers");
+
+    // Application-level ownership accounting: a miss that the decoder fills by
+    // allocating is a real live frame, not an invisible fallback.
+    brp::media::CpuFramePool counted(2, 64);
+    auto miss = counted.Acquire(16);
+    Expect(miss.empty() && counted.Stats().misses == 1,
+           "empty pool reports a miss");
+    Expect(counted.Stats().outstanding == 0,
+           "a miss alone is not yet a live frame");
+    counted.NoteFallback(16);
+    Expect(counted.Stats().fallbacks == 1 && counted.Stats().outstanding == 1 &&
+               counted.Stats().outstanding_bytes == 16,
+           "fallback allocation is counted as a live frame and bytes");
+    counted.Give(std::vector<std::uint8_t>(16, 0x11));
+    Expect(counted.Stats().outstanding == 0 && counted.Stats().outstanding_bytes == 0,
+           "fallback storage returns to the pool");
+    counted.Give(std::vector<std::uint8_t>(16, 0x22));
+    auto hit = counted.Acquire(16);
+    Expect(!hit.empty() && counted.Stats().hits == 1,
+           "seeded pool provides a hit");
+    Expect(counted.Stats().outstanding == 1 &&
+               counted.Stats().peak_outstanding == 1 &&
+               counted.Stats().peak_outstanding_bytes >= 16,
+           "pool hit is counted in live and peak frames/bytes");
+    counted.BeginAsync();
+    Expect(counted.Stats().async_frames == 1 &&
+               counted.Stats().peak_async_frames == 1,
+           "async consumer ownership is counted separately");
+    counted.Give(std::move(hit));
+    counted.EndAsync();
+    Expect(counted.Stats().outstanding == 0 && counted.Stats().async_frames == 0,
+           "async completion returns the frame and clears async ownership");
+    counted.Shutdown();
+    counted.Give(std::vector<std::uint8_t>(16, 0x33));
+    Expect(counted.Stats().post_shutdown_returns >= 1,
+           "a buffer released after shutdown is recorded");
+}
+
+void TestAiWorkerIpc() {
+    std::cout << "AiWorkerIpc\n";
+    using namespace brp::media::aiipc;
+    Message init = Make(MsgType::Init, 42, 7);
+    Expect(Valid(init), "AI IPC message round-trips as valid");
+    Expect(init.type == static_cast<std::uint16_t>(MsgType::Init),
+           "AI IPC message type is preserved");
+    Expect(init.session == 42 && init.frame_id == 7,
+           "AI IPC session and frame identity are preserved");
+    Expect(kMaxHandles == kFgHandles + kSrHandles,
+           "AI IPC handle table covers FG and SR outputs");
+    init.magic = 0;
+    Expect(!Valid(init), "AI IPC rejects a wrong magic");
+    init = Make(MsgType::Ready, 42);
+    init.version = static_cast<std::uint16_t>(kVersion + 1);
+    Expect(!Valid(init), "AI IPC rejects an unknown protocol version");
+    init = Make(MsgType::Frame, 42, 9);
+    init.i0 = kInputSlots - 1;
+    init.i1 = 1920;
+    init.i2 = 1080;
+    Expect(init.i0 >= 0 && init.i0 < kInputSlots,
+           "AI IPC frame slot stays inside the bounded ring");
+}
+
+void TestGpuFrameLeases() {
+    std::cout << "GpuFrameLeases\n";
+    brp::media::GpuFrameLeasePool pool(2);
+    auto first = pool.TryAcquire();
+    auto second = pool.TryAcquire();
+    Expect(first && second, "two slots can be leased");
+    Expect(!pool.TryAcquire(), "a third frame falls back instead of overwriting a slot");
+    const int first_slot = first ? first->slot() : -1;
+    const int second_slot = second ? second->slot() : -1;
+    Expect(pool.outstanding_total() == 2, "both leases are counted");
+    Expect(pool.peak_outstanding() == 2, "peak outstanding is measured");
+
+    // Queue retention and presenter retention are separate shared_ptr copies.
+    auto queued = first;
+    first.reset();
+    Expect(pool.ref_count(first_slot) == 1,
+           "queue copy keeps the first slot leased");
+    auto presented = queued;
+    queued.reset();
+    Expect(pool.ref_count(first_slot) == 1,
+           "presenter copy still keeps the first slot leased");
+    presented.reset();
+    Expect(pool.ref_count(first_slot) == 0,
+           "the slot becomes reusable only after the last consumer releases it");
+
+    // Out-of-order release: the second slot can be reclaimed while the first
+    // is still held by a presenter.
+    auto third = pool.TryAcquire();
+    Expect(third && third->slot() == first_slot,
+           "the free slot is selected deterministically");
+    second.reset();
+    auto fourth = pool.TryAcquire();
+    Expect(fourth && fourth->slot() == second_slot,
+           "an out-of-order release frees its own slot");
+    third.reset();
+    fourth.reset();
+    Expect(pool.outstanding_total() == 0, "all leases eventually release");
+
+    // The lease owner keeps the texture ring alive beyond the decoder's own
+    // reference, which is what makes disconnect/reconnect safe.
+    auto owner = std::make_shared<int>(7);
+    std::weak_ptr<int> weak_owner = owner;
+    auto owner_lease = pool.TryAcquire(owner);
+    owner.reset();
+    Expect(!weak_owner.expired(),
+           "the ring cannot be destroyed while a frame lease exists");
+    owner_lease.reset();
+    Expect(weak_owner.expired(), "the ring is destroyed after the final lease");
+    Expect(pool.outstanding_total() == 0, "shutdown drain leaves no outstanding leases");
+    Expect(pool.acquisitions() == pool.releases(),
+           "every acquired lease has a matching release");
+}
+
+void TestUpdateStreamGuard() {
+    using brp::next::UpdateInstallBlockedByActiveStream;
+    Expect(!UpdateInstallBlockedByActiveStream(false, false, false),
+           "update install is allowed when no stream exists");
+    Expect(!UpdateInstallBlockedByActiveStream(false, true, false),
+           "watching without a stream service cannot block an update");
+    Expect(!UpdateInstallBlockedByActiveStream(false, false, true),
+           "a disconnected stream service cannot block an update");
+    Expect(!UpdateInstallBlockedByActiveStream(true, false, false),
+           "update install is allowed while connected but not watching");
+    Expect(UpdateInstallBlockedByActiveStream(true, true, false),
+           "watching an active stream blocks update install");
+    Expect(UpdateInstallBlockedByActiveStream(true, false, true),
+           "a connected Remote Play session blocks update install");
+    Expect(UpdateInstallBlockedByActiveStream(true, true, true),
+           "watching a connected session blocks update install");
+}
 
 int main() {
     const auto root = TempRoot();
@@ -440,6 +1002,12 @@ int main() {
     TestHost(root);
     TestMetrics(root);
     TestAdaptiveBuffers();
+    TestFrameDiag();
+    TestCpuFramePool();
+    TestAiWorkerIpc();
+    TestGpuFrameLeases();
+    TestFgPacerTiming();
+    TestUpdateStreamGuard();
 
     std::error_code ec;
     std::filesystem::remove_all(root, ec);

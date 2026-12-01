@@ -28,6 +28,10 @@ struct Profile {
     std::string device_type;   // "PS5" / "PS4"
     std::string target_id;     // console unique id, e.g. "2840ddf38ed9"
     std::string host;          // last known address
+    // Explicit, user-requested connection host for this selected console.
+    // This never changes the console identity or its credentials.
+    std::string manual_host;
+    bool use_manual_host = false;
 
     // PSN
     std::string psn_numeric_id;  // decimal, as stored by PXPlay

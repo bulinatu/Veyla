@@ -89,7 +89,9 @@ public:
 
     // Frames that DXGI reported as presented but whose refresh count advanced
     // by more than the present count: i.e. the scanout repeated a frame.
-    unsigned long long present_misses() const { return present_misses_; }
+    // Refresh holds, not dropped frames: a refresh can repeat the picture
+    // legitimately when the source is slower than the display.
+    unsigned long long refresh_holds() const { return refresh_holds_; }
     bool present_stats_available() const { return have_present_stats_; }
     bool device_lost() const { return device_lost_; }
     // Refresh counter from the last Present. Consecutive new-source presents
@@ -210,7 +212,7 @@ private:
     DXGI_FRAME_STATISTICS last_present_stats_{};
     bool have_present_stats_ = false;
     bool present_stats_logged_ = false;
-    unsigned long long present_misses_ = 0;
+    unsigned long long refresh_holds_ = 0;
     UINT last_present_refresh_ = 0;
     UINT last_sync_refresh_ = 0;
     LARGE_INTEGER last_sync_qpc_{};

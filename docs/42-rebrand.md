@@ -18,29 +18,25 @@ folder were kept to avoid breaking existing installs and pairings.
   same geometry in `widgets::logo_mark`. Both apply the same 0.6% downward
   optical nudge, so the taskbar icon and the in-app mark cannot drift apart.
 - Executables in the package:
-  - `veyla.exe` - the GPUI shell (Rust).
-  - `veyla-engine.exe` - headless stream engine started by the shell.
-  - `veyla-classic.exe` - the previous C++ shell (fallback).
-  - `veyla-legacy.exe` - the original 0.5 reference shell.
-  - `update.exe` - the single-file updater.
-- Release artifacts: `Veyla-<version>-update.exe`,
-  `Veyla-<version>-standalone.zip`.
-- The in-app updater looks for a `.exe` asset with `update` in the name and
-  stores it as `%TEMP%\Veyla-<version>-update.exe`.
+  - `veyla.exe` - the GPUI launcher (Rust), the only supported graphical app.
+  - `veyla-engine.exe` - headless stream engine started by the launcher.
+  - `veyla-ai-worker.exe` - disposable per-session AI worker.
+  - `veyla-setup.exe` - the unified installer/updater/repair/uninstall engine.
+- Release artifacts: `Veyla-<version>-setup.exe` and its `.sig` metadata.
+- The in-app updater looks for the signed `setup.exe` and `.sig` assets and
+  stores them in `%TEMP%` as `Veyla-<version>-setup.exe[.sig]`.
 
 ## What stayed internal (on purpose)
 
 | Internal | Why |
 |---|---|
-| CMake targets `brpnext`, `brpnext-engine`, `brp` | renaming every target would churn the build and probe tools for no user benefit |
+| CMake target `veyla-engine` | output name is user-visible; the target is internal |
 | `%APPDATA%\BetterRemotePlayNext` | keeps the existing settings, profiles and pairing; no migration risk |
 | `next-settings.json`, `session.json` | same files the old shell used |
-| `brp_update.exe` target | packaged as `update.exe`; the target name is not visible |
-| `brpnext-engine.exe` bridge fallback | lets a new shell run beside an older dev engine |
+| `installer/` crate | builds `veyla-setup.exe`; the setup owns install, update, repair and uninstall |
 
-The shell still falls back to `brpnext-engine.exe` when `veyla-engine.exe` is
-not present, and the updater accepts `brpnext.exe`/`brp.exe` as launch targets,
-so mixed dev folders keep working.
+Obsolete graphical launchers (`veyla-classic.exe`, `veyla-legacy.exe`) and the
+old `brp.exe`/`brpnext.exe` target names are no longer built or packaged.
 
 ## The BetterRemotePlay name
 

@@ -1,12 +1,17 @@
 #include "update/update_service.h"
 
 #include <windows.h>
+#include <bcrypt.h>
 #include <winhttp.h>
 
+#include "update/release_key.h"
+
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <functional>
 #include <map>
@@ -17,6 +22,268 @@
 
 namespace brp::next {
 namespace {
+
+// --- signed update package verification -----------------------------------
+
+std::vector<std::uint8_t> HexBytes(const char* text) {
+    const std::size_t length = std::strlen(text);
+    if (length % 2 != 0) {
+        return {};
+    }
+    auto nibble = [](char ch) -> int {
+        if (ch >= '0' && ch <= '9') return ch - '0';
+        if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+        if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+        return -1;
+    };
+    std::vector<std::uint8_t> out(length / 2);
+    for (std::size_t i = 0; i < out.size(); ++i) {
+        const int high = nibble(text[i * 2]);
+        const int low = nibble(text[i * 2 + 1]);
+        if (high < 0 || low < 0) {
+            return {};
+        }
+        out[i] = static_cast<std::uint8_t>((high << 4) | low);
+    }
+    return out;
+}
+
+std::vector<std::uint8_t> Base64Bytes(const std::string& text) {
+    auto value = [](char ch) -> int {
+        if (ch >= 'A' && ch <= 'Z') return ch - 'A';
+        if (ch >= 'a' && ch <= 'z') return ch - 'a' + 26;
+        if (ch >= '0' && ch <= '9') return ch - '0' + 52;
+        if (ch == '+') return 62;
+        if (ch == '/') return 63;
+        return -1;
+    };
+    std::vector<int> digits;
+    for (char ch : text) {
+        if (ch == '=' || ch == '\r' || ch == '\n' || ch == ' ' || ch == '\t') {
+            continue;
+        }
+        const int digit = value(ch);
+        if (digit < 0) {
+            return {};
+        }
+        digits.push_back(digit);
+    }
+    if (digits.size() % 4 == 1) {
+        return {};
+    }
+    std::vector<std::uint8_t> out;
+    out.reserve(digits.size() * 3 / 4);
+    for (std::size_t i = 0; i + 3 < digits.size(); i += 4) {
+        out.push_back(static_cast<std::uint8_t>((digits[i] << 2) | (digits[i + 1] >> 4)));
+        out.push_back(static_cast<std::uint8_t>((digits[i + 1] << 4) | (digits[i + 2] >> 2)));
+        out.push_back(static_cast<std::uint8_t>((digits[i + 2] << 6) | digits[i + 3]));
+    }
+    const std::size_t left = digits.size() % 4;
+    if (left == 2) {
+        out.push_back(static_cast<std::uint8_t>((digits[digits.size() - 2] << 2) |
+                                                (digits.back() >> 4)));
+    } else if (left == 3) {
+        const std::size_t at = digits.size() - 3;
+        out.push_back(static_cast<std::uint8_t>((digits[at] << 2) | (digits[at + 1] >> 4)));
+        out.push_back(static_cast<std::uint8_t>((digits[at + 1] << 4) | (digits[at + 2] >> 2)));
+    }
+    return out;
+}
+
+bool Sha256File(const std::filesystem::path& path, std::array<std::uint8_t, 32>& digest) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) {
+        return false;
+    }
+    BCRYPT_ALG_HANDLE algorithm = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    DWORD object_size = 0;
+    DWORD produced = 0;
+    bool ok = false;
+    if (BCryptOpenAlgorithmProvider(&algorithm, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0 &&
+        BCryptGetProperty(algorithm, BCRYPT_OBJECT_LENGTH,
+                          reinterpret_cast<PUCHAR>(&object_size), sizeof(object_size),
+                          &produced, 0) == 0) {
+        std::vector<std::uint8_t> object(object_size);
+        if (BCryptCreateHash(algorithm, &hash, object.data(), object_size, nullptr, 0, 0) == 0) {
+            std::vector<char> buffer(1024 * 1024);
+            while (file) {
+                file.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+                const std::streamsize got = file.gcount();
+                if (got > 0 &&
+                    BCryptHashData(hash, reinterpret_cast<PUCHAR>(buffer.data()),
+                                   static_cast<ULONG>(got), 0) != 0) {
+                    break;
+                }
+            }
+            if (BCryptFinishHash(hash, digest.data(), static_cast<ULONG>(digest.size()), 0) == 0) {
+                ok = true;
+            }
+            BCryptDestroyHash(hash);
+        }
+        BCryptCloseAlgorithmProvider(algorithm, 0);
+    }
+    return ok;
+}
+
+bool VerifyRsaSignature(const std::vector<std::uint8_t>& data,
+                        const std::vector<std::uint8_t>& signature) {
+    const std::vector<std::uint8_t> modulus =
+        HexBytes(brp::next::kReleaseModulusHex);
+    const std::vector<std::uint8_t> exponent =
+        HexBytes(brp::next::kReleaseExponentHex);
+    if (modulus.empty() || exponent.empty()) {
+        return false;
+    }
+    BCRYPT_ALG_HANDLE rsa = nullptr;
+    BCRYPT_ALG_HANDLE sha = nullptr;
+    BCRYPT_KEY_HANDLE key = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    bool ok = false;
+    if (BCryptOpenAlgorithmProvider(&rsa, BCRYPT_RSA_ALGORITHM, nullptr, 0) == 0 &&
+        BCryptOpenAlgorithmProvider(&sha, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0) {
+        BCRYPT_RSAKEY_BLOB header{};
+        header.Magic = BCRYPT_RSAPUBLIC_MAGIC;
+        header.BitLength = static_cast<ULONG>(modulus.size() * 8);
+        header.cbPublicExp = static_cast<ULONG>(exponent.size());
+        header.cbModulus = static_cast<ULONG>(modulus.size());
+        std::vector<std::uint8_t> blob(sizeof(header) + exponent.size() + modulus.size());
+        std::memcpy(blob.data(), &header, sizeof(header));
+        std::memcpy(blob.data() + sizeof(header), exponent.data(), exponent.size());
+        std::memcpy(blob.data() + sizeof(header) + exponent.size(), modulus.data(),
+                    modulus.size());
+        if (BCryptImportKeyPair(rsa, nullptr, BCRYPT_RSAPUBLIC_BLOB, &key, blob.data(),
+                                static_cast<ULONG>(blob.size()), 0) == 0) {
+            DWORD object_size = 0;
+            DWORD produced = 0;
+            if (BCryptGetProperty(sha, BCRYPT_OBJECT_LENGTH,
+                                  reinterpret_cast<PUCHAR>(&object_size), sizeof(object_size),
+                                  &produced, 0) == 0) {
+                std::vector<std::uint8_t> object(object_size);
+                if (BCryptCreateHash(sha, &hash, object.data(), object_size, nullptr, 0, 0) == 0) {
+                    std::array<std::uint8_t, 32> digest{};
+                    if (BCryptHashData(hash, const_cast<PUCHAR>(data.data()),
+                                       static_cast<ULONG>(data.size()), 0) == 0 &&
+                        BCryptFinishHash(hash, digest.data(),
+                                         static_cast<ULONG>(digest.size()), 0) == 0) {
+                        BCRYPT_PKCS1_PADDING_INFO padding{};
+                        padding.pszAlgId = BCRYPT_SHA256_ALGORITHM;
+                        ok = BCryptVerifySignature(
+                                 key, &padding, digest.data(),
+                                 static_cast<ULONG>(digest.size()),
+                                 const_cast<PUCHAR>(signature.data()),
+                                 static_cast<ULONG>(signature.size()),
+                                 BCRYPT_PAD_PKCS1) == 0;
+                    }
+                    BCryptDestroyHash(hash);
+                }
+            }
+            BCryptDestroyKey(key);
+        }
+    }
+    if (sha) {
+        BCryptCloseAlgorithmProvider(sha, 0);
+    }
+    if (rsa) {
+        BCryptCloseAlgorithmProvider(rsa, 0);
+    }
+    return ok;
+}
+
+bool EqualsIgnoreCase(const std::string& a, const std::string& b) {
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool VerifyDownloadedSetup(const std::filesystem::path& setup,
+                           const std::filesystem::path& signature_file,
+                           const std::string& expected_version,
+                           std::string& error) {
+    std::ifstream in(signature_file);
+    if (!in) {
+        error = "The update signature file is missing.";
+        return false;
+    }
+    std::string version;
+    std::string expected_hash;
+    std::string signature_text;
+    std::string line;
+    while (std::getline(in, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) {
+            line.pop_back();
+        }
+        if (line.rfind("version=", 0) == 0) {
+            version = line.substr(8);
+        } else if (line.rfind("sha256=", 0) == 0) {
+            expected_hash = line.substr(7);
+        } else if (line.rfind("signature=", 0) == 0) {
+            signature_text = line.substr(10);
+        }
+    }
+    if (version.empty() || expected_hash.empty() || signature_text.empty()) {
+        error = "The update signature file is incomplete.";
+        return false;
+    }
+    if (version != expected_version) {
+        error = "The update signature is for a different version.";
+        return false;
+    }
+    std::array<std::uint8_t, 32> digest{};
+    if (!Sha256File(setup, digest)) {
+        error = "The downloaded setup cannot be hashed.";
+        return false;
+    }
+    std::string actual_hash;
+    static const char* kDigits = "0123456789abcdef";
+    for (std::uint8_t byte : digest) {
+        actual_hash.push_back(kDigits[byte >> 4]);
+        actual_hash.push_back(kDigits[byte & 0x0F]);
+    }
+    if (!EqualsIgnoreCase(actual_hash, expected_hash)) {
+        error = "The downloaded setup hash does not match its signed metadata.";
+        return false;
+    }
+    const std::string signed_text = version + "\n" + expected_hash;
+    const std::vector<std::uint8_t> signature = Base64Bytes(signature_text);
+    if (signature.empty() ||
+        !VerifyRsaSignature(std::vector<std::uint8_t>(signed_text.begin(), signed_text.end()),
+                            signature)) {
+        error = "The downloaded setup signature is invalid.";
+        return false;
+    }
+    std::ifstream file(setup, std::ios::binary | std::ios::ate);
+    if (!file) {
+        error = "The downloaded setup cannot be read.";
+        return false;
+    }
+    const std::streamoff size = file.tellg();
+    if (size < 24) {
+        error = "The downloaded setup is truncated.";
+        return false;
+    }
+    file.seekg(size - 24);
+    char magic[8] = {};
+    std::uint64_t offset = 0;
+    std::uint64_t length = 0;
+    file.read(magic, sizeof(magic));
+    file.read(reinterpret_cast<char*>(&offset), sizeof(offset));
+    file.read(reinterpret_cast<char*>(&length), sizeof(length));
+    constexpr char kMagic[8] = {'V', 'Y', 'L', 'S', 'E', 'T', '0', '1'};
+    if (std::memcmp(magic, kMagic, sizeof(kMagic)) != 0 || length == 0 ||
+        offset < 24 || offset + length > static_cast<std::uint64_t>(size)) {
+        error = "The downloaded file is not a Veyla setup package.";
+        return false;
+    }
+    return true;
+}
 
 // --- tiny JSON reader (objects, arrays, strings, numbers, bool, null) --------
 
@@ -719,6 +986,8 @@ void UpdateService::Check(const std::string& repo, bool include_prerelease,
         status_.phase = UpdatePhase::Checking;
         asset_url_.clear();
         asset_size_ = 0;
+        asset_signature_url_.clear();
+        asset_signature_size_ = 0;
     }
     worker_ = std::thread([this, repo, include_prerelease, current_version]() {
         RunCheck(repo, include_prerelease, current_version);
@@ -741,8 +1010,21 @@ void UpdateService::RunCheck(std::string repo, bool include_prerelease,
         fail("Repository must look like owner/name");
         return;
     }
+#ifdef BRP_UPDATE_TEST_API_BASE
+    std::wstring api_base = Widen(BRP_UPDATE_TEST_API_BASE);
+    while (!api_base.empty() && api_base.back() == L'/') {
+        api_base.pop_back();
+    }
+    if (api_base.rfind(L"http://127.0.0.1:", 0) != 0 &&
+        api_base.rfind(L"http://localhost:", 0) != 0) {
+        fail("The update test endpoint must be a loopback HTTP URL");
+        return;
+    }
+#else
+    const std::wstring api_base = L"https://api.github.com";
+#endif
     const std::wstring url =
-        L"https://api.github.com/repos/" + Widen(repo) + L"/releases?per_page=30";
+        api_base + L"/repos/" + Widen(repo) + L"/releases?per_page=30";
     const std::wstring headers =
         L"Accept: application/vnd.github+json\r\n"
         L"X-GitHub-Api-Version: 2022-11-28\r\n";
@@ -808,43 +1090,74 @@ void UpdateService::RunCheck(std::string repo, bool include_prerelease,
         version.erase(version.begin());
     }
     std::string asset_url;
-    std::string asset_name;
     long long asset_size = 0;
+    std::string signature_url;
+    long long signature_size = 0;
+
+    auto lower_ascii = [](std::string text) {
+        std::transform(text.begin(), text.end(), text.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return text;
+    };
+    const std::string setup_asset_name = "Veyla-" + version + "-setup.exe";
+    const std::string expected_setup = lower_ascii(setup_asset_name);
+    const std::string expected_signature = expected_setup + ".sig";
+
     const Json* assets = best->Get("assets");
     if (assets && assets->type == Json::Type::Array) {
-        const Json* fallback = nullptr;
+        const Json* setup_fallback = nullptr;
+        const Json* signature_fallback = nullptr;
         for (const Json& asset : assets->items) {
             const std::string name = asset.String("name");
             const std::string url = asset.String("browser_download_url");
             if (url.empty()) {
                 continue;
             }
-            std::string lower = name;
-            std::transform(lower.begin(), lower.end(), lower.begin(),
-                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            const bool exe = lower.size() > 4 &&
-                             lower.compare(lower.size() - 4, 4, ".exe") == 0;
-            if (!exe) {
-                continue;
-            }
-            if (lower.find("update") != std::string::npos) {
+            const std::string lower = lower_ascii(name);
+            if (lower == expected_setup) {
                 asset_url = url;
-                asset_name = name;
                 asset_size = asset.Integer("size");
-                break;
-            }
-            if (!fallback) {
-                fallback = &asset;
+            } else if (lower == expected_signature) {
+                signature_url = url;
+                signature_size = asset.Integer("size");
+            } else if (lower.size() > 14 &&
+                       lower.compare(lower.size() - 14, 14, "-setup.exe.sig") == 0) {
+                if (!signature_fallback) {
+                    signature_fallback = &asset;
+                }
+            } else if (lower.size() > 4 &&
+                       lower.compare(lower.size() - 4, 4, ".exe") == 0 &&
+                       lower.find("-setup.exe") != std::string::npos) {
+                if (!setup_fallback) {
+                    setup_fallback = &asset;
+                }
             }
         }
-        if (asset_url.empty() && fallback) {
-            asset_url = fallback->String("browser_download_url");
-            asset_name = fallback->String("name");
-            asset_size = fallback->Integer("size");
+        if (asset_url.empty() && setup_fallback) {
+            asset_url = setup_fallback->String("browser_download_url");
+            const std::string setup_name = setup_fallback->String("name");
+            asset_size = setup_fallback->Integer("size");
+            const std::string fallback_signature = lower_ascii(setup_name) + ".sig";
+            for (const Json& asset : assets->items) {
+                if (lower_ascii(asset.String("name")) == fallback_signature) {
+                    signature_url = asset.String("browser_download_url");
+                    signature_size = asset.Integer("size");
+                    break;
+                }
+            }
+        }
+        if (signature_url.empty() && signature_fallback) {
+            signature_url = signature_fallback->String("browser_download_url");
+            signature_size = signature_fallback->Integer("size");
         }
     }
     if (asset_url.empty()) {
-        fail("Release " + tag + " has no update .exe asset");
+        fail("Release " + tag + " has no " + setup_asset_name + " asset");
+        return;
+    }
+    if (signature_url.empty()) {
+        fail("Release " + tag + " has no " + setup_asset_name +
+             ".sig signature asset");
         return;
     }
 
@@ -857,7 +1170,9 @@ void UpdateService::RunCheck(std::string repo, bool include_prerelease,
     status_.progress = 0.0;
     asset_url_ = asset_url;
     asset_size_ = asset_size;
-    (void)asset_name;
+    asset_signature_url_ = signature_url;
+    asset_signature_size_ = signature_size;
+
 }
 
 void UpdateService::Download() {
@@ -867,29 +1182,39 @@ void UpdateService::Download() {
     stop_.store(false);
     JoinWorker();
     std::string url;
+    std::string signature_url;
     std::string version;
     long long expected = 0;
+    long long signature_size = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (status_.phase != UpdatePhase::Available || asset_url_.empty()) {
+        if (status_.phase != UpdatePhase::Available || asset_url_.empty() ||
+            asset_signature_url_.empty()) {
+            if (status_.phase == UpdatePhase::Available) {
+                status_.phase = UpdatePhase::Error;
+                status_.error = "The release is missing its signed setup metadata.";
+            }
             busy_.store(false);
             return;
         }
         url = asset_url_;
+        signature_url = asset_signature_url_;
         version = status_.version;
         expected = asset_size_;
+        signature_size = asset_signature_size_;
         status_.phase = UpdatePhase::Downloading;
         status_.progress = 0.0;
         status_.error.clear();
     }
-    worker_ = std::thread([this, url, version, expected]() {
-        RunDownload(url, version, expected);
+    worker_ = std::thread([this, url, signature_url, version, expected, signature_size]() {
+        RunDownload(url, signature_url, version, expected, signature_size);
         busy_.store(false);
     });
 }
 
-void UpdateService::RunDownload(const std::string& url, const std::string& version,
-                                long long expected) {
+void UpdateService::RunDownload(const std::string& url, const std::string& signature_url,
+                                const std::string& version, long long expected,
+                                long long signature_size) {
     auto fail = [this](const std::string& message) {
         std::lock_guard<std::mutex> lock(mutex_);
         status_.phase = UpdatePhase::Error;
@@ -904,63 +1229,102 @@ void UpdateService::RunDownload(const std::string& url, const std::string& versi
             ch = '_';
         }
     }
-    const std::filesystem::path target =
-        dir / ("Veyla-" + safe + "-update.exe");
+    const std::filesystem::path target = dir / ("Veyla-" + safe + "-setup.exe");
+    const std::filesystem::path signature_target = dir / ("Veyla-" + safe + "-setup.exe.sig");
 
-    // A previous session may already have the exact asset; reuse it.
     std::error_code ec;
-    if (std::filesystem::exists(target, ec) && expected > 0 &&
-        static_cast<long long>(std::filesystem::file_size(target, ec)) == expected) {
-        std::lock_guard<std::mutex> lock(mutex_);
-        status_.phase = UpdatePhase::Ready;
-        status_.asset_path = target.string();
-        status_.progress = 1.0;
-        return;
+    bool setup_cached =
+        std::filesystem::exists(target, ec) && expected > 0 &&
+        static_cast<long long>(std::filesystem::file_size(target, ec)) == expected;
+    bool signature_cached =
+        std::filesystem::exists(signature_target, ec) && signature_size > 0 &&
+        static_cast<long long>(std::filesystem::file_size(signature_target, ec)) == signature_size;
+    if (setup_cached && signature_cached) {
+        // A same-sized signature can still belong to an older build of the
+        // same version. Never trust the cache by size alone.
+        std::string cache_error;
+        if (VerifyDownloadedSetup(target, signature_target, version, cache_error)) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            status_.phase = UpdatePhase::Ready;
+            status_.asset_path = target.string();
+            asset_signature_path_ = signature_target.string();
+            status_.progress = 1.0;
+            return;
+        }
+        std::filesystem::remove(target, ec);
+        std::filesystem::remove(signature_target, ec);
+        setup_cached = false;
+        signature_cached = false;
     }
 
-    std::ofstream file(target, std::ios::binary | std::ios::trunc);
-    if (!file) {
-        fail("Cannot write to the temp folder");
+    auto download = [&](const std::string& source, const std::filesystem::path& destination,
+                        long long size, double base, double span) -> bool {
+        std::ofstream file(destination, std::ios::binary | std::ios::trunc);
+        if (!file) {
+            fail("Cannot write to the temp folder");
+            return false;
+        }
+        long long written = 0;
+        std::string error;
+        const bool ok = HttpGet(
+            Widen(source),
+            L"Accept: application/octet-stream\r\n",
+            [&](const char* data, std::size_t bytes) {
+                file.write(data, static_cast<std::streamsize>(bytes));
+                if (!file) {
+                    return false;
+                }
+                written += static_cast<long long>(bytes);
+                if (size > 0) {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    status_.progress =
+                        std::clamp(base + span * static_cast<double>(written) / size, 0.0, 1.0);
+                }
+                return true;
+            },
+            error, &stop_);
+        file.close();
+        if (!ok) {
+            std::filesystem::remove(destination, ec);
+            fail(error.empty() ? "Download failed" : error);
+            return false;
+        }
+        if (size > 0 && written < size) {
+            std::filesystem::remove(destination, ec);
+            fail("Download truncated");
+            return false;
+        }
+        return true;
+    };
+
+    if (!setup_cached &&
+        !download(url, target, expected, 0.02, 0.88)) {
         return;
     }
-    long long written = 0;
-    std::string error;
-    const bool ok = HttpGet(
-        Widen(url),
-        L"Accept: application/octet-stream\r\n",
-        [&](const char* data, std::size_t size) {
-            file.write(data, static_cast<std::streamsize>(size));
-            if (!file) {
-                return false;
-            }
-            written += static_cast<long long>(size);
-            if (expected > 0) {
-                std::lock_guard<std::mutex> lock(mutex_);
-                status_.progress =
-                    std::clamp(static_cast<double>(written) / expected, 0.0, 1.0);
-            }
-            return true;
-        },
-        error, &stop_);
-    file.close();
-    if (!ok) {
+    if (!signature_cached &&
+        !download(signature_url, signature_target, signature_size, 0.92, 0.07)) {
         std::filesystem::remove(target, ec);
-        fail(error.empty() ? "Download failed" : error);
         return;
     }
-    if (expected > 0 && written < expected) {
-        std::filesystem::remove(target, ec);
-        fail("Download truncated");
+    if (!std::filesystem::exists(target, ec)) {
+        fail("The update setup was not downloaded.");
         return;
     }
-    if (written < 200 * 1024) {
+    if (!std::filesystem::exists(signature_target, ec)) {
+        fail("The update signature was not downloaded.");
+        return;
+    }
+    std::string verification_error;
+    if (!VerifyDownloadedSetup(target, signature_target, version, verification_error)) {
         std::filesystem::remove(target, ec);
-        fail("Downloaded file is too small to be the updater");
+        std::filesystem::remove(signature_target, ec);
+        fail(verification_error);
         return;
     }
     std::lock_guard<std::mutex> lock(mutex_);
     status_.phase = UpdatePhase::Ready;
     status_.asset_path = target.string();
+    asset_signature_path_ = signature_target.string();
     status_.progress = 1.0;
 }
 
@@ -974,6 +1338,20 @@ bool UpdateService::Install(const std::filesystem::path& app_dir, unsigned long 
             return false;
         }
         asset = status_.asset_path;
+    }
+    std::string version;
+    std::string signature;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        version = status_.version;
+        signature = asset_signature_path_;
+    }
+    if (signature.empty()) {
+        error = "The update signature is missing.";
+        return false;
+    }
+    if (!VerifyDownloadedSetup(asset, signature, version, error)) {
+        return false;
     }
     // The updater keeps a log in %TEMP%; write the hand-off there too so a
     // failed self-update can be explained without guessing.
@@ -996,9 +1374,9 @@ bool UpdateService::Install(const std::filesystem::path& app_dir, unsigned long 
             log << "engine: install requested, asset=" << asset_narrow << "\n";
         }
     }
-    std::wstring command = L"\"" + Widen(asset) + L"\" --auto --dir=\"" +
+    std::wstring command = L"\"" + Widen(asset) + L"\" --mode=update --dir=\"" +
                            app_dir.wstring() + L"\" --wait-pid=" +
-                           std::to_wstring(pid);
+                           std::to_wstring(pid) + L" --version=\"" + Widen(version) + L"\"";
     std::vector<wchar_t> mutable_command(command.begin(), command.end());
     mutable_command.push_back(L'\0');
     STARTUPINFOW startup{};
@@ -1014,6 +1392,13 @@ bool UpdateService::Install(const std::filesystem::path& app_dir, unsigned long 
     ::CloseHandle(process.hThread);
     ::CloseHandle(process.hProcess);
     return true;
+}
+
+bool VerifySignedUpdatePackage(const std::filesystem::path& setup,
+                               const std::filesystem::path& signature,
+                               const std::string& version,
+                               std::string& error) {
+    return VerifyDownloadedSetup(setup, signature, version, error);
 }
 
 // Kept here so the bridge can expose a stable string even if the enum grows.

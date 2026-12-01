@@ -6,7 +6,7 @@
 
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
     div, prelude::*, px, rgba, rgb, AnyElement, Context, FocusHandle, Focusable, FontWeight,
@@ -49,6 +49,8 @@ pub struct OverlayView {
     pub(crate) focus: FocusHandle,
     last_rev: u64,
     last_devices_rev: u64,
+    scroll: crate::smooth::SmoothScroll,
+    smooth_tick: bool,
 }
 
 impl OverlayView {
@@ -83,6 +85,8 @@ impl OverlayView {
             focus,
             last_rev: 0,
             last_devices_rev: devices_rev,
+            scroll: crate::smooth::SmoothScroll::new(),
+            smooth_tick: false,
         };
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
@@ -181,10 +185,10 @@ impl OverlayView {
             .w(px(26.0))
             .h(px(26.0))
             .rounded(px(6.0))
-            .bg(rgba(0xFFFFFF0F))
-            .text_color(rgb(theme::TEXT_DIM))
+            .bg(theme::hover_bg())
+            .text_color(rgb(theme::dim_u32()))
             .cursor_pointer()
-            .hover(|s| s.bg(rgba(0xFFFFFF1F)))
+            .hover(|s| s.bg(theme::pressed_bg()))
             .on_click(
                 cx.listener(
                     move |this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
@@ -202,10 +206,10 @@ impl OverlayView {
             .w(px(26.0))
             .h(px(26.0))
             .rounded(px(6.0))
-            .bg(rgba(0xFFFFFF0F))
-            .text_color(rgb(theme::TEXT_DIM))
+            .bg(theme::hover_bg())
+            .text_color(rgb(theme::dim_u32()))
             .cursor_pointer()
-            .hover(|s| s.bg(rgba(0xFFFFFF1F)))
+            .hover(|s| s.bg(theme::pressed_bg()))
             .on_click(
                 cx.listener(
                     move |this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
@@ -221,9 +225,9 @@ impl OverlayView {
             .gap(px(2.0))
             .p(px(3.0))
             .rounded(px(9.0))
-            .bg(rgba(0x00000040))
+            .bg(theme::field())
             .border_1()
-            .border_color(rgba(0xFFFFFF10))
+            .border_color(theme::border())
             .child(minus)
             .child(
                 div()
@@ -306,13 +310,13 @@ impl OverlayView {
             .bg(if editing {
                 theme::accent_rgba(0x26)
             } else {
-                rgba(0x00000040)
+                theme::field()
             })
             .border_1()
             .border_color(if editing {
                 theme::accent_rgba(0xCC)
             } else {
-                rgba(0xFFFFFF10)
+                theme::border()
             })
             .font_family(theme::MONO_FONT)
             .text_size(theme::mono())
@@ -374,9 +378,9 @@ impl OverlayView {
             .gap(px(6.0))
             .p(px(12.0))
             .rounded(px(10.0))
-            .bg(rgba(0xF8717112))
+            .bg(theme::status_bg(theme::Role::Error, 0x12))
             .border_1()
-            .border_color(rgba(0xF8717140))
+            .border_color(theme::status_bg(theme::Role::Error, 0x40))
             .child(
                 div()
                     .flex()
@@ -386,7 +390,7 @@ impl OverlayView {
                         div()
                             .text_size(theme::tiny())
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme::RED))
+                            .text_color(rgb(theme::error_u32()))
                             .child("USE AT YOUR OWN RISK"),
                     )
                     .child(div().flex_1())
@@ -428,7 +432,7 @@ impl OverlayView {
             .bg(if selected {
                 theme::accent_rgba(0xFF)
             } else {
-                rgba(0xFFFFFF0A)
+                theme::ink_rgba(0x0A)
             })
             .text_size(theme::tiny())
             .font_weight(if selected {
@@ -436,9 +440,9 @@ impl OverlayView {
             } else {
                 FontWeight::MEDIUM
             })
-            .text_color(if selected { rgb(0xFFFFFF) } else { theme::dim() })
+            .text_color(if selected { theme::accent_fg() } else { theme::dim() })
             .cursor_pointer()
-            .hover(|s| s.bg(rgba(0xFFFFFF18)))
+            .hover(|s| s.bg(theme::pressed_bg()))
             .on_click(
                 cx.listener(
                     move |this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
@@ -838,7 +842,7 @@ impl OverlayView {
                     rows.push(widgets::row(
                         "Saved profiles",
                         "None yet",
-                        widgets::chip("Empty", theme::TEXT_MUTED),
+                        widgets::chip("Empty", theme::muted_u32()),
                     ));
                 }
                 for profile in &self.profiles {
@@ -930,6 +934,50 @@ impl OverlayView {
         card.into_any_element()
     }
 
+    fn begin_scroll(&mut self, cx: &mut Context<Self>) {
+        let (seq, _) = self.scroll.begin();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(8))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.scroll.finish(seq, Instant::now()) {
+                    this.ensure_smooth_tick(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn ensure_smooth_tick(&mut self, cx: &mut Context<Self>) {
+        if self.smooth_tick {
+            return;
+        }
+        self.smooth_tick = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let mut active = false;
+                let updated = this.update(cx, |this, cx| {
+                    active = this.scroll.tick(Instant::now());
+                    if active {
+                        cx.notify();
+                    } else {
+                        this.smooth_tick = false;
+                    }
+                });
+                if updated.is_err() || !active {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn close(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.engine.send("overlay_close");
         window.remove_window();
@@ -990,7 +1038,7 @@ impl Render for OverlayView {
             .rounded(px(16.0))
             .border_1()
             .border_color(theme::accent_rgba(0x3D))
-            .bg(rgba(0x0B0B14F7))
+            .bg(theme::dialog())
             .font_family(theme::UI_FONT)
             .text_size(theme::body())
             .text_color(theme::text())
@@ -1073,14 +1121,14 @@ impl Render for OverlayView {
                                             .child("Control center"),
                                     )
                                     .child(widgets::dot(if armed {
-                                        theme::AMBER
+                                        theme::warning_u32()
                                     } else if live {
-                                        theme::GREEN
+                                        theme::success_u32()
                                     } else {
-                                        theme::TEXT_MUTED
+                                        theme::muted_u32()
                                     }))
                                     .when(armed, |el| {
-                                        el.child(widgets::chip("DISCONNECT ARMED", theme::AMBER))
+                                        el.child(widgets::chip("DISCONNECT ARMED", theme::warning_u32()))
                                     }),
                             )
                             .child(
@@ -1114,9 +1162,20 @@ impl Render for OverlayView {
                             .flex_1()
                             .min_h(px(0.0))
                             .overflow_y_scroll()
+                            .track_scroll(self.scroll.handle())
+                            .on_scroll_wheel(cx.listener(
+                                |this, _: &gpui::ScrollWheelEvent, _window, cx| {
+                                    this.begin_scroll(cx);
+                                },
+                            ))
                             .px(px(12.0))
                             .py(px(10.0))
-                            .child(page),
+                            .child(
+                                div()
+                                    .relative()
+                                    .top(self.scroll.visual())
+                                    .child(page),
+                            ),
                     )
                     .child(
                         div()
@@ -1126,7 +1185,7 @@ impl Render for OverlayView {
                             .px(px(14.0))
                             .py(px(12.0))
                             .border_t_1()
-                            .border_color(rgba(0xFFFFFF0D))
+                            .border_color(theme::border_soft())
                             .child(Self::footer_button(
                                 "Leave stream",
                                 widgets::Tone::Ghost,

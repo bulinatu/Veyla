@@ -1,84 +1,90 @@
-# Dependency manifest
+# Dependency manifest - Veyla 3.0.0-beta20 RC
 
-**Status: HOLD.** This records the Windows Release prerequisites. A clean-clone
-Release configuration, engine build, and direct-Cargo UI build passed at commit
-`3efc438b55e864f47b9d58784fdcaa1d74ec01f2`; packaging and publication have not
-occurred. No dependency is silently fetched from a developer machine.
+Status: **technical RC dependency audit complete**. The package can be built,
+installed and started from the folder; distribution still requires the AGPL
+source offer described below. No dependency is fetched at runtime from a
+developer path, a build tree or `PATH`.
 
-| Dependency | Version | Source / pin | SHA256 | Expected location | License / redistribution | Provisioning | If unavailable |
-|---|---|---|---|---|---|---|---|
-| chiaki-ng | upstream `43728af2e639fecb8a7af1cd68c29820a40de973` + cumulative Veyla patch | `https://github.com/chiaki-ng/chiaki-ng.git`; `patches/chiaki-ng-veyla-beta20.patch` | patch `9692CC1CA541BCAA2A5CBF3A2278C91DD1ADCD611F7ABB8DCB2DB70818EFF634` | `vendor/chiaki-ng` submodule | AGPL-3.0-only-OpenSSL | submodule + CMake patch | configure/build fails |
-| chiaki-ng build submodules | nanopb 0.4.9.2 `160d4f09e5fabb2b66aa2dea32d4f38ace2c4b3f`; jerasure `505ccb4bc69eee8d7ea40a6089a056b99671134f`; gf-complete `fa54a4670a5705c84abf6c24b92b0cd479625478` | nested gitlinks in `https://github.com/chiaki-ng/chiaki-ng.git` | commit pins | `vendor/chiaki-ng/third-party/{nanopb,jerasure,gf-complete}` | nanopb zlib; jerasure/gf-complete BSD-style | `git -C vendor/chiaki-ng submodule update --init --depth 1 ...` | configure/build fails |
-| mbedTLS | 2.28.10; annotated tag object `f2f9399769ac5dafb75d9da7f6895b7b0da50efd` (`v2.28.10`), peeled commit `2fc8413bfcb51354c8e679141b17b3f1a5942561` | `https://github.com/Mbed-TLS/mbedtls.git` via FetchContent | CMake `GIT_TAG` pins the tag object; resolved commit is `2fc8413...` | build `_deps` | Apache-2.0 | CMake FetchContent | configure/build fails |
-| FFmpeg shared SDK | 9.1, `ffmpeg-9.1-full_build-shared.zip`, 104,990,867 bytes; avcodec 63.24.100, avutil 61.19.100 | `https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-full_build-shared.zip` (GitHub release asset digest; winget `Gyan.FFmpeg.Shared` 9.1) | `D010A19B78D5EAE62DCA8D4C7F195ACD56DAE8ED6FB85F72821EDD9437DA2898` | `third_party/ffmpeg/{include,lib,bin}`, override with `FFMPEG_ROOT` | **GPLv3** (Gyan full build); redistribution requires compliance review | user-supplied SDK, SHA256-verified; CMake validates headers/libs/DLLs | configure fails with a precise missing-file error |
-| NVIDIA NGX/DLSS SDK headers | DLSS SDK 310.9.16, NGX API 1.5.0 (`NVSDK_NGX_VERSION_API_MACRO 0x15`), copyright 2018-2025 | `https://github.com/NVIDIA/DLSS` tag `v310.9.16`, commit `9981c6350dc58c0ce21f024fd65e31e851c31689`; file hashes in `docs/build-reproducibility.md` | six pinned header hashes; license `D4216E39EBEF5F9B50A6712EBB37BEEB5379862A67733A9999C651F21592AAF0` | external `NGX_SDK_INC`; legacy `third_party/nvidia-ngx/include` while tracked | **NVIDIA RTX SDKs License** (v. 2024-03-14), proprietary; object-code distribution only | user-supplied/pinned NVIDIA SDK; CMake checks header presence | configure fails with a clear message; DLSS code remains compiled in |
-| NVIDIA Optical Flow headers | 2018-2024 | tracked in repo | per-file hashes not recorded | `third_party/nvidia-of` | MIT | tracked | NVOF compile path unavailable |
-| AMD FidelityFX headers | upscaler 4.1.2, frame generation 4.0.2 | tracked in repo | per-file hashes not recorded | `third_party/amd-fsr/{api,upscalers,framegeneration}/include` | MIT | tracked | FSR compile path unavailable |
-| Agility SDK | D3D12 header + `D3D12Core.dll` | tracked in repo; Microsoft DirectX SDK | binary hash not recorded | `third_party/agility-sdk/include`, `x64` | Microsoft MIT header; D3D12Core under Microsoft redistribution terms | tracked / package runtime | D3D12 feature path unavailable |
-| NVIDIA DLSS runtime | user-supplied `nvngx_dlss.dll` | NVIDIA driver/runtime | not pinned | `third_party/nvidia-ngx/runtime` | NVIDIA proprietary | user-supplied | DLSS feature unavailable; build unaffected |
-| NVIDIA VFX runtime | user-supplied | NVIDIA VFX SDK | not pinned | `third_party/nvidia-vfx/runtime` | NVIDIA proprietary (licenses in tree) | user-supplied | VFX feature unavailable; build unaffected |
-| NeuralScreen runtime | user-supplied | NeuralScreen package | not pinned | `third_party/neuralscreen/native` | proprietary/unknown | user-supplied | NR/FG runtime unavailable; build unaffected |
-| AMD FSR signed binaries | user-supplied | AMD FidelityFX SDK | not pinned | `third_party/amd-fsr/signedbin` | AMD terms | user-supplied | AMD FSR feature unavailable; build unaffected |
-| MSVC / Windows SDK | VS 2022, Windows 10/11 SDK | Microsoft | n/a | toolchain | Microsoft EULA | installed | build fails |
-| CMake | 3.25+ (observed 4.4.4) | cmake.org | n/a | toolchain | BSD-style | installed | build fails |
-| Rust | stable 1.90+ (observed 1.100.0) | rustup | n/a | toolchain | MIT/Apache-2.0 | installed | UI build fails |
+## What ships in the RC package
 
-## Generated Takion sources
+| Component | Version / source | Ships? | License / notice | If unavailable |
+|---|---|---|---|---|
+| `veyla.exe` | Rust/GPUI launcher, `ui/Cargo.toml` 3.0.0-beta20 | yes | project code; GPUI Apache-2.0; Rust MIT/Apache-2.0 | app cannot start |
+| `veyla-engine.exe` | C++20 engine, CMake target `veyla-engine` | yes | project code; contains chiaki-ng AGPL-3.0-only-OpenSSL | app cannot stream |
+| `veyla-ai-worker.exe` | disposable per-session AI worker | yes | project code | in-process fallback remains |
+| `veyla-setup.exe` | GPUI unified installer from `installer/`; copied into the install folder | installed | project code; RSA-signed payload manifest and setup hash | app runs; updates/repair/uninstall unavailable until the latest setup is downloaded |
+| FFmpeg DLLs | BtbN FFmpeg 9.1 LGPL shared, `n9.1-7-gb19b76de55` | yes (5 DLLs) | **LGPLv3**; `licenses/FFmpeg-LGPLv3.txt`, `licenses/FFmpeg-SOURCE.txt` | engine cannot decode; configure/package fails |
+| `nvngx_dlss.dll` | NVIDIA DLSS 3.10.9.16 feature runtime, signed | yes | NVIDIA RTX SDKs License, object code; `licenses/NVIDIA-DLSS-NOTICE.txt` | DLSS SR unavailable, regular upscalers remain |
+| AMD FidelityFX loader/upscaler/framegeneration | FSR SDK 2.4, signed | yes | AMD license permits binary redistribution with notice; `licenses/AMD-FSR-LICENSE.md` | FSR unavailable; DLSS/other path remains |
+| `D3D12\D3D12Core.dll` | Microsoft Agility SDK 1.620 | yes | Microsoft Agility SDK terms; `licenses/MICROSOFT-D3D12-NOTICE.txt` | DX12/FSR 4 path unavailable |
+| MSVC runtime | `vcruntime140*`, `msvcp140*`, `concrt140` from the build machine | yes | Microsoft redistributable | app may fail to start |
+| Fonts | Noto Sans / Noto Sans Display | yes | SIL OFL; `licenses/FONTS-OFL.txt` | text rendering degrades |
 
-The Takion protobuf C sources are checked in at `generated/takion/` so a clean
-clone does not need `protoc` or the nanopb generator. They are generated from
-`vendor/chiaki-ng/lib/protobuf/takion.proto` at the pinned chiaki base with
-nanopb `0.4.9.3`; the exact hashes and regeneration command are in
-`generated/takion/README.md`. The generated code derives from chiaki-ng's
-AGPL-3.0-only-OpenSSL proto. The previously used gitignored `build/gen` path is
-no longer referenced by CMake.
+## Build-time dependencies (not shipped)
 
-## mbedTLS pin form
+| Dependency | Version / pin | License | Notes |
+|---|---|---|---|
+| Visual Studio 2022 + Windows SDK | C++ workload, x64 | Microsoft EULA | documented in `docs/build-reproducibility.md` |
+| CMake | 3.25+ | BSD-style | |
+| Rust | 1.90+ | MIT/Apache-2.0 | launcher and installer build |
+| Installer crates | `ring` 0.17, `zip` 0.6, `winreg` 0.56, `windows-sys` 0.61 | ISC/Apache-2.0, MIT, MIT, MIT/Apache-2.0 | embedded in `veyla-setup.exe`; notices in the package source offer |
+| mbedTLS | v2.28.10, commit `2fc8413...` | Apache-2.0 | FetchContent; static into engine |
+| chiaki-ng | upstream `43728af2e639fecb8a7af1cd68c29820a40de973` + `patches/chiaki-ng-veyla-beta20.patch` | **AGPL-3.0-only-OpenSSL** | statically linked into engine; source offer required on distribution |
+| nanopb / jerasure / gf-complete | pins in the chiaki-ng submodules | zlib / BSD-style | static |
+| NVIDIA NGX headers | DLSS SDK 310.9.16, NGX API 1.5.0 | NVIDIA RTX SDKs License | headers are not in the package and are not redistributed |
+| NVIDIA Optical Flow headers | tracked | MIT | compile-time |
+| AMD FidelityFX headers | upscaler 4.1.2, frame generation 4.0.2 | MIT | compile-time |
 
-CMake pins the annotated tag object
-`f2f9399769ac5dafb75d9da7f6895b7b0da50efd` (`v2.28.10`). FetchContent peels it
-to commit `2fc8413bfcb51354c8e679141b17b3f1a5942561`. The tag object is not a
-commit; the pinned dependency itself is unchanged.
+## Optional user-supplied runtimes (not in the RC package)
 
-## FFmpeg provisioning recommendation
+| Runtime | License / reason | How to provide | Behavior without it |
+|---|---|---|---|
+| NeuralScreen worker (`nvngx.dll`, `nvngx_dlssnr.dll`, Spout DLLs) | **PolyForm Strict 1.0.0**, noncommercial and no redistribution without permission; `nvngx_dlssnr.dll` is a signature-mismatched 310.8 build | user installs the NeuralScreen package and points `BRP_NR_DIR` at it, or uses `scripts/install-nr-runtime.ps1` in a developer tree | Neural Rendering is reported unavailable; DLSS SR and DLSS-G 2x from the NVIDIA driver remain available |
+| SM86 frame-generation proxy (`fg\winmm.dll`, `dlssg_sm86\*`) | NeuralScreen/third-party, no redistribution grant | same as above | DLSS-G stays at the driver-supported 2x; no 3x-6x |
+| NVIDIA VFX legacy runtime | NVIDIA proprietary; the app no longer consumes it | developer-only probes | no effect; it is not packaged |
+| TensorRT/RIFE weights | external; per-GPU engines | not part of 3.0 | RIFE is not used by the packaged app |
 
-Use **A: user-supplied SDK, SHA256-verified** for release and offline builds.
-It avoids redistributing a GPLv3 binary package without review. For CI, an
-optional bootstrap may download the exact versioned GitHub asset above and
-verify the recorded SHA256; never use the rolling `ffmpeg-release-full-shared`
-alias. Do not bundle the package until GPLv3 notices/source obligations are
-reviewed.
+## Licensing conclusions
 
-## NVIDIA NGX resolution
+1. **FFmpeg**: the previous Gyan `full_build` is GPLv3. It is no longer used for
+   the RC package. The packaged DLLs are the BtbN **LGPLv3 shared** build; the
+   package includes the LGPL text and the exact source/build location.
+2. **NeuralScreen**: the package must not ship the worker or its modified
+   `nvngx_dlssnr.dll`. The RC package omits them. The app keeps the capability
+   for users who install their own runtime and does not claim NR is active
+   without it.
+3. **NVIDIA DLSS SR**: `nvngx_dlss.dll` is a signed NVIDIA object-code runtime
+   included under the NVIDIA RTX SDKs License with the required notice. The
+   NGX header source is not in the package and remains a source-publication
+   issue, not a binary-package issue.
+4. **AMD FSR**: signed binaries are redistributed with the AMD notice; the
+   license permits binary distribution.
+5. **chiaki-ng**: AGPL-3.0-only-OpenSSL is statically linked into the engine.
+   The package includes the full AGPL text, a source offer and attribution.
+   Before public distribution, publish the corresponding source archive built by
+   `tools/make_source_package.ps1` (or a compliant written offer) and keep the
+   notice with the binaries.
+6. **No secrets**: no `session.json`, pairing key, PSN token, local log or
+   machine-specific path is in the package.
+7. **Windows publisher signing**: the RC setup is not Authenticode-signed
+   because no legitimate code-signing certificate is available.
+   `tools/build_installer.ps1` accepts a certificate thumbprint or PFX and
+   signs the payload executables before hashing the manifest, then signs the
+   final setup and writes the detached update signature. This condition stays
+   open until a trusted certificate and timestamp are supplied; see
+   [`31-release-signing.md`](31-release-signing.md).
 
-The DLSS implementation stays compiled in; no DLSS code is removed or made
-optional. The build dependency is resolved by treating the NGX headers as an
-external SDK:
+## Verification
 
-- CMake accepts `-DNGX_SDK_INC=<DLSS-SDK>/include`.
-- The legacy `third_party/nvidia-ngx/include` path is accepted with a warning
-  only while those headers remain tracked.
-- CMake stops with a clear error when no NGX header directory is available.
-- The pinned header set is the official `NVIDIA/DLSS` `v310.9.16` tag and
-  matches the six files currently in the working tree.
-
-This is not a compile blocker today because the headers are tracked. It is a
-**redistribution blocker**: NVIDIA's licence does not permit publishing the
-header source. A later public-source remediation must remove the tracked
-headers and update the build to require the external SDK. Removing them at
-`HEAD` does not remove them from existing Git history; a public source release
-needs either NVIDIA permission or a clean snapshot without that history.
-
-## FFmpeg pin
-
-The GitHub release asset digest matches the winget manifest and is recorded in
-this file. The package is downloaded by the developer, never silently fetched
-by CMake. `FFMPEG_ROOT` may point at an equivalent extracted copy, but the
-header/import-library/DLL names and ABI majors must match the checked layout.
-
-## Clean-clone rule
-
-A fresh checkout must fail clearly when FFmpeg or the NGX headers are absent.
-It must never inspect a global SDK, `PATH`, or an arbitrary developer
-directory. Optional NVIDIA/AMD runtime DLLs may be absent; their features must
-degrade gracefully at runtime.
+- Package built with `tools/package_release.ps1`; the script refuses GPL FFmpeg,
+  retired launchers, `nr\`, `nvidia-vfx\`, PDBe/libs/exps and missing notices.
+- Clean install and first run were exercised from a path containing spaces and
+  non-ASCII characters with isolated `%APPDATA%`.
+- The updater applies a verified manifest and restores the previous version on
+  a truncated payload.
+- The in-app update was exercised end-to-end against a loopback staging release:
+  signed setup discovery, download, verification, hand-off, install, rollback
+  on failure, and restart at the new version.
+- The local source archive is built with `tools/make_source_package.ps1`,
+  inspected for secrets/artifacts, and hashed with a `.sha256` sidecar. It is
+  not published by the packaging scripts.

@@ -200,6 +200,8 @@ FlatMap SettingsToFlat(const AppSettings& s) {
 
     FlatJson::PutString(f, "console.name", s.console.name);
     FlatJson::PutString(f, "console.address", s.console.address);
+    FlatJson::PutString(f, "console.manual_address", s.console.manual_address);
+    FlatJson::PutBool(f, "console.address_override", s.console.address_override);
     FlatJson::PutBool(f, "console.auto_discover", s.console.auto_discover);
     FlatJson::PutBool(f, "console.auto_reconnect", s.console.auto_reconnect);
     FlatJson::PutInt(f, "console.reconnect_delay_ms", s.console.reconnect_delay_ms);
@@ -315,6 +317,10 @@ void SettingsFromFlat(const FlatMap& f, AppSettings& s) {
 
     s.console.name = FlatJson::GetString(f, "console.name", s.console.name);
     s.console.address = FlatJson::GetString(f, "console.address", s.console.address);
+    s.console.manual_address =
+        FlatJson::GetString(f, "console.manual_address", s.console.manual_address);
+    s.console.address_override =
+        FlatJson::GetBool(f, "console.address_override", s.console.address_override);
     s.console.auto_discover =
         FlatJson::GetBool(f, "console.auto_discover", s.console.auto_discover);
     s.console.auto_reconnect =

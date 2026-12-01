@@ -148,6 +148,13 @@ bool NvDlssSr::LoadRuntime(const std::wstring& directory, std::string& detail) {
     return true;
 }
 
+bool NvDlssSr::Matches(int in_width, int in_height, int out_width, int out_height,
+                       int preset, int quality) const {
+    return feature_ != nullptr && in_width == in_width_ && in_height == in_height_ &&
+           out_width == out_width_ && out_height == out_height_ && preset == preset_ &&
+           quality == quality_;
+}
+
 bool NvDlssSr::EnsureDevice(std::string& detail) {
     if (device_ready_) {
         return true;
@@ -419,10 +426,40 @@ bool NvDlssSr::CreateFeature(int preset, int quality, std::string& detail) {
         return false;
     }
     feature_ = feature;
+    NgxFeatureCreated("dlss");
     if (!Submit() || !WaitPending(detail)) {
         return false;
     }
     return true;
+}
+
+std::uint64_t NvDlssSr::resource_bytes() const {
+    const auto texture_bytes = [](int w, int h) -> std::uint64_t {
+        if (w <= 0 || h <= 0) {
+            return 0;
+        }
+        return static_cast<std::uint64_t>(w) * static_cast<std::uint64_t>(h) * 4ull;
+    };
+    std::uint64_t bytes = 0;
+    if (input11_) {
+        bytes += texture_bytes(in_width_, in_height_);
+    }
+    for (int i = 0; i < kOutputSlots; ++i) {
+        if (output11_[i]) {
+            bytes += texture_bytes(out_width_, out_height_);
+        }
+    }
+    // Zero motion/depth guides are 4 bytes per texel in the selected formats.
+    if (motion12_) {
+        bytes += texture_bytes(in_width_, in_height_);
+    }
+    if (depth12_) {
+        bytes += texture_bytes(in_width_, in_height_);
+    }
+    if (output_staging_) {
+        bytes += texture_bytes(out_width_, out_height_);
+    }
+    return bytes;
 }
 
 bool NvDlssSr::Submit() {
@@ -615,6 +652,10 @@ HANDLE NvDlssSr::SharedHandle() const {
     return output_handles_[last_output_slot_];
 }
 
+HANDLE NvDlssSr::output_handle(int slot) const {
+    return slot >= 0 && slot < kOutputSlots ? output_handles_[slot] : nullptr;
+}
+
 bool NvDlssSr::ReadbackSlot(int slot, std::vector<uint8_t>& out, std::string& detail) {
     if (!initialized_ || slot < 0 || slot >= kOutputSlots || !output11_[slot] || !context_ ||
         !device_) {
@@ -668,6 +709,7 @@ void NvDlssSr::Shutdown() {
             }
         }
         api_->release(static_cast<NVSDK_NGX_Handle*>(feature_));
+        NgxFeatureReleased("dlss");
         feature_ = nullptr;
     }
     // Capability parameters belong to the core session and are reused when the

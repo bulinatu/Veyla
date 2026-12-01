@@ -10,7 +10,7 @@ use gpui::{
     WindowControlArea, WindowKind, WindowOptions,
 };
 
-use crate::model::{Preset, Settings, Status};
+use crate::model::{Preset, SeenNotices, Settings, Status};
 use crate::{background, theme, widgets};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -217,9 +217,18 @@ impl SubnavGeom {
         let margin = DOCK_RADIUS + 6.0;
         let width = self.width.clamp(0.0, DOCK_W - margin * 2.0);
         let half = width * 0.5;
+        let low = margin + half;
+        let high = DOCK_W - margin - half;
+        // At the maximum width these bounds meet. Floating-point rounding can
+        // make low a hair larger than high, and f32::clamp panics on that.
+        let center = if low >= high {
+            DOCK_W * 0.5
+        } else {
+            self.center.clamp(low, high)
+        };
         Self {
             width,
-            center: self.center.clamp(margin + half, DOCK_W - margin - half),
+            center,
             height: self.height,
         }
     }
@@ -241,10 +250,21 @@ fn dock_slot_center(tab: Tab) -> f32 {
 }
 
 fn subnav_item_w(count: usize) -> f32 {
+    // The dock silhouette is fixed, but the sub-nav has room to grow. Follow
+    // the text scale so labels such as "Appearance" and "Diagnostics" do not
+    // clip at 125%; the 125% cap matches `sp_chrome`.
+    let base = if count >= 5 { is(72.0) } else { SUB_ITEM_W };
+    let scaled = f32::from(theme::sp_chrome(base));
     if count >= 5 {
-        is(72.0)
+        // Six Settings labels must still fit inside the dock's straight top
+        // edge with room to centre the strip. Without this cap the island
+        // reaches its clamp limit and the first/last labels are cut off.
+        let available = DOCK_W - (DOCK_RADIUS + 6.0) * 2.0 - 8.0;
+        let max_item = (available - SUB_PAD * 2.0 - (count as f32 - 1.0) * SUB_GAP)
+            / count as f32;
+        scaled.min(max_item)
     } else {
-        SUB_ITEM_W
+        scaled
     }
 }
 
@@ -429,24 +449,28 @@ fn draw_island(window: &mut Window, bounds: Bounds<Pixels>, geom: SubnavGeom) {
     let ox = bounds.origin.x + px(ISLAND_GLOW);
     let oy = bounds.origin.y + px(ISLAND_GLOW);
 
-    // The same dark card surface as the shell's stat tiles: a near-opaque
-    // theme-tinted slab, a hairline neutral border and no glow.
+    // The same frosted card language as the shell's panels: a translucent
+    // theme-tinted slab, a hairline neutral border and no separate glow. The
+    // dock keeps a little more density than a content card so icon labels stay
+    // readable over the aurora.
     let accent = theme::accent_u32();
-    let fill_top = mix_rgb(0x1A1A22, accent, 0.08);
-    let fill_bottom = mix_rgb(0x0C0C12, accent, 0.06);
+    let fill_top = mix_rgb(theme::rgb_u32(theme::Role::Dock), accent, 0.08);
+    let fill_bottom = mix_rgb(theme::rgb_u32(theme::Role::Elevated), accent, 0.05);
+    let top_alpha = theme::role_alpha(theme::Role::Dock);
+    let bottom_alpha = theme::role_alpha(theme::Role::Elevated);
     if let Some(path) = build_island_path(g, ox, oy, None) {
         window.paint_path(
             path,
             gpui::linear_gradient(
                 180.0,
-                gpui::linear_color_stop(rgba((fill_top << 8) | 0xF0), 0.0),
-                gpui::linear_color_stop(rgba((fill_bottom << 8) | 0xF8), 1.0),
+                gpui::linear_color_stop(rgba((fill_top << 8) | top_alpha as u32), 0.0),
+                gpui::linear_color_stop(rgba((fill_bottom << 8) | bottom_alpha as u32), 1.0),
             ),
         );
     }
 
     if let Some(path) = build_island_path(g, ox, oy, Some(is(1.0))) {
-        window.paint_path(path, rgba(0xFFFFFF18));
+        window.paint_path(path, theme::border());
     }
 }
 
@@ -462,9 +486,29 @@ fn take_update_failure() -> Option<String> {
         None
     } else {
         Some(format!(
-            "Update failed: {line}. If it happens again, download the full zip from Releases  (details in %TEMP%\\veyla-update.log)"
+            "Update failed: {line}. If it happens again, download the latest setup from Releases  (details in %TEMP%\\veyla-setup.log)"
         ))
     }
+}
+
+pub(crate) struct ThemeEditor {
+    pub theme: theme::Theme,
+    /// Saved theme this draft started from. Reset restores this, not a built-in
+    /// that the user may have already copied.
+    pub original: theme::Theme,
+    /// Custom-theme id when editing an existing user theme; `None` for a new
+    /// copy of a built-in or a brand-new theme.
+    pub source: Option<String>,
+    pub name: String,
+    pub selected: theme::Role,
+    pub is_new: bool,
+    pub dirty: bool,
+    pub name_edit: bool,
+    pub name_text: String,
+    pub hex_edit: bool,
+    pub hex_text: String,
+    pub hex_fresh: bool,
+    pub hex_error: Option<String>,
 }
 
 pub struct Root {
@@ -475,14 +519,20 @@ pub struct Root {
     pub(crate) focus: FocusHandle,
     pub(crate) editing: Option<&'static str>,
     pub(crate) status: Status,
+    /// Operation-result sequences already shown to the user. Reset when a new
+    /// engine process connects so sequence numbers can start at zero again.
+    pub(crate) seen_notices: SeenNotices,
     /// Result of the Windows power-policy check shown on Home. Refreshed after
     /// Optimize/Revert; the values are cheap to read but do not change by
     /// themselves during a session.
     pub(crate) system_health: crate::system::Health,
     pub(crate) toast: Option<(SharedString, bool)>,
+    pub(crate) toast_rev: u64,
+    pub(crate) toast_action: Option<String>,
     pub(crate) engine: Option<crate::bridge::Engine>,
     pub(crate) last_rev: u64,
     pub(crate) engine_online: bool,
+    pub(crate) engine_version_warned: bool,
     pub(crate) shell_minimized: bool,
     pub(crate) picker: Option<PickerKind>,
     pub(crate) devices_rev: u64,
@@ -497,6 +547,20 @@ pub struct Root {
     pub(crate) optimize_ticks: u8,
     pub(crate) overlay_handle: Option<AnyWindowHandle>,
     pub(crate) settings_rev: u64,
+    /// User themes loaded from the versioned settings bundle.
+    pub(crate) custom_themes: Vec<theme::Theme>,
+    /// Built-in id or custom id for the active theme.
+    pub(crate) theme_active: String,
+    /// Live theme editor. While present the runtime theme is the draft, so the
+    /// whole shell previews changes without persisting them.
+    pub(crate) theme_editor: Option<ThemeEditor>,
+    /// Two-click delete confirmation for a custom theme.
+    pub(crate) theme_delete_confirm: Option<(String, std::time::Instant)>,
+    /// Inertial scroll for the main page and the device picker.
+    pub(crate) page_scroll: crate::smooth::SmoothScroll,
+    pub(crate) picker_scroll: crate::smooth::SmoothScroll,
+    pub(crate) saved_scroll: crate::smooth::SmoothScroll,
+    pub(crate) smooth_tick: bool,
     /// Pending "Delete" confirmation for a saved profile: (profile id, when
     /// it was armed). A second click within a few seconds deletes.
     /// Previous top-level tab index, so the dock pill can slide from where it
@@ -554,6 +618,346 @@ impl Root {
     /// the hard limit; this one only lets the UI explain it up front.
     pub(crate) const PROFILE_LIMIT: usize = 12;
 
+    fn refresh_theme_from_settings(&mut self) {
+        self.custom_themes =
+            theme::decode_custom_themes(&self.settings.s("ui.custom_themes", ""));
+        let active = theme::resolve_active(
+            &self.settings.s("ui.theme_active", ""),
+            self.settings.i("ui.palette", 0),
+            &self.custom_themes,
+        );
+        self.theme_active = active.id.clone();
+        theme::set_theme(active);
+    }
+
+    pub(crate) fn begin_page_scroll(&mut self, cx: &mut Context<Self>) {
+        let (seq, _) = self.page_scroll.begin();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(8))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.page_scroll.finish(seq, Instant::now()) {
+                    this.ensure_smooth_tick(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn begin_picker_scroll(&mut self, cx: &mut Context<Self>) {
+        let (seq, _) = self.picker_scroll.begin();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(8))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.picker_scroll.finish(seq, Instant::now()) {
+                    this.ensure_smooth_tick(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn begin_saved_scroll(&mut self, cx: &mut Context<Self>) {
+        let (seq, _) = self.saved_scroll.begin();
+        let weak = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(8))
+                .await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.saved_scroll.finish(seq, Instant::now()) {
+                    this.ensure_smooth_tick(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn ensure_smooth_tick(&mut self, cx: &mut Context<Self>) {
+        if self.smooth_tick {
+            return;
+        }
+        self.smooth_tick = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+                let mut active = false;
+                let updated = this.update(cx, |this, cx| {
+                    let now = Instant::now();
+                    active = this.page_scroll.tick(now)
+                        | this.picker_scroll.tick(now)
+                        | this.saved_scroll.tick(now);
+                    if active {
+                        cx.notify();
+                    } else {
+                        this.smooth_tick = false;
+                    }
+                });
+                if updated.is_err() || !active {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn apply_theme(&mut self, id: &str, cx: &mut Context<Self>) {
+        let selected = theme::builtin(id)
+            .cloned()
+            .or_else(|| self.custom_themes.iter().find(|theme| theme.id == id).cloned());
+        let Some(selected) = selected else {
+            return;
+        };
+        let was_builtin = selected.builtin;
+        self.theme_active = selected.id.clone();
+        self.settings.set_str("ui.theme_active", &selected.id);
+        if was_builtin {
+            if let Some(index) = theme::legacy_palette_index(&selected.id) {
+                // Keep the old integer key in sync for older shells. New
+                // presets have no legacy slot and must not overwrite it.
+                self.settings.set_int("ui.palette", index as i64);
+            }
+        }
+        self.theme_editor = None;
+        theme::set_theme(selected);
+        self.persist();
+        cx.notify();
+    }
+
+    pub(crate) fn open_theme_editor(
+        &mut self,
+        base: theme::Theme,
+        source: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let is_new = source.is_none();
+        let mut draft = base.clone();
+        draft.builtin = false;
+        if is_new {
+            draft.id.clear();
+            let suffix = if base.builtin { "Custom" } else { "Copy" };
+            draft.name = format!("{} {suffix}", base.name);
+        }
+        let name = draft.name.clone();
+        self.theme_editor = Some(ThemeEditor {
+            theme: draft.clone(),
+            original: base,
+            source,
+            name,
+            selected: theme::Role::Accent,
+            is_new,
+            dirty: false,
+            name_edit: false,
+            name_text: String::new(),
+            hex_edit: false,
+            hex_text: String::new(),
+            hex_fresh: false,
+            hex_error: None,
+        });
+        theme::set_theme(draft);
+        cx.notify();
+    }
+
+    pub(crate) fn set_theme_role(
+        &mut self,
+        role: theme::Role,
+        packed: u32,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(editor) = self.theme_editor.as_mut() {
+            editor.theme.set(role, packed);
+            editor.dirty = true;
+            editor.hex_error = None;
+            if !editor.hex_edit {
+                editor.hex_text = theme::hex(packed);
+            }
+            theme::set_theme(editor.theme.clone());
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn commit_theme_hex(&mut self, role: theme::Role, cx: &mut Context<Self>) {
+        let Some(editor) = self.theme_editor.as_mut() else {
+            return;
+        };
+        let Some(mut packed) = theme::parse_hex(&editor.hex_text) else {
+            editor.hex_error =
+                Some("Use #RRGGBB or #RRGGBBAA (six or eight hex digits).".to_string());
+            cx.notify();
+            return;
+        };
+        if !role.supports_alpha() {
+            packed = theme::with_alpha(packed, 0xFF);
+        }
+        editor.theme.set(role, packed);
+        editor.dirty = true;
+        editor.hex_edit = false;
+        editor.hex_error = None;
+        editor.hex_text = theme::hex(packed);
+        let preview = editor.theme.clone();
+        theme::set_theme(preview);
+        cx.notify();
+    }
+
+    pub(crate) fn reset_theme_role(&mut self, role: theme::Role, cx: &mut Context<Self>) {
+        if let Some(editor) = self.theme_editor.as_mut() {
+            let color = editor.original.color(role);
+            editor.theme.set(role, color);
+            editor.dirty = true;
+            editor.hex_text = theme::hex(color);
+            editor.hex_error = None;
+            theme::set_theme(editor.theme.clone());
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn reset_theme_editor(&mut self, cx: &mut Context<Self>) {
+        if let Some(editor) = self.theme_editor.as_mut() {
+            editor.theme = editor.original.clone();
+            editor.theme.builtin = false;
+            editor.name = editor.original.name.clone();
+            editor.name_edit = false;
+            editor.hex_edit = false;
+            editor.hex_error = None;
+            editor.dirty = false;
+            theme::set_theme(editor.theme.clone());
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn cancel_theme_editor(&mut self, cx: &mut Context<Self>) {
+        self.theme_editor = None;
+        self.theme_delete_confirm = None;
+        self.refresh_theme_from_settings();
+        cx.notify();
+    }
+
+    pub(crate) fn save_theme_editor(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.theme_editor.take() else {
+            return;
+        };
+        let mut name = editor.name.trim().to_string();
+        if name.is_empty() {
+            name = "Custom theme".to_string();
+        }
+        name = name.chars().take(48).collect();
+        let id = editor
+            .source
+            .clone()
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or_else(|| {
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                format!("custom-{stamp}")
+            });
+        let mut theme = editor.theme.clone();
+        theme.id = id.clone();
+        theme.name = name.clone();
+        theme.builtin = false;
+        if let Some(existing) = self.custom_themes.iter_mut().find(|item| item.id == id) {
+            *existing = theme.clone();
+        } else {
+            self.custom_themes.push(theme.clone());
+        }
+        self.settings
+            .set_str("ui.custom_themes", &theme::encode_custom_themes(&self.custom_themes));
+        self.settings.set_str("ui.theme_active", &id);
+        self.theme_active = id;
+        theme::set_theme(theme);
+        self.persist();
+        self.toast(format!("Theme \"{name}\" saved"), false, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn request_delete_theme(&mut self, id: String, cx: &mut Context<Self>) {
+        let now = std::time::Instant::now();
+        if let Some((pending, at)) = self.theme_delete_confirm.as_ref() {
+            if pending == &id && now.duration_since(*at) < std::time::Duration::from_secs(4) {
+                self.delete_theme(&id, cx);
+                return;
+            }
+        }
+        self.theme_delete_confirm = Some((id, now));
+        cx.notify();
+    }
+
+    fn delete_theme(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.theme_delete_confirm = None;
+        let Some(index) = self.custom_themes.iter().position(|theme| theme.id == id) else {
+            return;
+        };
+        self.custom_themes.remove(index);
+        let encoded = theme::encode_custom_themes(&self.custom_themes);
+        self.settings.set_str("ui.custom_themes", &encoded);
+        if self.theme_active == id {
+            self.apply_theme("aurora", cx);
+        } else {
+            self.persist();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn export_custom_themes(&mut self, cx: &mut Context<Self>) {
+        let path = crate::model::config_dir().join("themes-export.json");
+        let body = theme::encode_custom_themes(&self.custom_themes);
+        match std::fs::write(&path, body) {
+            Ok(()) => self.toast(
+                format!("Theme bundle exported to {}", path.display()),
+                false,
+                cx,
+            ),
+            Err(error) => self.toast(format!("Could not export themes: {error}"), true, cx),
+        }
+    }
+
+    pub(crate) fn import_custom_themes(&mut self, cx: &mut Context<Self>) {
+        let path = crate::model::config_dir().join("themes-export.json");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(error) => {
+                self.toast(
+                    format!("Could not read {}: {error}", path.display()),
+                    true,
+                    cx,
+                );
+                return;
+            }
+        };
+        let imported = theme::decode_custom_themes(&text);
+        if imported.is_empty() {
+            self.toast("No valid custom themes were found in the bundle", true, cx);
+            return;
+        }
+        let mut added = 0;
+        for theme in imported {
+            if !self.custom_themes.iter().any(|item| item.id == theme.id) {
+                self.custom_themes.push(theme);
+                added += 1;
+            }
+        }
+        self.settings
+            .set_str("ui.custom_themes", &theme::encode_custom_themes(&self.custom_themes));
+        self.persist();
+        self.toast(
+            format!("Imported {added} theme{}", if added == 1 { "" } else { "s" }),
+            false,
+            cx,
+        );
+        cx.notify();
+    }
+
     pub fn new(cx: &mut Context<Self>) -> Self {
         crate::model::log_line(&format!(
             "root new autoconnect={}",
@@ -561,6 +965,19 @@ impl Root {
         ));
         // Never write on load: a parse failure must not replace the user file.
         let settings = Settings::load();
+        let custom_themes =
+            theme::decode_custom_themes(&settings.s("ui.custom_themes", ""));
+        let active_theme = theme::resolve_active(
+            &settings.s("ui.theme_active", ""),
+            settings.i("ui.palette", 0),
+            &custom_themes,
+        );
+        let theme_active = active_theme.id.clone();
+        theme::set_theme(active_theme);
+        // The sub-nav geometry below is measured in the same scale as the
+        // labels. Set it before constructing the initial island so a 125% user
+        // does not start with a 100%-wide strip that clips "Appearance".
+        theme::set_text_scale(settings.i("ui.scale", 100));
         let booting = settings.b("ui.boot_animation", true)
             && !settings.b("ui.reduce_motion", false);
         crate::model::log_line(&format!("root booting={booting}"));
@@ -710,6 +1127,7 @@ impl Root {
                         if this.settings_mtime != Some(mtime) {
                             this.settings_mtime = Some(mtime);
                             this.settings = Settings::load();
+                            this.refresh_theme_from_settings();
                             cx.notify();
                         }
                     }
@@ -726,6 +1144,28 @@ impl Root {
                         this.last_rev = rev;
                         this.status = status;
                         this.engine_online = online;
+                        if !this.status.engine_version.is_empty()
+                            && this.status.engine_version != crate::model::APP_VERSION
+                            && !this.engine_version_warned
+                        {
+                            this.engine_version_warned = true;
+                            crate::model::log_line(&format!(
+                                "engine version mismatch: shell {} engine {}",
+                                crate::model::APP_VERSION,
+                                this.status.engine_version
+                            ));
+                            this.toast(
+                                "The engine and launcher versions do not match. Reinstall Veyla so all files come from the same package.",
+                                true,
+                                cx,
+                            );
+                        }
+                        if came_online {
+                            // A new engine process starts its sequences at zero;
+                            // do not suppress its first result as "already seen".
+                            this.seen_notices = SeenNotices::default();
+                        }
+                        this.consume_engine_notice(cx);
                         // The stream window owned the foreground; when it goes
                         // away the shell must come back on its own, whether or
                         // not it managed to minimise itself first.
@@ -854,11 +1294,15 @@ impl Root {
             focus,
             editing: None,
             status: Status::default(),
+            seen_notices: SeenNotices::default(),
             system_health: crate::system::check(),
             toast: None,
+            toast_rev: 0,
+            toast_action: None,
             engine: None,
             last_rev: 0,
             engine_online: false,
+            engine_version_warned: false,
             shell_minimized: false,
             picker: None,
             devices_rev: 0,
@@ -873,6 +1317,14 @@ impl Root {
             optimize_ticks: 0,
             overlay_handle: None,
             settings_rev: 0,
+            custom_themes,
+            theme_active,
+            theme_editor: None,
+            theme_delete_confirm: None,
+            page_scroll: crate::smooth::SmoothScroll::new(),
+            picker_scroll: crate::smooth::SmoothScroll::new(),
+            saved_scroll: crate::smooth::SmoothScroll::new(),
+            smooth_tick: false,
             confirm_profile: None,
             dock_from: 0,
             subnav_geom,
@@ -936,6 +1388,32 @@ impl Root {
         if !self.ensure_engine(cx) {
             return;
         }
+        if self.status.streaming {
+            self.send("stop_watch");
+            return;
+        }
+        if self.status.connected {
+            self.send("watch");
+            self.toast("Entering stream", false, cx);
+            return;
+        }
+        if self.status.connecting {
+            self.toast("A connection is already in progress", false, cx);
+            return;
+        }
+        // The engine is authoritative, but the shell can avoid a pointless
+        // session request once the status snapshot is known. This is the
+        // actionable path for a fresh profile or a console that still needs a
+        // PIN; the engine repeats the guard for any other bridge client.
+        if self.engine_online && self.last_rev > 0 && !self.status.has_credentials {
+            self.show_toast(
+                "Pair this console before connecting. Open Settings > Pairing to enter the PIN.",
+                true,
+                Some("pairing".to_string()),
+                cx,
+            );
+            return;
+        }
         self.send("apply");
         // Opt-in auto mode: make the system ready before the console starts
         // sending. Failure is not fatal; the stream can still run and Settings
@@ -948,17 +1426,9 @@ impl Root {
                 }
             }
         }
-        if self.status.streaming {
-            self.send("stop_watch");
-            return;
-        }
-        if self.status.connected {
-            self.send("watch");
-            self.toast("Entering stream", false, cx);
-        } else {
-            self.send("connect");
-            self.toast("Connecting to console...", false, cx);
-        }
+        // The engine publishes "Connecting to <host>" as the operation result;
+        // do not claim success here before the request has been accepted.
+        self.send("connect");
     }
 
     pub(crate) fn action_disconnect(&mut self, cx: &mut Context<Self>) {
@@ -1393,6 +1863,26 @@ impl Root {
         self.tab = tab;
     }
 
+    /// Keep the island's label strip in sync when the user changes text size.
+    /// Without this, the geometry was measured at 100% while the labels were
+    /// rendered at 125%, clipping the first and last sub-tab.
+    fn sync_subnav_width(&mut self) {
+        if self.subnav_anim.is_some() {
+            return;
+        }
+        let count = self.tab.top_level().sub_pages().len();
+        let expected = if count == 0 { 0.0 } else { subnav_width(count) };
+        if (self.subnav_geom.width - expected).abs() > 0.5 {
+            self.subnav_geom.width = expected;
+            self.subnav_geom.center = DOCK_W * 0.5;
+            self.subnav_geom.height = if count == 0 {
+                0.0
+            } else {
+                SUB_VIS_H + ISLAND_OVERLAP
+            };
+        }
+    }
+
     fn tick_subnav(&mut self, window: &mut Window) {
         let Some(anim) = self.subnav_anim.as_ref() else {
             return;
@@ -1411,18 +1901,93 @@ impl Root {
     }
 
     pub(crate) fn toast(&mut self, message: impl Into<SharedString>, error: bool, cx: &mut Context<Self>) {
+        self.show_toast(message, error, None, cx);
+    }
+
+    /// Sends the install request and quits only after the engine confirms that
+    /// the setup process actually started. A rejected signature, missing
+    /// download or active stream leaves the shell open and explains why.
+    pub(crate) fn request_update_install(&mut self, cx: &mut Context<Self>) {
+        if self.status.is_live() {
+            self.toast(
+                "Disconnect before installing the update. Veyla will not close an active stream.",
+                true,
+                cx,
+            );
+            return;
+        }
+        let Some(engine) = self.engine.clone() else {
+            self.toast("The update engine is not running.", true, cx);
+            return;
+        };
+        engine.send("install-update");
+        cx.spawn(async move |this, cx| {
+            for _ in 0..40 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(250))
+                    .await;
+                let launched = engine
+                    .shared
+                    .lock()
+                    .map(|state| state.update_launched)
+                    .unwrap_or(false);
+                if launched {
+                    let _ = this.update(cx, |_, cx| cx.quit());
+                    return;
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.toast(
+                    "The update could not start. The setup log and the update section explain why.",
+                    true,
+                    cx,
+                );
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn show_toast(
+        &mut self,
+        message: impl Into<SharedString>,
+        error: bool,
+        action: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.toast_rev = self.toast_rev.wrapping_add(1);
+        let revision = self.toast_rev;
         self.toast = Some((message.into(), error));
+        self.toast_action = action;
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(3200))
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.toast = None;
-                cx.notify();
+                // A newer operation must not be cleared by an older toast's
+                // timer. Each show_toast owns exactly one revision.
+                if this.toast_rev == revision {
+                    this.toast = None;
+                    this.toast_action = None;
+                    cx.notify();
+                }
             });
         })
         .detach();
+    }
+
+    fn consume_engine_notice(&mut self, cx: &mut Context<Self>) {
+        let Some(notice) = self.status.take_notice(&mut self.seen_notices) else {
+            return;
+        };
+        let action = if notice.action.is_empty() {
+            None
+        } else {
+            Some(notice.action)
+        };
+        self.show_toast(notice.text, notice.error, action, cx);
     }
 
     pub(crate) fn preset(&mut self, preset: Preset, cx: &mut Context<Self>) {
@@ -1435,11 +2000,11 @@ impl Root {
         let width = window.viewport_size().width;
         let tight = width < px(1100.0);
         let status_color = if self.status.streaming {
-            theme::GREEN
+            theme::success_u32()
         } else if self.status.connected {
-            theme::AMBER
+            theme::warning_u32()
         } else {
-            theme::TEXT_MUTED
+            theme::muted_u32()
         };
         let status_text: SharedString = self.status.headline().into();
 
@@ -1490,9 +2055,9 @@ impl Root {
                     .h(px(28.0))
                     .px(px(10.0))
                     .rounded(px(14.0))
-                    .bg(rgba(0xFFFFFF0A))
+                    .bg(theme::ink_rgba(0x0A))
                     .border_1()
-                    .border_color(rgba(0xFFFFFF12))
+                    .border_color(theme::border_soft())
                     .child(widgets::dot(status_color))
                     .when(!tight, |el| {
                         el.child(
@@ -1549,11 +2114,11 @@ impl Root {
                     .rounded(px(is(12.0)))
                     .bg(gpui::linear_gradient(
                         180.0,
-                        gpui::linear_color_stop(rgba(0xFFFFFF12), 0.0),
-                        gpui::linear_color_stop(rgba(0xFFFFFF0A), 1.0),
+                        gpui::linear_color_stop(theme::accent_rgba(0x24), 0.0),
+                        gpui::linear_color_stop(theme::accent_rgba(0x12), 1.0),
                     ))
                     .border_1()
-                    .border_color(rgba(0xFFFFFF26)),
+                    .border_color(theme::accent_rgba(0x66)),
             )
             .with_animation(
                 ("dock-pill", current),
@@ -1585,8 +2150,9 @@ impl Root {
                     .h(px(DOCK_ITEM_H))
                     .rounded(px(is(16.0)))
                     .cursor_pointer()
-                    .text_color(if active { theme::text() } else { rgba(0xF4F4FAC8) })
-                    .hover(|style| style.bg(rgba(0xFFFFFF0D)).text_color(theme::text()))
+                    .text_color(if active { theme::text() } else { theme::dim() })
+                    .hover(|style| style.bg(theme::hover_bg()).text_color(theme::text()))
+                    .active(|style| style.opacity(0.82))
                     .on_click(cx.listener(
                         move |this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
                             this.select(tab);
@@ -1596,12 +2162,13 @@ impl Root {
                     .child(
                         div()
                             .font_family(theme::ICON_FONT)
-                            .text_size(px(is(17.0)))
+                            .text_size(theme::sp_chrome(17.0))
+                            .when(active, |el| el.text_color(theme::accent_bright_rgba(0xFF)))
                             .child(dock_icon(tab)),
                     )
                     .child(
                         div()
-                            .text_size(px(is(10.0) + 1.0))
+                            .text_size(theme::sp_chrome(11.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(tab.label()),
                     ),
@@ -1649,11 +2216,11 @@ impl Root {
                         .rounded(px(SUB_PILL_RADIUS))
                         .bg(gpui::linear_gradient(
                             180.0,
-                            gpui::linear_color_stop(rgba(0xFFFFFF12), 0.0),
-                            gpui::linear_color_stop(rgba(0xFFFFFF0A), 1.0),
+                            gpui::linear_color_stop(theme::accent_rgba(0x24), 0.0),
+                            gpui::linear_color_stop(theme::accent_rgba(0x12), 1.0),
                         ))
                         .border_1()
-                        .border_color(rgba(0xFFFFFF26)),
+                        .border_color(theme::accent_rgba(0x66)),
                 )
                 .with_animation(
                     ("sub-pill", selected),
@@ -1692,7 +2259,7 @@ impl Root {
                         .top(px(SUB_ITEM_TOP + (SUB_ITEM_H - is(12.0)) * 0.5))
                         .w(px(is(1.0)))
                         .h(px(is(12.0)))
-                        .bg(rgba(0xFFFFFF16)),
+                        .bg(theme::border_soft()),
                 );
             }
 
@@ -1709,14 +2276,15 @@ impl Root {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .text_size(px(is(10.0) + 1.0))
+                    .text_size(theme::sp_chrome(11.5))
                     .font_weight(if active {
                         FontWeight::BOLD
                     } else {
                         FontWeight::SEMIBOLD
                     })
-                    .text_color(if active { theme::text() } else { rgba(0xF4F4FAD8) })
-                    .hover(|style| style.bg(rgba(0xFFFFFF0D)).text_color(theme::text()))
+                    .text_color(if active { theme::text() } else { theme::dim() })
+                    .hover(|style| style.bg(theme::hover_bg()).text_color(theme::text()))
+                    .active(|style| style.opacity(0.82))
                     .child(label);
                 if interactive {
                     item = item.on_click(cx.listener(
@@ -1861,16 +2429,55 @@ impl Root {
 
     pub(crate) fn setup_use(&mut self, address: &str, cx: &mut Context<Self>) {
         self.send(&format!("console_use {address}"));
-        self.toast("Console selected; enter the PIN to pair", false, cx);
+        // The engine owns the commit. Do not claim the console was selected
+        // until its result arrives over the bridge.
+        self.toast("Selecting console...", false, cx);
+    }
+
+    pub(crate) fn setup_manual_address(&mut self, cx: &mut Context<Self>) {
+        if self.engine.is_none() {
+            self.toast("Engine is not running", true, cx);
+            return;
+        }
+        let address = self
+            .settings
+            .s("console.manual_address", "")
+            .trim()
+            .to_string();
+        if address.is_empty() {
+            self.toast("Enter the candidate console address first", true, cx);
+            return;
+        }
+        self.send(&format!("console_manual {address}"));
+        self.toast("Applying manual console address...", false, cx);
+    }
+
+    pub(crate) fn setup_clear_manual_address(&mut self, cx: &mut Context<Self>) {
+        if self.engine.is_none() {
+            self.toast("Engine is not running", true, cx);
+            return;
+        }
+        self.send("console_manual_clear");
+        self.toast("Clearing manual console address...", false, cx);
     }
 
     pub(crate) fn setup_pair(&mut self, cx: &mut Context<Self>) {
+        if self.engine.is_none() {
+            self.toast("Engine is not running", true, cx);
+            return;
+        }
+        if self.status.console_address.is_empty() {
+            self.toast("Select a console before pairing", true, cx);
+            return;
+        }
         let pin = self.pin_text.trim().to_string();
-        if pin.len() < 4 {
-            self.toast("Enter the PIN shown on the console", true, cx);
+        if pin.len() != 8 || !pin.chars().all(|ch| ch.is_ascii_digit()) {
+            self.toast("Enter the 8-digit PIN shown on the console", true, cx);
             return;
         }
         self.send(&format!("pair {pin}"));
+        // Pairing progress and the final success/failure are authoritative
+        // engine results; this only acknowledges the request.
         self.toast("Pairing...", false, cx);
         self.setup_field = None;
     }
@@ -1897,7 +2504,7 @@ impl Root {
 
     pub(crate) fn apply_profile(&mut self, id: &str, cx: &mut Context<Self>) {
         self.send(&format!("profile_apply {id}"));
-        self.toast("Profile applied", false, cx);
+        self.toast("Applying profile...", false, cx);
     }
 
     pub(crate) fn save_profile(&mut self, cx: &mut Context<Self>) {
@@ -1919,12 +2526,16 @@ impl Root {
         // No name on the wire: the engine picks the lowest free "Profile N",
         // so deleting one and saving again cannot overwrite a survivor.
         self.send("profile_save");
-        self.toast("Profile saved", false, cx);
+        self.toast("Saving profile...", false, cx);
     }
 
-    /// Sends the user to Settings > Pairing, used by the first-run banner.
+    /// Sends the user to Settings > Pairing, used by the first-run banner and
+    /// by actionable operation notices.
     pub(crate) fn open_pairing(&mut self, cx: &mut Context<Self>) {
         self.settings_page = 1;
+        self.setup_field = Some(SetupField::Pin);
+        self.toast = None;
+        self.toast_action = None;
         self.select(Tab::SettingsPairing);
         cx.notify();
     }
@@ -1951,7 +2562,7 @@ impl Root {
             self.confirm_profile = None;
             self.profile_delete_cooldown = Some(now);
             self.send(&format!("profile_delete {id}"));
-            self.toast("Profile deleted", false, cx);
+            self.toast("Deleting profile...", false, cx);
         } else {
             self.confirm_profile = Some((id.to_string(), now));
             cx.notify();
@@ -2051,22 +2662,22 @@ impl Root {
             .bg(if selected {
                 theme::accent_rgba(0x26)
             } else {
-                rgba(0xFFFFFF08)
+                theme::panel()
             })
             .border_1()
             .border_color(if selected {
                 theme::accent_rgba(0x66)
             } else {
-                rgba(0xFFFFFF0F)
+                theme::hover_bg()
             })
             .cursor_pointer()
-            .hover(|s| s.bg(rgba(0xFFFFFF14)))
+            .hover(|s| s.bg(theme::border()))
             .on_click(
                 cx.listener(move |this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
                     this.apply_pick(kind, &owned, cx);
                 }),
             )
-            .child(widgets::dot(if selected { theme::GREEN } else { theme::TEXT_MUTED }))
+            .child(widgets::dot(if selected { theme::success_u32() } else { theme::muted_u32() }))
             .child(
                 div()
                     .flex()
@@ -2090,7 +2701,7 @@ impl Root {
                         )
                     }),
             )
-            .when(selected, |el| el.child(widgets::chip("Selected", theme::GREEN)))
+            .when(selected, |el| el.child(widgets::chip("Selected", theme::success_u32())))
             .into_any_element()
     }
 
@@ -2195,7 +2806,7 @@ impl Root {
         div()
             .absolute()
             .size_full()
-            .bg(rgba(0x050509C8))
+            .bg(rgba(theme::alpha_color(theme::Role::BgDeep, 0xC8)))
             .flex()
             .items_center()
             .justify_center()
@@ -2247,7 +2858,18 @@ impl Root {
                             .gap(px(5.0))
                             .max_h(px(430.0))
                             .overflow_y_scroll()
-                            .child(rows),
+                            .track_scroll(self.picker_scroll.handle())
+                            .on_scroll_wheel(cx.listener(
+                                |this, _: &gpui::ScrollWheelEvent, _window, cx| {
+                                    this.begin_picker_scroll(cx);
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .relative()
+                                    .top(self.picker_scroll.visual())
+                                    .child(rows),
+                            ),
                     ),
             )
             .into_any_element()
@@ -2267,7 +2889,7 @@ impl Root {
             .w(px(190.0))
             .h(px(4.0))
             .rounded(px(2.0))
-            .bg(rgba(0xFFFFFF14))
+            .bg(theme::border())
             .overflow_hidden()
             .child(
                 div()
@@ -2287,7 +2909,7 @@ impl Root {
         div()
             .absolute()
             .size_full()
-            .bg(rgba(0x050509C2))
+            .bg(rgba(theme::alpha_color(theme::Role::BgDeep, 0xC2)))
             .flex()
             .items_center()
             .justify_center()
@@ -2333,7 +2955,7 @@ impl Root {
     fn boot_screen(&self) -> AnyElement {
         div()
             .size_full()
-            .bg(rgba(0x050509FF))
+            .bg(rgba(theme::bg_deep_packed()))
             .flex()
             .flex_col()
             .items_center()
@@ -2359,7 +2981,7 @@ impl Root {
                     .w(px(220.0))
                     .h(px(3.0))
                     .rounded(px(2.0))
-                    .bg(rgba(0xFFFFFF12))
+                    .bg(theme::border_soft())
                     .overflow_hidden()
                     .child(
                         div()
@@ -2378,10 +3000,51 @@ impl Root {
     }
 
 
-    fn toast_overlay(&self) -> AnyElement {
+    fn toast_overlay(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let Some((message, error)) = self.toast.clone() else {
             return div().into_any_element();
         };
+        let actionable = self.toast_action.as_deref() == Some("pairing");
+        let mut card = div()
+            .id("toast-card")
+            .flex()
+            .items_center()
+            .gap(px(9.0))
+            .h(px(40.0))
+            .px(px(16.0))
+            .rounded(px(10.0))
+            .bg(theme::dialog())
+            .border_1()
+            .border_color(if error {
+                theme::status_bg(theme::Role::Error, 0x66)
+            } else {
+                theme::accent_rgba(0x66)
+            })
+            .shadow_lg()
+            .child(widgets::dot(if error { theme::error_u32() } else { theme::success_u32() }))
+            .child(
+                div()
+                    .text_size(theme::small())
+                    .text_color(theme::text())
+                    .child(message),
+            );
+        if actionable {
+            card = card
+                .cursor_pointer()
+                .hover(|style| style.bg(theme::elevated()))
+                .on_click(cx.listener(
+                    |this, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                        this.open_pairing(cx);
+                    },
+                ))
+                .child(
+                    div()
+                        .text_size(theme::tiny())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::accent_bright_u32()))
+                        .child("Open Pairing \u{2192}"),
+                );
+        }
         div()
             .absolute()
             // Clear of the dock: a toast under it was unreadable.
@@ -2390,30 +3053,7 @@ impl Root {
             .right(px(0.0))
             .flex()
             .justify_center()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(9.0))
-                    .h(px(40.0))
-                    .px(px(16.0))
-                    .rounded(px(10.0))
-                    .bg(rgba(0x12121FFF))
-                    .border_1()
-                    .border_color(if error {
-                        rgba(0xF8717166)
-                    } else {
-                        theme::accent_rgba(0x66)
-                    })
-                    .shadow_lg()
-                    .child(widgets::dot(if error { theme::RED } else { theme::GREEN }))
-                    .child(
-                        div()
-                            .text_size(theme::small())
-                            .text_color(theme::text())
-                            .child(message),
-                    ),
-            )
+            .child(card)
             .into_any_element()
     }
 }
@@ -2509,9 +3149,9 @@ fn window_button(
         .cursor_pointer()
         .hover(move |s| {
             if danger {
-                s.bg(rgba(0xF8717133)).text_color(rgb(theme::RED))
+                s.bg(theme::status_bg(theme::Role::Error, 0x33)).text_color(rgb(theme::error_u32()))
             } else {
-                s.bg(rgba(0xFFFFFF14)).text_color(rgb(theme::TEXT))
+                s.bg(theme::border()).text_color(rgb(theme::text_u32()))
             }
         })
         .on_click(move |_: &gpui::ClickEvent, window: &mut Window, _: &mut App| action(window))
@@ -2563,7 +3203,7 @@ impl Render for Root {
             return self.boot_screen();
         }
         theme::set_text_scale(self.settings.i("ui.scale", 100));
-    theme::set_palette(self.settings.i("ui.palette", 0).max(0) as usize);
+        self.sync_subnav_width();
     if let Some(message) = self.update_failure.take() {
         // The updater could not apply a patch and relaunched the old build.
         self.toast(message, true, cx);
@@ -2585,7 +3225,7 @@ impl Render for Root {
         // on Home. It disappears the moment a console is paired.
         let setup_banner = if self.engine_online
             && !self.status.has_credentials
-            && !(self.tab.top_level() == Tab::Advanced && self.settings_page == 1)
+            && self.tab == Tab::Home
         {
             div()
                 .absolute()
@@ -2603,7 +3243,7 @@ impl Render for Root {
                         .h(px(36.0))
                         .px(px(16.0))
                         .rounded(px(18.0))
-                        .bg(rgba(0x0C0C16F5))
+                        .bg(theme::dialog())
                         .border_1()
                         .border_color(theme::accent_rgba(0x66))
                         .text_size(theme::small())
@@ -2628,7 +3268,7 @@ impl Render for Root {
         } else {
             div().into_any_element()
         };
-        let toast = self.toast_overlay();
+        let toast = self.toast_overlay(cx);
         let connecting = self.connect_overlay(cx);
         let picker = self.picker_overlay(cx);
 
@@ -2657,6 +3297,12 @@ impl Render for Root {
                             .flex_1()
                             .min_h(px(0.0))
                             .overflow_y_scroll()
+                            .track_scroll(self.page_scroll.handle())
+                            .on_scroll_wheel(cx.listener(
+                                |this, _: &gpui::ScrollWheelEvent, _window, cx| {
+                                    this.begin_page_scroll(cx);
+                                },
+                            ))
                             // Focus lives on the page, not on the whole
                             // window: track_focus() registers a mouse-down
                             // handler that calls prevent_default(), and on
@@ -2665,6 +3311,8 @@ impl Render for Root {
                             .track_focus(&self.focus)
                             .child(
                                 div()
+                                    .relative()
+                                    .top(self.page_scroll.visual())
                                     .w_full()
                                     .max_w(px(1220.0))
                                     .mx_auto()
@@ -2704,6 +3352,29 @@ impl Render for Root {
                                     ),
                             ),
                     ),
+            )
+            .child(
+                // A quiet fade keeps scrolled page content from showing through
+                // the floating dock's translucent glass. The dock silhouette and
+                // geometry are unchanged; this only gives the island a readable
+                // backdrop.
+                div()
+                    .absolute()
+                    .left(px(0.0))
+                    .right(px(0.0))
+                    .bottom(px(0.0))
+                    .h(px(is(150.0)))
+                    .bg(gpui::linear_gradient(
+                        180.0,
+                        gpui::linear_color_stop(
+                            rgba(theme::alpha_color(theme::Role::Bg, 0x00)),
+                            0.0,
+                        ),
+                        gpui::linear_color_stop(
+                            rgba(theme::alpha_color(theme::Role::Bg, 0xF2)),
+                            1.0,
+                        ),
+                    )),
             )
             .child(
                 div()

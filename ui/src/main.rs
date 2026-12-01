@@ -9,6 +9,7 @@ mod controls;
 mod model;
 mod overlay;
 mod pages;
+mod smooth;
 mod system;
 mod theme;
 mod widgets;

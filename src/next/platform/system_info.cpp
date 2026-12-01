@@ -39,6 +39,19 @@ std::string RegistryString(HKEY root, const wchar_t* path, const wchar_t* value)
     return Narrow(buffer);
 }
 
+std::wstring NgxCoreDirectory() {
+    wchar_t path[1024] = {};
+    DWORD bytes = sizeof(path);
+    if (::RegGetValueW(HKEY_LOCAL_MACHINE,
+                       L"SOFTWARE\\NVIDIA Corporation\\Global\\NGXCore",
+                       L"FullPath", RRF_RT_REG_SZ, nullptr, path, &bytes) !=
+            ERROR_SUCCESS ||
+        path[0] == L'\0') {
+        return {};
+    }
+    return path;
+}
+
 std::wstring ExeDirectory() {
     wchar_t path[MAX_PATH] = {};
     ::GetModuleFileNameW(nullptr, path, MAX_PATH);
@@ -193,32 +206,47 @@ SystemInfo ProbeSystem() {
     if (!cwd_ec) {
         nr_candidates.push_back(cwd / "third_party" / "neuralscreen" / "native");
     }
+    bool proxy_available = false;
     for (const auto& candidate : nr_candidates) {
+        std::error_code abs_ec;
+        const std::filesystem::path absolute =
+            std::filesystem::absolute(candidate, abs_ec);
+        const std::filesystem::path resolved = abs_ec ? candidate : absolute;
+        if (info.dlssg_dir.empty() &&
+            std::filesystem::exists(candidate / "nvngx_dlssg.dll", ec)) {
+            info.dlssg_dir = resolved.wstring();
+            info.dlss_fg = true;
+        }
         if (std::filesystem::exists(candidate / "nvngx.dll", ec)) {
-            std::error_code abs_ec;
-            const std::filesystem::path absolute =
-                std::filesystem::absolute(candidate, abs_ec);
-            info.nr_dir = (abs_ec ? candidate : absolute).wstring();
+            info.nr_dir = resolved.wstring();
             info.nr_worker = true;
-            info.dlss_fg = std::filesystem::exists(candidate / "nvngx_dlssg.dll", ec);
-            // Blackwell gets MFG from the signed driver runtime. Turing,
-            // Ampere and Ada get the same 3x-6x ceiling from the bundled
-            // DLSSG-SM86 proxy, which the engine maps before NGX starts.
-            const bool rtx20_plus =
-                info.gpu.nvidia &&
-                info.gpu.name.find("RTX") != std::string::npos;
-            const bool rtx50 =
-                info.gpu.name.find("RTX 50") != std::string::npos;
-            const bool mfg_files =
-                std::filesystem::exists(candidate / "fg" / "winmm.dll", ec) &&
-                std::filesystem::exists(candidate / "fg" / "dlssg_sm86" /
-                                            "runtime" / "nvngx_dlssg.dll",
-                                        ec);
-            info.dlss_fg_multi =
-                info.dlss_fg && rtx20_plus && (rtx50 || mfg_files);
-            break;
+        }
+        if (std::filesystem::exists(candidate / "fg" / "winmm.dll", ec) &&
+            std::filesystem::exists(candidate / "fg" / "dlssg_sm86" / "runtime" /
+                                        "nvngx_dlssg.dll",
+                                    ec)) {
+            proxy_available = true;
         }
     }
+    // The signed NVIDIA driver runtime is enough for 2x frame generation. It
+    // is preferred only when no packaged feature DLL is present.
+    if (info.dlssg_dir.empty()) {
+        const std::wstring core = NgxCoreDirectory();
+        if (!core.empty() &&
+            std::filesystem::exists(std::filesystem::path(core) / "nvngx_dlssg.dll",
+                                    ec)) {
+            info.dlssg_dir = core;
+            info.dlss_fg = true;
+        }
+    }
+    // Blackwell gets MFG from the signed driver runtime. Turing, Ampere and
+    // Ada need the optional SM86 proxy, which is a user-supplied runtime and
+    // is not part of the shipped package.
+    const bool rtx20_plus =
+        info.gpu.nvidia && info.gpu.name.find("RTX") != std::string::npos;
+    const bool rtx50 = info.gpu.name.find("RTX 50") != std::string::npos;
+    info.dlss_fg_multi =
+        info.dlss_fg && rtx20_plus && (rtx50 || proxy_available);
 
     // AMD FSR SDK 2.4: loader + upscaler + frame generation signed DLLs.
     std::vector<std::filesystem::path> fsr_candidates;

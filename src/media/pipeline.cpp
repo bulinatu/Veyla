@@ -803,7 +803,7 @@ void Presenter::PresentNow(bool vsync) {
             const UINT presents = stats.PresentCount - last_present_stats_.PresentCount;
             const UINT refreshes = stats.PresentRefreshCount - last_present_stats_.PresentRefreshCount;
             if (refreshes > presents) {
-                present_misses_ += refreshes - presents;
+                refresh_holds_ += refreshes - presents;
             }
         }
         last_present_stats_ = stats;

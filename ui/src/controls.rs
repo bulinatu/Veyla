@@ -2,7 +2,7 @@
 //! map, persist it, and notify the view.
 
 use gpui::{
-    div, prelude::*, px, rgba, rgb, AnyElement, ClickEvent, Context, FontWeight, MouseButton,
+    div, prelude::*, px, rgba, AnyElement, ClickEvent, Context, FontWeight, MouseButton,
     InteractiveElement, SharedString, StatefulInteractiveElement, Window,
 };
 use serde_json::Value;
@@ -80,13 +80,13 @@ impl Root {
             .bg(if editing {
                 theme::accent_rgba(0x26)
             } else {
-                rgba(0x00000040)
+                theme::field()
             })
             .border_1()
             .border_color(if editing {
                 theme::accent_rgba(0xCC)
             } else {
-                rgba(0xFFFFFF10)
+                theme::border()
             })
             .font_family(theme::MONO_FONT)
             .text_size(theme::mono())
@@ -161,15 +161,15 @@ impl Root {
             .bg(if selected {
                 theme::accent_rgba(0xFF)
             } else if enabled {
-                rgba(0xFFFFFF0A)
+                theme::ink_rgba(0x0A)
             } else {
-                rgba(0xFFFFFF06)
+                theme::ink_rgba(0x06)
             })
             .border_1()
             .border_color(if selected {
-                rgba(0x9D74FFFF)
+                theme::accent_hover()
             } else {
-                rgba(0xFFFFFF14)
+                theme::border()
             })
             .text_size(theme::tiny())
             .font_weight(if selected {
@@ -178,9 +178,9 @@ impl Root {
                 FontWeight::MEDIUM
             })
             .text_color(if !enabled {
-                rgb(0x4A4A5E)
+                theme::disabled_text()
             } else if selected {
-                rgb(0xFFFFFF)
+                theme::accent_fg()
             } else {
                 theme::dim()
             })
@@ -189,7 +189,7 @@ impl Root {
                 if selected || !enabled {
                     s
                 } else {
-                    s.bg(rgba(0xFFFFFF16))
+                    s.bg(theme::hover_bg())
                 }
             })
             .when(enabled, |el| {
@@ -321,15 +321,15 @@ impl Root {
                 .w(px(30.0))
                 .h(px(30.0))
                 .rounded(px(8.0))
-                .bg(rgba(0xFFFFFF0A))
+                .bg(theme::ink_rgba(0x0A))
                 .text_size(px(17.0))
-                .text_color(if disabled { rgb(0x4A4A5E) } else { theme::dim() })
+                .text_color(if disabled { theme::disabled_text() } else { theme::dim() })
                 .cursor_pointer()
                 .hover(move |s| {
                     if disabled {
                         s
                     } else {
-                        s.bg(rgba(0xFFFFFF1A))
+                        s.bg(theme::pressed_bg())
                     }
                 })
                 .when(!disabled, |el| {
@@ -355,15 +355,15 @@ impl Root {
                 .w(px(30.0))
                 .h(px(30.0))
                 .rounded(px(8.0))
-                .bg(rgba(0xFFFFFF0A))
+                .bg(theme::ink_rgba(0x0A))
                 .text_size(px(17.0))
-                .text_color(if disabled { rgb(0x4A4A5E) } else { theme::dim() })
+                .text_color(if disabled { theme::disabled_text() } else { theme::dim() })
                 .cursor_pointer()
                 .hover(move |s| {
                     if disabled {
                         s
                     } else {
-                        s.bg(rgba(0xFFFFFF1A))
+                        s.bg(theme::pressed_bg())
                     }
                 })
                 .when(!disabled, |el| {
@@ -385,9 +385,9 @@ impl Root {
             .gap(px(2.0))
             .p(px(3.0))
             .rounded(px(10.0))
-            .bg(rgba(0x00000040))
+            .bg(theme::field())
             .border_1()
-            .border_color(rgba(0xFFFFFF10))
+            .border_color(theme::border())
             .child(minus)
             .child(
                 div()
@@ -418,9 +418,9 @@ impl Root {
             .h(px(30.0))
             .px(px(12.0))
             .rounded(px(8.0))
-            .bg(rgba(0xFFFFFF08))
+            .bg(theme::disabled_bg())
             .border_1()
-            .border_color(rgba(0xFFFFFF12))
+            .border_color(theme::border_soft())
             .text_size(theme::tiny())
             .text_color(theme::dim())
             .child(value.into())
@@ -469,17 +469,17 @@ impl Root {
             .h(px(36.0))
             .px(px(12.0))
             .rounded(px(9.0))
-            .bg(rgba(theme::FIELD))
+            .bg(rgba(theme::field_packed()))
             .border_1()
             .border_color(if editing {
                 theme::accent_rgba(0xCC)
             } else {
-                rgba(0xFFFFFF14)
+                theme::border()
             })
             .font_family(theme::MONO_FONT)
             .text_size(theme::mono())
             .text_color(if value.is_empty() {
-                rgba(0xFFFFFF45)
+                rgba(theme::alpha_color(theme::Role::TextMuted, 0x45))
             } else {
                 theme::text()
             })
@@ -518,8 +518,133 @@ impl Root {
         widgets::row(label, hint, control)
     }
 
+    /// Keyboard routing for the theme editor. Name and HEX fields are draft
+    /// state, never settings keys, so they get their own small editor loop.
+    fn handle_theme_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = event.keystroke.key.as_str();
+        let (name_edit, hex_edit, role) = match self.theme_editor.as_ref() {
+            Some(editor) => (editor.name_edit, editor.hex_edit, editor.selected),
+            None => return false,
+        };
+        if name_edit {
+            match key {
+                "escape" => {
+                    if let Some(editor) = self.theme_editor.as_mut() {
+                        editor.name_edit = false;
+                    }
+                }
+                "enter" => {
+                    if let Some(editor) = self.theme_editor.as_mut() {
+                        let name = editor.name_text.trim().to_string();
+                        if !name.is_empty() {
+                            editor.name = name.chars().take(48).collect();
+                            editor.dirty = true;
+                        }
+                        editor.name_edit = false;
+                    }
+                }
+                "backspace" => {
+                    if let Some(editor) = self.theme_editor.as_mut() {
+                        editor.name_text.pop();
+                    }
+                }
+                _ => {
+                    if let Some(ch) = event.keystroke.key_char.as_ref() {
+                        if !ch.is_empty() && !ch.chars().any(|c| c.is_control()) {
+                            if let Some(editor) = self.theme_editor.as_mut() {
+                                if editor.name_text.chars().count() < 48 {
+                                    editor.name_text.push_str(ch);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            cx.notify();
+            return true;
+        }
+        if hex_edit {
+            if key == "escape" {
+                if let Some(editor) = self.theme_editor.as_mut() {
+                    editor.hex_edit = false;
+                    editor.hex_error = None;
+                }
+                cx.notify();
+                return true;
+            }
+            if key == "enter" {
+                self.commit_theme_hex(role, cx);
+                return true;
+            }
+            if key == "backspace" {
+                let mut preview = None;
+                if let Some(editor) = self.theme_editor.as_mut() {
+                    editor.hex_text.pop();
+                    editor.hex_fresh = false;
+                    if let Some(mut packed) = theme::parse_hex(&editor.hex_text) {
+                        if !role.supports_alpha() {
+                            packed = theme::with_alpha(packed, 0xFF);
+                        }
+                        editor.theme.set(role, packed);
+                        editor.dirty = true;
+                        editor.hex_error = None;
+                        preview = Some(editor.theme.clone());
+                    }
+                }
+                if let Some(theme) = preview {
+                    theme::set_theme(theme);
+                }
+                cx.notify();
+                return true;
+            }
+            if let Some(ch) = event.keystroke.key_char.as_ref() {
+                if ch.len() == 1
+                    && (ch.chars().all(|c| c.is_ascii_hexdigit()) || ch == "#")
+                {
+                    let mut preview = None;
+                    if let Some(editor) = self.theme_editor.as_mut() {
+                        if editor.hex_text.len() < 9 {
+                            if editor.hex_fresh {
+                                editor.hex_text.clear();
+                                editor.hex_fresh = false;
+                            }
+                            editor.hex_text.push_str(ch);
+                            if let Some(mut packed) = theme::parse_hex(&editor.hex_text) {
+                                if !role.supports_alpha() {
+                                    packed = theme::with_alpha(packed, 0xFF);
+                                }
+                                editor.theme.set(role, packed);
+                                editor.dirty = true;
+                                editor.hex_error = None;
+                                preview = Some(editor.theme.clone());
+                            }
+                        }
+                    }
+                    if let Some(theme) = preview {
+                        theme::set_theme(theme);
+                    }
+                    cx.notify();
+                }
+            }
+            return true;
+        }
+        if key == "escape" {
+            self.cancel_theme_editor(cx);
+            return true;
+        }
+        false
+    }
+
     /// Keyboard routing for the single active inline editor.
     pub fn on_key(&mut self, event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.handle_theme_key(event, window, cx) {
+            return;
+        }
         // First-run setup fields own the keyboard while they are focused.
         if let Some(field) = self.setup_field {
             use crate::app::SetupField;

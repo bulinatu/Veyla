@@ -11,7 +11,7 @@ use std::rc::Rc;
 
 /// Marker value for the slider drag. Each slider carries its key so a drag that
 /// started on one row cannot move another one while the pointer passes over it.
-pub struct SliderDrag(pub &'static str);
+pub struct SliderDrag(pub SharedString);
 
 struct SliderGhost;
 
@@ -24,22 +24,24 @@ impl Render for SliderGhost {
 /// Horizontal value bar: click anywhere to jump, drag for continuous changes.
 /// The keyboard/numeric entry lives in the row that owns the slider.
 pub fn slider(
-    id: &'static str,
+    id: impl Into<SharedString>,
     value: i64,
     min: i64,
     max: i64,
     width: f32,
     on_set: impl Fn(i64, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let id: SharedString = id.into();
     let on_set: Rc<dyn Fn(i64, &mut Window, &mut App)> = Rc::new(on_set);
     let span = (max - min).max(1) as f32;
     let t = (((value - min) as f32) / span).clamp(0.0, 1.0);
     let knob_x = (width - 16.0) * t;
 
     let drag_set = on_set.clone();
+    let drag_id = id.clone();
     let drag = move |event: &gpui::DragMoveEvent<SliderDrag>, window: &mut Window, cx: &mut App| {
-        let drag_id = event.drag(&*cx).0;
-        if drag_id != id {
+        let current = event.drag(&*cx).0.clone();
+        if current != drag_id {
             return;
         }
         let x = event.event.position.x - event.bounds.left();
@@ -83,7 +85,7 @@ pub fn slider(
                 .w(px(width))
                 .h(px(4.0))
                 .rounded(px(2.0))
-                .bg(rgba(0xFFFFFF1F)),
+                .bg(theme::ink_rgba(0x1F)),
         )
         .child(
             div()
@@ -103,7 +105,7 @@ pub fn slider(
                 .w(px(16.0))
                 .h(px(14.0))
                 .rounded(px(7.0))
-                .bg(rgba(0xFFFFFFFF))
+                .bg(theme::text())
                 .shadow_sm(),
         )
         .child(cells)
@@ -118,8 +120,8 @@ pub fn card() -> Div {
     div()
         .rounded(px(16.0))
         .border_1()
-        .border_color(rgba(0xFFFFFF14))
-        .bg(rgba(0xFFFFFF08))
+        .border_color(theme::border())
+        .bg(theme::panel())
         .shadow(vec![
             BoxShadow {
                 color: hsla(0.0, 0.0, 0.0, 0.28),
@@ -141,7 +143,7 @@ pub fn card_pad() -> Div {
 }
 
 pub fn divider() -> AnyElement {
-    div().h(px(1.0)).w_full().bg(rgba(0xFFFFFF0F)).into_any_element()
+    div().h(px(1.0)).w_full().bg(theme::separator()).into_any_element()
 }
 
 pub fn page_title(title: &'static str, subtitle: &'static str) -> AnyElement {
@@ -263,16 +265,20 @@ pub fn button_with_id(
     let label: SharedString = label.into();
     let element_id: SharedString = id.into();
     let (bg, fg, border) = match tone {
-        Tone::Primary => (theme::accent_packed(0xFF), 0xFFFFFFFF, 0x00000000),
-        Tone::Ghost => (0xFFFFFF0F, theme::TEXT, theme::BORDER),
-        Tone::Danger => (0xF871711F, 0xF87171, 0xF8717155),
-        Tone::Subtle => (0x00000000, theme::TEXT_DIM, 0x00000000),
+        Tone::Primary => (theme::accent_packed(0xFF), theme::accent_fg_u32(), 0),
+        Tone::Ghost => (theme::ink_packed(0x0F), theme::text_u32(), theme::border_packed()),
+        Tone::Danger => (
+            theme::alpha_color(theme::Role::Error, 0x1F),
+            theme::error_u32(),
+            theme::alpha_color(theme::Role::Error, 0x55),
+        ),
+        Tone::Subtle => (0, theme::dim_u32(), 0),
     };
     let hover = match tone {
-        Tone::Primary => theme::accent_bright_packed(0xFF),
-        Tone::Ghost => 0xFFFFFF1A,
-        Tone::Danger => 0xF8717133,
-        Tone::Subtle => 0xFFFFFF0F,
+        Tone::Primary => theme::accent_hover_packed(),
+        Tone::Ghost => theme::ink_packed(0x1A),
+        Tone::Danger => theme::alpha_color(theme::Role::Error, 0x33),
+        Tone::Subtle => theme::ink_packed(0x0F),
     };
     div()
         .id(element_id)
@@ -296,6 +302,53 @@ pub fn button_with_id(
         .into_any_element()
 }
 
+/// Compact action used inside dense cards (theme presets, profile rows). It
+/// keeps the same tone language as the main button without forcing a 40 px
+/// control into a 200 px card.
+pub fn button_compact(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    tone: Tone,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let label: SharedString = label.into();
+    let (bg, fg, border) = match tone {
+        Tone::Primary => (theme::accent_packed(0xFF), theme::accent_fg_u32(), 0),
+        Tone::Ghost => (theme::ink_packed(0x0F), theme::text_u32(), theme::border_packed()),
+        Tone::Danger => (
+            theme::alpha_color(theme::Role::Error, 0x1F),
+            theme::error_u32(),
+            theme::alpha_color(theme::Role::Error, 0x55),
+        ),
+        Tone::Subtle => (0, theme::dim_u32(), 0),
+    };
+    let hover = match tone {
+        Tone::Primary => theme::accent_hover_packed(),
+        Tone::Ghost => theme::ink_packed(0x1A),
+        Tone::Danger => theme::alpha_color(theme::Role::Error, 0x33),
+        Tone::Subtle => theme::ink_packed(0x0F),
+    };
+    div()
+        .id(id.into())
+        .flex()
+        .items_center()
+        .justify_center()
+        .h(px(30.0))
+        .px(px(10.0))
+        .rounded(px(8.0))
+        .bg(rgba(bg))
+        .when(border != 0, |el| el.border_1().border_color(rgba(border)))
+        .text_size(theme::tiny())
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(fg))
+        .cursor_pointer()
+        .hover(move |s| s.bg(rgba(hover)))
+        .active(|s| s.opacity(0.82))
+        .on_click(on_click)
+        .child(label)
+        .into_any_element()
+}
+
 pub fn switch(
     id: impl Into<SharedString>,
     on: bool,
@@ -306,13 +359,17 @@ pub fn switch(
         .w(px(46.0))
         .h(px(26.0))
         .rounded(px(13.0))
-        .bg(if on { theme::accent_rgba(0xFF) } else { rgba(0xFFFFFF1F) })
+        .bg(if on {
+            theme::accent_rgba(0xFF)
+        } else {
+            theme::ink_rgba(0x1F)
+        })
         .cursor_pointer()
         .hover(move |s| {
             if on {
-                s.bg(rgba(0x9D74FFFF))
+                s.bg(theme::accent_hover())
             } else {
-                s.bg(rgba(0xFFFFFF2A))
+                s.bg(theme::ink_rgba(0x2A))
             }
         })
         .on_click(on_click)
@@ -323,7 +380,11 @@ pub fn switch(
                 .mt(px(3.0))
                 .ml(px(if on { 23.0 } else { 3.0 }))
                 .rounded(px(10.0))
-                .bg(rgba(0xFFFFFFFF))
+                .bg(if on {
+                    theme::accent_fg()
+                } else {
+                    theme::text()
+                })
                 .when(on, |el| el.shadow_sm()),
         )
         .into_any_element()
@@ -420,7 +481,7 @@ pub fn logo_mark(size: f32) -> AnyElement {
             div()
                 .text_size(px(size * 0.46))
                 .font_weight(FontWeight::BOLD)
-                .text_color(rgba(0xFFFFFFFF))
+                .text_color(theme::accent_fg())
                 // Same 0.6% optical nudge as tools/make_logo_icon.py: a V's
                 // mass sits in the upper strokes, so a text-centred glyph reads
                 // high. Keep the window icon and this mark identical.

@@ -759,10 +759,17 @@ bool NvDlssnr::Collect(std::vector<uint8_t>& out, std::string& detail) {
     return true;
 }
 
-bool NvDlssnr::Process(const uint8_t* rgba, int width, int height, std::vector<uint8_t>& out,
-                       std::string& detail) {
-    if (pending_ && !Collect(out, detail)) {
-        return false;
+bool NvDlssnr::Process(const uint8_t* rgba, int width, int height,
+                       std::vector<uint8_t>& out, std::string& detail) {
+    if (pending_) {
+        // The caller may pass the same buffer as input and output to avoid a
+        // second 8 MB copy. The pending result is obsolete once a newer input
+        // is submitted, so collect it into a discard buffer first rather than
+        // overwriting the input before Submit() has copied it.
+        std::vector<uint8_t> discard;
+        if (!Collect(discard, detail)) {
+            return false;
+        }
     }
     if (!Submit(rgba, width, height, detail)) {
         return false;

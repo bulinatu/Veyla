@@ -48,6 +48,9 @@ struct SystemInfo {
     bool fsr_fg = false;
     std::wstring fsr_dir;
     std::wstring nr_dir;
+    // Folder that contains nvngx_dlssg.dll. Usually the NVIDIA driver's NGX
+    // core directory; a packaged NeuralScreen runtime can override it.
+    std::wstring dlssg_dir;
     std::wstring exe_dir;
 };
 

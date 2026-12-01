@@ -31,6 +31,7 @@ ApplyScope ClassifySettingsChange(const AppSettings& before, const AppSettings& 
     // Console/session and stream transport are negotiated when the session
     // starts. Changing them during a stream cannot take effect live.
     if (a.console.name != b.console.name || a.console.address != b.console.address ||
+        a.console.address_override != b.console.address_override ||
         a.console.fps != b.console.fps ||
         a.console.auto_discover != b.console.auto_discover ||
         a.console.auto_reconnect != b.console.auto_reconnect ||

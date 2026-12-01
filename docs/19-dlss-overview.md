@@ -125,9 +125,10 @@ in the NR pipe reader.
 - It does not run Multi Frame Generation beyond what the NeuralScreen worker
   sustains; DLSS Frame Generation 2x is the stable path, and DLSS SR can feed
   it at the render resolution. NVIDIA VFG 2x is a separate, legacy path.
-- It does not ship NVIDIA's DLLs. `nvngx_dlss.dll` and `nvngx_dlssnr.dll` are
-  user-supplied; `scripts/install-ngx-runtime.ps1` and
-  `scripts/install-nr-runtime.ps1` copy them into place.
+- It ships only the signed NVIDIA DLSS SR object-code runtime (`nvngx_dlss.dll`)
+  under the NVIDIA RTX SDKs License. The NeuralScreen NR/FG worker runtime is
+  user-supplied and is not redistributed; the UI reports it as unavailable when
+  it is absent.
 
 ## Sources
 

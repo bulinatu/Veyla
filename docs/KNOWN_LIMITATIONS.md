@@ -1,4 +1,39 @@
-# Known limitations - 1.0
+# Known limitations - 3.0.0-beta20
+
+## Release Candidate (3.0.0-beta20)
+
+- **Neural Rendering runtime is not bundled.** NeuralScreen's worker and
+  `nvngx_dlssnr.dll` are licensed under PolyForm Strict 1.0.0 (noncommercial,
+  no redistribution without permission) and the NR DLL is a signature-mismatched
+  310.8 build. The app keeps the capability when a user installs a runtime and
+  points `BRP_NR_DIR` at it; otherwise the UI reports NR as unavailable. DLSS-G
+  2x still uses the signed NVIDIA driver runtime.
+- **DLSS-G above 2x needs the optional SM86 proxy.** It is user-supplied for
+  the same reason; the package does not include it, so the multiplier stays at
+  the driver-supported 2x.
+- **FSR SR worker is probe-validated, not AMD-end-to-end validated.** No AMD
+  hardware was available. FSR-G remains in-process.
+- **Optical Flow is blocked on driver 32.0.16.2124** by an NVIDIA runtime
+  `Close()` failure; the global-motion fallback is used.
+- **First enhanced frame** still pays roughly 0.5 s of NGX warm-up in the
+  measured session; steady-state latency is at the Phase 2.7 reference.
+- **Authenticode signing remains pending.** No trusted code-signing certificate
+  was available. The setup and payload executables are validly signed by the
+  Veyla release RSA key but are `NotSigned` to Windows; SmartScreen may warn.
+  See `docs/31-release-signing.md`.
+- **AGPL source publication remains pending.** The local source archive and
+  `.sha256` sidecar are prepared and verified, but public distribution must
+  publish them (or a compliant written offer) with the binaries.
+- **Active-stream update protection is validated.** On a live PS5 session the
+  update card and download remained available, Install was rejected with
+  "Disconnect before installing the update", no setup process started, and the
+  stream continued. After disconnect, the isolated staging install accepted the
+  update and restarted at beta21.
+- **Protected custom installation paths** require a writable destination or a
+  manual administrator launch; automatic UAC relaunch is not implemented.
+- **Standalone ZIP is optional.** It is a portable payload copy, not the
+  supported install/update path; use the signed setup for installation,
+  updates, repair and uninstall.
 
 ## Inputs that do not exist in a video stream
 

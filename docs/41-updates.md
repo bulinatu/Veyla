@@ -1,3 +1,9 @@
+# 41 - Updates (historical 2.6/2.7)
+
+> Historical design. Veyla 3.0.0 uses the unified signed setup documented in
+> `docs/30-updates.md`; this file describes the old delta updater and is kept
+> for release archaeology.
+
 # In-app updates through GitHub Releases
 
 The shell checks a GitHub repository's releases, compares the tag with its own

@@ -49,6 +49,10 @@ public:
     bool Initialize(ID3D11Device* device, ID3D11DeviceContext* context, int in_width,
                     int in_height, int out_width, int out_height, int preset, int quality,
                     std::string& detail);
+    // True when the live feature already has exactly this configuration. Lets
+    // the reconnect path reuse SR without recreating its shared outputs.
+    bool Matches(int in_width, int in_height, int out_width, int out_height, int preset,
+                 int quality) const;
 
     // Copies the last SR output back to CPU RGBA (target resolution). Waits for
     // the submission that is still in flight first.
@@ -65,6 +69,11 @@ public:
     // NT shared handle for the last returned DX11 output texture. The DX12
     // surface opens it and samples it without a readback.
     HANDLE SharedHandle() const;
+    // Stable per-slot NT handles and current slot, for a process-isolated
+    // consumer. Valid until Shutdown().
+    HANDLE output_handle(int slot) const;
+    int output_slot_count() const { return kOutputSlots; }
+    int last_output_slot() const { return last_output_slot_; }
     // The D3D12 device NGX was initialized with. Native DLSS-G must run on the
     // same device; a second NGX Init with another device is rejected.
     ID3D12Device* device12() const { return device12_.Get(); }
@@ -75,6 +84,9 @@ public:
     int out_width() const { return out_width_; }
     int out_height() const { return out_height_; }
     const std::string& status() const { return status_; }
+    // Veyla-owned D3D11/D3D12 texture bytes for this feature (NGX-internal
+    // allocations are not included).
+    std::uint64_t resource_bytes() const;
 
     void Shutdown();
 

@@ -1,82 +1,135 @@
-# 30 - Updates
+# 30 - Unified installer and updates
 
-Status: **working** (19 Nov 2026). Two artefacts per release:
+Status: Veyla 3.0.0 uses one installer for initial install, updates, repair and
+uninstall. There is no separate patch application engine.
 
-| Artefact | Use |
-| --- | --- |
-| `BetterRemotePlay-<version>-standalone.zip` | Clean install; the whole app. |
-| `BetterRemotePlay-<version>-update.zip` | Patch for someone who already has the previous version. |
+## Operating modes
 
-## For the person receiving it
+The same `veyla-setup.exe` executable accepts:
 
-1. Close BetterRemotePlay.
-2. Extract the update zip **into the app folder** (where `brp.exe` is).
-3. Run `update.exe`. It copies the changed files over, removes obsolete ones,
-   writes `version.txt` and starts the app.
+| Mode | Invocation | UI |
+|---|---|---|
+| Install | double-click, or `--mode=install` | full wizard |
+| Update | `--mode=update --dir=<install> --wait-pid=<pid> --version=<version>` | compact progress |
+| Repair | `--mode=repair --dir=<install>` | verify/restore confirmation |
+| Uninstall | `--mode=uninstall --dir=<install>` | confirmation + optional user-data removal |
+| Maintenance | running the installed `veyla-setup.exe` | Repair / Uninstall |
 
-`update.exe --no-launch` applies the patch without starting the app.
-`update.exe --dir=<path>` targets another folder.
+Unknown arguments are rejected. Update/repair/uninstall require an existing
+installation manifest; an arbitrary `--dir` cannot trigger destructive work.
 
-The updater refuses to run while `brp.exe` is open and says so instead of
-half-copying files onto a locked executable.
+## Installer package
 
-## For the person building it
+`tools/build_installer.ps1` builds `Veyla-<version>-setup.exe` from the packaged
+payload. The setup contains:
 
-After packaging a release:
+- A GPUI wizard using the Veyla theme.
+- A ZIP payload of the Release folder.
+- `install-manifest.txt` with the SHA-256 and size of every installed file.
+- `install-manifest.sig`, an RSA signature of the manifest.
+- A `VYLSET01` footer with the embedded payload offset and length.
+- A detached `Veyla-<version>-setup.exe.sig` for the application's pre-launch
+  check (version + setup SHA-256 + RSA signature).
 
+The signing private key is not in the repository. Packaging requires
+`-SigningKey` and fails without it. The installer and engine embed only the
+public key. The same build can also Authenticode-sign the three payload
+executables and the final setup; see
+[`31-release-signing.md`](31-release-signing.md). Authenticode is applied
+before the manifest is hashed and the detached `.sig` is written last, so the
+two signature layers cannot invalidate each other.
+
+## In-app update flow
+
+1. Settings > Updates checks GitHub Releases. The check finds the exact
+   `Veyla-<tag>-setup.exe` and `Veyla-<tag>-setup.exe.sig` assets; a release
+   without the signature asset is rejected instead of silently doing nothing.
+2. Veyla downloads both into `%TEMP%`.
+3. The engine verifies the signed setup hash, version and `VYLSET01` footer
+   before reporting the package as ready. A cached pair is re-verified and
+   discarded if it belongs to an older build; a truncated or corrupt download
+   is removed immediately.
+4. The user presses Install; if a Remote Play session is active, the engine
+   refuses with "Disconnect before installing an update." The launcher also
+   blocks the action while its status says streaming.
+5. The setup starts, confirms the hand-off with the `update-launched` bridge
+   event, and only then does Veyla quit. A rejected package or a setup launch
+   failure leaves Veyla open with the error.
+6. The downloaded setup opens in compact update mode and waits for the
+   launcher/engine/worker to exit.
+7. The installer verifies its embedded manifest, stages changed files, backs up
+   only changed/obsolete files, applies them with file-level replacement, and
+   verifies every installed hash.
+8. On success it records the version, updates shortcuts/registry if needed and
+   offers to restart Veyla. On failure it restores the backup and writes
+   `update-failed.txt` plus `%TEMP%\veyla-setup.log`.
+
+The setup is downloaded to `%TEMP%`, so the installed `veyla-setup.exe` can be
+replaced while the update runs. That is the installer self-update path.
+
+## Repair
+
+Repair uses the same payload and manifest. It verifies every file, replaces
+missing or corrupt files, and leaves settings/profiles untouched. If the
+installed manifest itself is missing or invalid, run the setup again; repair
+will restore a verified installation from the embedded payload.
+
+## Uninstall
+
+Uninstall requires the signed installed manifest and removes only files named
+in it, plus the installer/manifest/state files. It removes installer-created
+Start Menu/Desktop shortcuts only when their target points inside the install
+folder, removes the HKCU Installed Apps registration, and leaves
+`%APPDATA%\BetterRemotePlayNext` intact by default. A separate, explicit
+checkbox removes that settings folder.
+
+Because a running uninstaller cannot delete its own executable, an uninstall
+started from the installed folder copies the setup to `%TEMP%`, relaunches it
+with `--from-temp`, and the temp copy removes the installation and schedules
+its own deletion.
+
+## Shortcuts and registration
+
+- Default install: `%LOCALAPPDATA%\Programs\Veyla` (per-user, no elevation).
+- Start Menu: `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Veyla.lnk`.
+- Desktop: `%USERPROFILE%\Desktop\Veyla.lnk`.
+- Installed Apps: `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Veyla`,
+  with Uninstall and Modify (repair) commands.
+- Taskbar pinning is not forced; the completion screen explains the supported
+  right-click > Pin to taskbar action.
+
+## Validation
+
+Covered by `installer` engine tests run headlessly:
+
+- clean install to a custom path;
+- shortcut and registry creation;
+- repair of a deleted worker;
+- update from beta20 to beta21 with unchanged files preserved;
+- downgrade rejection;
+- failed read-only file replacement and rollback;
+- uninstall preserving `%APPDATA%`, with self-copy from the installed folder;
+- signed hash verification probe (valid, wrong version and tampered setup).
+
+The in-app path was exercised against a loopback staging release with the real
+engine and launcher: the check found beta21, the signed setup and `.sig` were
+downloaded, the UI moved to ready, the hand-off quit the launcher, the setup
+applied the update, and the restarted app displayed `Veyla 3.0.0-beta21`.
+Negative staging cases rejected a missing signature, an invalid signature, a
+wrong version, a corrupted setup and a truncated download.
+
+The test endpoint override is compile-time only:
+
+```powershell
+cmake -S . -B build-perf -DBRP_UPDATE_TEST_API_BASE=http://127.0.0.1:8765
 ```
-powershell -File tools\make_update.ps1 `
-    -BaselineZip dist\BetterRemotePlay-0.3-standalone.zip `
-    -NewFolder   dist\BetterRemotePlay `
-    -Version     0.4
-```
 
-It extracts the baseline zip, compares every file by SHA-256, and writes:
+It accepts loopback HTTP URLs only and is empty in every release build. The
+normal build continues to use `https://api.github.com`.
 
-- `update.exe` (built from `tools/brp_update`, target `brp_update`)
-- `payload\` with only new and changed files, relative paths kept
-- `delete.txt` for files that no longer exist (omitted when empty)
-- `version.txt`
-
-The full package now also contains `update.exe` at the root, so future patches
-only need `payload`, `delete.txt` and `version.txt`; bundling it again is
-harmless.
-
-## Measured
-
-0.3 (the 14:28 package) -> 0.4:
-
-```
-Added 0, changed 2 (brp.exe, README.txt), deleted 0
-Patch size: 0.6 MB
-```
-
-Applied to an extracted 0.3 folder: copied 2 files, wrote version 0.4, removed
-`payload` and `delete.txt`, and every file matched the 0.4 package byte for byte
-(`files_differ=0`).
-
-## Limits
-
-- A patch only makes sense from the exact baseline it was built against. From a
-  much older build the patch simply contains more files; from a newer build it
-  may revert changes, so say which version the patch is for.
-- `update.exe` does not verify signatures or roll back. Keep the previous full
-  zip if you need to recover.
-- Files are compared by size first and hash second, so a same-size change is
-  still caught.
-
-## Single-file update.exe (0.4.1)
-
-Since 0.4.1 the patch is one executable instead of a zip of files:
-
-```
-BetterRemotePlay-0.4.1-update.exe
-```
-
-`tools\make_update.ps1` packs the changed files into a zip, appends it to
-`brp_update.exe`, then writes a 24-byte footer (`BRPUP01`, offset, size).
-
-Run it in the app folder. It reads its own tail, extracts the zip with
-`tar.exe`, removes `_delete.txt` entries, writes `version.txt` from
-`_version.txt`, deletes the markers and starts the app. The older folder form
-(`payload\`) still works if someone has an old patch zip.
+The active-stream install rejection is covered by seven foundation-test cases
+for the engine predicate and a launcher unit test for `Status::is_live()`.
+It was also exercised against a live PS5 session: the update was available and
+downloaded while streaming, Install was rejected with the actionable message,
+no setup process started, and the stream continued. After disconnect, the
+isolated staging install accepted the update and restarted at beta21.

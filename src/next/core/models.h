@@ -25,12 +25,49 @@ struct GeneralSettings {
 
 struct ConsoleSettings {
     std::string name;
+    // Active host mirror; owned by StreamingService and written back to the
+    // settings file. Do not use this field to select a console.
     std::string address;
+    // User-entered candidate for an explicit manual-host action.
+    std::string manual_address;
+    // Mirror of the committed profile's manual-host state.
+    bool address_override = false;
     int fps = 60;
     bool auto_discover = true;
     bool auto_reconnect = true;
     int reconnect_delay_ms = 1500;
 };
+
+inline void ApplyConsoleMirror(ConsoleSettings& target,
+                               const ConsoleSettings& mirror) {
+    if (!mirror.name.empty()) {
+        target.name = mirror.name;
+    }
+    target.address = mirror.address;
+    target.address_override = mirror.address_override;
+}
+
+inline void MigrateConsoleSettings(ConsoleSettings& target,
+                                   const std::string& committed_host,
+                                   const std::string& manual_host,
+                                   bool use_manual_host) {
+    const std::string previous_address = target.address;
+    if (use_manual_host) {
+        target.address = manual_host;
+        target.address_override = true;
+        if (target.manual_address.empty()) {
+            target.manual_address = manual_host;
+        }
+        return;
+    }
+    target.address_override = false;
+    target.address = committed_host;
+    if (!previous_address.empty() &&
+        previous_address != committed_host &&
+        target.manual_address.empty()) {
+        target.manual_address = previous_address;
+    }
+}
 
 struct StreamingSettings {
     Resolution input = Resolution::Native;
@@ -213,12 +250,27 @@ struct StreamSnapshot {
     bool pairing = false;
     bool discovering = false;
     bool has_credentials = false;
+    // A failed connect can be retried without changing the profile. The hint is
+    // user-facing when the console is still releasing the previous session.
+    bool retry_eligible = false;
+    bool auto_retry = false;
+    std::string failure;
+    std::string retry_hint;
     std::string console_name;
     std::string console_address;
     std::string target_id;
     std::string state;  // idle, connecting, streaming, failed
     std::string message;
+    // Monotonic observation key for UI notifications. `kind` is progress,
+    // success or error; `age_ms` lets a shell that reconnects late ignore an
+    // old result instead of replaying it as if it just happened.
+    std::uint64_t message_seq = 0;
+    std::string message_kind = "progress";
+    double message_age_ms = 0.0;
     std::string pairing_message;
+    std::uint64_t pairing_seq = 0;
+    std::string pairing_kind = "progress";
+    double pairing_age_ms = 0.0;
     std::string codec;
     std::string decoder;
     int source_width = 0;
@@ -231,6 +283,17 @@ struct StreamSnapshot {
     int decoder_drops = 0;
     int encoded_drops = 0;
     int idr_requests = 0;
+    // Queue-pressure correlation (decoded queue >= 3).
+    int queue3_events = 0;
+    int queue3_fresh_drops = 0;
+    int queue3_stale_drops = 0;
+    int queue3_duplicate_drops = 0;
+    int queue_pressure_peak = 0;
+    // Transport recovery from libchiaki, kept separate from Veyla-issued IDR
+    // requests above.
+    int fec_failures = 0;
+    int chiaki_idr_recoveries = 0;
+    int recovered_frames = 0;
     double decode_ms = 0.0;
     double decode_ms_max = 0.0;
 };

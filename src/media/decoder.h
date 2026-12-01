@@ -4,15 +4,34 @@
 #include <string>
 #include <vector>
 #include <atomic>
+#include <deque>
+#include <memory>
+
+#include "cpu_frame_pool.h"
+#include "gpu_frame_lease.h"
 
 namespace brp::media {
+
+struct GpuFrameRing;
+
+// A video-processor failure is session-scoped: a new stream must get a fresh
+// attempt instead of inheriting the previous session's swscale fallback.
+inline void ResetVideoProcessorAttempt(bool& failed, bool& logged) {
+    failed = false;
+    logged = false;
+}
 
 struct DecodedFrame {
     int width = 0;
     int height = 0;
     bool pq = false;             // source transfer is PQ (HDR10)
-    // steady_clock, when the decoder produced this frame. Packet arrival is
-    // tracked separately by the encoded queue (encwait); this is not packet age.
+    // Monotonic session-local identity. Carried through NR/SR/FG so a late
+    // presentation can be correlated with the exact decoded source frame.
+    std::uint64_t id = 0;
+    // steady_clock when the encoded unit entered the decode queue (best
+    // available source-arrival proxy), and when the decoder produced the
+    // frame. Packet arrival is tracked separately by the encoded queue.
+    double source_ms = 0.0;
     double decoded_ms = 0.0;
     std::vector<uint8_t> rgba;  // tightly packed RGBA
     std::uint64_t content_hash = 0;  // legacy; duplicate uses a grey signature
@@ -22,12 +41,54 @@ struct DecodedFrame {
     // stream may discard these first when a queue backlog needs trimming.
     bool near_duplicate = false;
     // When set, the picture already exists as an RGBA texture on the shared
-    // device and rgba is empty. The view is owned by the decoder's ring and
-    // stays valid across frames.
+    // device and rgba is empty. gpu_lease keeps the ring, SRV, NT handle and
+    // shared fence alive while this frame is queued or presented.
     void* gpu_view = nullptr;   // ID3D11ShaderResourceView*
-    // NT shared handle for the same texture, for a DX12 presenter. Owned by
-    // the decoder's ring, like gpu_view.
+    // NT shared handle for the same texture, for a DX12 presenter.
     void* gpu_shared = nullptr;
+    // Producer fence handle/value. The DX12 consumer must wait for this value
+    // before sampling the shared texture.
+    void* gpu_fence = nullptr;  // HANDLE, owned by the leased ring
+    std::uint64_t gpu_fence_value = 0;
+    std::shared_ptr<GpuFrameLease> gpu_lease;
+    // The RGBA vector is borrowed from this pool while this frame owns it. The
+    // vector is returned only when the frame is destroyed or replaced.
+    std::shared_ptr<CpuFramePool> cpu_pool;
+
+    DecodedFrame() = default;
+    DecodedFrame(const DecodedFrame&) = delete;
+    DecodedFrame& operator=(const DecodedFrame&) = delete;
+    DecodedFrame(DecodedFrame&&) noexcept = default;
+    DecodedFrame& operator=(DecodedFrame&& other) noexcept {
+        if (this == &other) {
+            return *this;
+        }
+        ReleaseCpuBuffer();
+        width = other.width;
+        height = other.height;
+        pq = other.pq;
+        id = other.id;
+        source_ms = other.source_ms;
+        decoded_ms = other.decoded_ms;
+        rgba = std::move(other.rgba);
+        content_hash = other.content_hash;
+        duplicate = other.duplicate;
+        near_duplicate = other.near_duplicate;
+        gpu_view = other.gpu_view;
+        gpu_shared = other.gpu_shared;
+        gpu_fence = other.gpu_fence;
+        gpu_fence_value = other.gpu_fence_value;
+        gpu_lease = std::move(other.gpu_lease);
+        cpu_pool = std::move(other.cpu_pool);
+        return *this;
+    }
+    ~DecodedFrame() { ReleaseCpuBuffer(); }
+
+    void ReleaseCpuBuffer() {
+        if (cpu_pool && !rgba.empty()) {
+            cpu_pool->Give(std::move(rgba));
+        }
+    }
 };
 
 enum class StreamCodec { H264, Hevc };
@@ -101,14 +162,25 @@ public:
     bool need_keyframe() const { return need_keyframe_; }
     void clear_keyframe_request() { need_keyframe_ = false; }
 
+    // CPU RGBA pool counters. Exposed for diagnostics and deterministic tests;
+    // not written to disk per frame.
+    CpuFramePoolStats cpu_pool_stats() const {
+        return cpu_pool_ ? cpu_pool_->Stats() : CpuFramePoolStats{};
+    }
+
 private:
     bool InitCodec(const void* codec, const void* params, std::string& error);
     bool Drain(DecodedFrame& frame);
+    // Correct EAGAIN receive-and-retry: drain one ready output frame into the
+    // pending queue, then let Feed retry the unsent packet. Bounded to one
+    // frame because the live loop calls Receive immediately after Feed.
+    bool DrainPendingFrame();
     bool Convert(const void* frame, DecodedFrame& out);
     bool ClassifySample(const std::vector<std::uint8_t>& sample,
                         bool& near_duplicate);
     void ReleaseVideoProcessor();
     bool ConvertWithVideoProcessor(const void* frame_ptr, DecodedFrame& out);
+    void EnsureCpuFrame(DecodedFrame& out, std::size_t bytes);
 
     void* format_ = nullptr;       // AVFormatContext*
     void* codec_ = nullptr;        // AVCodecContext*
@@ -118,6 +190,10 @@ private:
     void* hw_device_ = nullptr;    // AVBufferRef* (D3D11VA)
     void* sw_frame_ = nullptr;     // AVFrame* for hw->system transfer
     void* parser_ = nullptr;       // AVCodecParserContext*
+    // A frame drained to satisfy avcodec_send_packet's EAGAIN contract. It is
+    // returned by Receive() before the decoder is drained again, preserving
+    // frame order without silently discarding the rejected access unit.
+    std::deque<DecodedFrame> pending_frames_;
     // D3D11 video-processor colour conversion (borrowed device, owned objects).
     void* vp_device_ = nullptr;    // ID3D11VideoDevice* (owned by the hw device)
     void* vp_context_ = nullptr;   // ID3D11VideoContext* (owned by the hw device)
@@ -125,11 +201,17 @@ private:
     void* vp_enum_ = nullptr;      // ID3D11VideoProcessorEnumerator*
     void* vp_processor_ = nullptr; // ID3D11VideoProcessor*
     void* vp_out_ = nullptr;       // ID3D11Texture2D* (RGBA render target)
+    void* vp_out_view_ = nullptr;  // cached output view for vp_out_
     void* vp_stage_ = nullptr;     // ID3D11Texture2D* (RGBA staging)
-    void* vp_gpu_tex_[2] = {nullptr, nullptr};
-    void* vp_gpu_srv_[2] = {nullptr, nullptr};
-    void* vp_gpu_handle_[2] = {nullptr, nullptr};
-    int vp_gpu_slot_ = 0;
+    // GPU-only RGBA ring. The ring owns the textures, SRVs, NT handles and the
+    // producer fence; each decoded frame holds a lease that keeps it alive.
+    std::shared_ptr<GpuFrameRing> gpu_ring_;
+    bool gpu_ring_failed_ = false;
+    bool gpu_lease_pressure_logged_ = false;
+    // Session-scoped CPU frame storage. DecodedFrame holds a shared reference
+    // while it owns a vector, so disconnect can shut the pool down without
+    // waiting for outstanding consumers.
+    std::shared_ptr<CpuFramePool> cpu_pool_;
     void* external_device_ = nullptr;   // borrowed ID3D11Device*
     void* external_context_ = nullptr;  // borrowed ID3D11DeviceContext*
     std::atomic<bool> cpu_pixels_{true};
@@ -138,6 +220,7 @@ private:
     // even when re-encoding changes the pixels by a few levels, which an exact
     // hash cannot do.
     std::vector<std::uint8_t> last_sample_;
+    std::vector<std::uint8_t> sample_scratch_;
     bool have_sample_ = false;
     // Difference between the last two distinct frames. A repeated frame is
     // only marked when it is much closer to its predecessor than normal

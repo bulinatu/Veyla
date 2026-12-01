@@ -1,6 +1,6 @@
 //! Bridge to the C++ stream engine.
 //!
-//! The engine (`brpnext-engine.exe --engine --bridge-port N`) owns streaming,
+//! The engine (`veyla-engine.exe --engine --bridge-port N`) owns streaming,
 //! decode, audio, input, DLSS and the in-stream overlay. The shell owns the
 //! window and the settings UI. Commands are plain lines over a loopback TCP
 //! socket; status snapshots come back as `S <json>`.
@@ -109,6 +109,10 @@ pub struct Shared {
     pub consoles_rev: u64,
     pub psn_url: Option<String>,
     pub events: Vec<String>,
+    /// Set once the engine confirms that the setup process started. The shell
+    /// quits only after this is true, so a rejected signature or a failed
+    /// launch leaves the app open with an explanation.
+    pub update_launched: bool,
 }
 
 struct EngineInner {
@@ -136,6 +140,7 @@ impl Engine {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            .env("VEYLA_PARENT_PID", std::process::id().to_string())
             .spawn()
             .ok()?;
         let (tx, rx) = mpsc::channel::<String>();
@@ -192,6 +197,10 @@ impl Engine {
                         crate::model::log_line("bridge: event overlay-toggle");
                         let mut state = state.lock().unwrap();
                         state.events.push("overlay-toggle".to_string());
+                    } else if body == "update-launched" {
+                        crate::model::log_line("bridge: event update-launched");
+                        let mut state = state.lock().unwrap();
+                        state.update_launched = true;
                     } else if let Ok(value) = serde_json::from_str::<Value>(body) {
                         match value.get("kind").and_then(Value::as_str) {
                             Some("profiles") => {
@@ -367,15 +376,9 @@ pub fn engine_path() -> Option<PathBuf> {
     }
     let exe = std::env::current_exe().ok()?;
     let dir = exe.parent()?.to_path_buf();
-    let mut candidates = vec![
-        dir.join("veyla-engine.exe"),
-        // Legacy name: lets a rebranded shell run beside an older engine.
-        dir.join("brpnext-engine.exe"),
-    ];
-    // ui/target/debug -> repository root
+    let mut candidates = vec![dir.join("veyla-engine.exe")];
+    // A source-tree `cargo run` or debug build finds the current engine here.
     candidates.push(dir.join(r"..\..\..\build-perf\Release\veyla-engine.exe"));
-    candidates.push(dir.join(r"..\..\..\build-perf\Release\brpnext-engine.exe"));
     candidates.push(dir.join(r"..\..\..\build\Release\veyla-engine.exe"));
-    candidates.push(dir.join(r"..\..\..\build\Release\brpnext-engine.exe"));
     candidates.into_iter().find(|path| path.exists())
 }

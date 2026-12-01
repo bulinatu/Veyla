@@ -56,6 +56,8 @@ src/media/ngx_state.cpp
     src/media/nv_vfx.cpp
     src/media/nv_dlss_sr.cpp
     src/media/nv_dlssnr.cpp
+    src/media/nr_async.cpp
+    src/media/ai_worker_client.cpp
     src/media/nv_reflex.cpp
     src/media/rgba_scale.cpp
 )
@@ -79,6 +81,23 @@ target_link_libraries(brp-bench PRIVATE brp_media)
 
 add_executable(dx12_video_probe tools/dx12_video_probe/main.cpp)
 target_link_libraries(dx12_video_probe PRIVATE brp_media)
+add_executable(nvof_probe tools/nvof_probe/main.cpp)
+target_link_libraries(nvof_probe PRIVATE brp_media)
+
+# Disposable AI worker: one process per Remote Play session. It owns the
+# NVIDIA/AMD enhancement runtimes and returns duplicated shared D3D12 handles.
+add_executable(veyla-ai-worker tools/ai_worker/main.cpp)
+target_link_libraries(veyla-ai-worker PRIVATE brp_media winmm)
+set_target_properties(veyla-ai-worker PROPERTIES OUTPUT_NAME "veyla-ai-worker")
+if (MSVC)
+    target_compile_options(veyla-ai-worker PRIVATE /W4 /permissive- /utf-8)
+endif()
+
+add_executable(ai_worker_probe tools/ai_worker_probe/main.cpp)
+target_link_libraries(ai_worker_probe PRIVATE brp_media)
+if (MSVC)
+    target_compile_options(ai_worker_probe PRIVATE /W4 /permissive- /utf-8)
+endif()
 target_compile_options(dx12_video_probe PRIVATE /Zi)
 target_link_options(dx12_video_probe PRIVATE /DEBUG)
 
@@ -102,12 +121,6 @@ if (MSVC)
     target_compile_options(brp-bench PRIVATE /W4 /permissive- /utf-8)
 endif()
 
-# --- updater (applies a patch zip over an installed folder) ------------------
-add_executable(brp_update tools/brp_update/main.cpp)
-target_link_libraries(brp_update PRIVATE shell32 bcrypt)
-if (MSVC)
-    target_compile_options(brp_update PRIVATE /W4 /permissive- /utf-8)
-endif()
 add_executable(vfx_probe tools/vfx_probe/main.cpp)
 target_link_libraries(vfx_probe PRIVATE brp_media)
 target_compile_options(vfx_probe PRIVATE /Zi)
@@ -166,46 +179,12 @@ add_library(brp_ui STATIC
 target_include_directories(brp_ui PUBLIC src)
 target_link_libraries(brp_ui PUBLIC brp_media d2d1 dwrite)
 
-add_executable(brp
-    src/main_app.cpp
-    src/app/app.cpp
-    src/session/profile.cpp
-    src/platform/gamepad.cpp
-    src/audio/audio_engine.cpp
-    src/net/reachability.cpp
-    src/session/discovery.cpp
-    src/session/psn_auth.cpp
-    src/session/streaming.cpp
-)
-# GUI subsystem: no console window on launch. main() is still the entry point.
-set_target_properties(brp PROPERTIES OUTPUT_NAME "veyla-legacy" WIN32_EXECUTABLE TRUE)
-if (MSVC)
-    target_link_options(brp PRIVATE /ENTRY:mainCRTStartup)
-endif()
-target_link_libraries(brp PRIVATE brp_ui brp_decode brp_session hid setupapi xinput ole32 avrt uuid ws2_32 winhttp shell32 bcrypt winmm)
-if(EXISTS "${CMAKE_SOURCE_DIR}/assets/fonts/NotoSans-Regular.ttf")
-    add_custom_command(TARGET brp POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_directory
-            "${CMAKE_SOURCE_DIR}/assets/fonts"
-            "$<TARGET_FILE_DIR:brp>/fonts")
-endif()
-
-# The NGX feature DLL must sit next to the executable for Magpie-style NGX
-# feature discovery. The runtime is user-supplied and gitignored.
-if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/nvidia-ngx/runtime/nvngx_dlss.dll")
-    add_custom_command(TARGET brp POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_SOURCE_DIR}/third_party/nvidia-ngx/runtime/nvngx_dlss.dll"
-            "$<TARGET_FILE_DIR:brp>/nvngx_dlss.dll")
-endif()
-
 # Diagnostic only: isolates D2D/D3D11 interop problems from app code.
 add_executable(d2d_probe tools/d2d_probe/main.cpp)
 target_link_libraries(d2d_probe PRIVATE d2d1 d3d11 dxgi)
 
 if (MSVC)
     target_compile_options(brp_ui PRIVATE /W4 /permissive- /utf-8)
-    target_compile_options(brp PRIVATE /W4 /permissive- /utf-8)
 endif()
 
 # --- Session layer: chiaki-ng registration subset -------------------------
@@ -451,7 +430,7 @@ target_sources(brp_session PRIVATE "${CMAKE_SOURCE_DIR}/src/session/holepunch_st
 target_sources(brp_session PRIVATE "${CHIAKI_ROOT}/lib/src/fec.c")
 
 # --- BetterRemotePlay Next foundation ---------------------------------------
-# Independent of the working brp.exe target. No Windows headers in core.
+# Independent of the graphical launcher. No Windows headers in core.
 add_library(brp_next_core STATIC
     src/next/config/flat_json.cpp
     src/next/config/settings.cpp
@@ -465,14 +444,25 @@ add_library(brp_next_core STATIC
     src/next/ui/theme.cpp
 )
 target_include_directories(brp_next_core PUBLIC src/next)
+target_link_libraries(brp_next_core PUBLIC bcrypt)
     target_compile_definitions(brp_next_core PRIVATE BRP_APP_VERSION="${BRP_APP_VERSION_STRING}")
 target_compile_definitions(brp_next_core PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
+# Test-only staging hook. Leave empty for every release build; when set, the
+# update service accepts only a loopback HTTP API base (for local E2E tests).
+set(BRP_UPDATE_TEST_API_BASE "" CACHE STRING "Loopback GitHub API base for update tests")
+if (BRP_UPDATE_TEST_API_BASE)
+    target_compile_definitions(brp_next_core PRIVATE "BRP_UPDATE_TEST_API_BASE=\"${BRP_UPDATE_TEST_API_BASE}\"")
+endif()
 if (MSVC)
     target_compile_options(brp_next_core PRIVATE /W4 /permissive- /utf-8)
 endif()
 
 add_executable(brp_next_tests src/next/tests/main.cpp)
 target_link_libraries(brp_next_tests PRIVATE brp_next_core)
+
+# Diagnostic: verifies the signed setup metadata used by the in-app updater.
+add_executable(update_verify_probe tools/update_verify_probe/main.cpp)
+target_link_libraries(update_verify_probe PRIVATE brp_next_core winhttp)
 if (MSVC)
     target_compile_options(brp_next_tests PRIVATE /W4 /permissive- /utf-8)
 endif()
@@ -494,6 +484,15 @@ target_link_libraries(brp_next_streaming PUBLIC
 if (MSVC)
     target_compile_options(brp_next_streaming PRIVATE /W4 /permissive- /utf-8)
 endif()
+
+add_executable(brp_next_streaming_tests
+    src/next/tests/streaming_service_tests.cpp
+)
+target_link_libraries(brp_next_streaming_tests PRIVATE brp_next_streaming)
+if (MSVC)
+    target_compile_options(brp_next_streaming_tests PRIVATE /W4 /permissive- /utf-8)
+endif()
+
 # --- BetterRemotePlay Next shell (Stage 3) -----------------------------------
 set(BRP_APP_ICON "${CMAKE_SOURCE_DIR}/assets/app.ico")
 configure_file(src/next/shell/app.rc.in "${CMAKE_CURRENT_BINARY_DIR}/app.rc" @ONLY)
@@ -511,18 +510,25 @@ set(BRP_NEXT_SHELL_SOURCES
     src/next/overlay/overlay_window.cpp
     "${CMAKE_CURRENT_BINARY_DIR}/app.rc"
 )
-add_executable(brpnext ${BRP_NEXT_SHELL_SOURCES})
-target_link_libraries(brpnext PRIVATE brp_next_core brp_next_streaming brp_ui brp_media comdlg32 shell32 winmm ws2_32 iphlpapi)
-set_target_properties(brpnext PROPERTIES OUTPUT_NAME "veyla-classic" WIN32_EXECUTABLE TRUE)
-if (MSVC)
-    target_compile_options(brpnext PRIVATE /W4 /permissive- /utf-8)
-endif()
-
 # Headless stream engine driven by the Rust/GPUI shell over the UI bridge.
-add_executable(brpnext-engine ${BRP_NEXT_SHELL_SOURCES})
-target_link_libraries(brpnext-engine PRIVATE brp_next_core brp_next_streaming brp_ui brp_media comdlg32 shell32 winmm ws2_32 iphlpapi)
-set_target_properties(brpnext-engine PROPERTIES OUTPUT_NAME "veyla-engine" WIN32_EXECUTABLE TRUE)
+add_executable(veyla-engine ${BRP_NEXT_SHELL_SOURCES})
+target_link_libraries(veyla-engine PRIVATE brp_next_core brp_next_streaming brp_ui brp_media comdlg32 shell32 winmm ws2_32 iphlpapi)
+set_target_properties(veyla-engine PROPERTIES OUTPUT_NAME "veyla-engine" WIN32_EXECUTABLE TRUE)
 if (MSVC)
-    target_compile_options(brpnext-engine PRIVATE /W4 /permissive- /utf-8)
+    target_compile_options(veyla-engine PRIVATE /W4 /permissive- /utf-8)
+endif()
+# The engine and its disposable worker need the NGX SR feature next to the
+# executable; the Rust launcher and packaging copy the remaining assets.
+if(EXISTS "${CMAKE_SOURCE_DIR}/third_party/nvidia-ngx/runtime/nvngx_dlss.dll")
+    add_custom_command(TARGET veyla-engine POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${CMAKE_SOURCE_DIR}/third_party/nvidia-ngx/runtime/nvngx_dlss.dll"
+            "$<TARGET_FILE_DIR:veyla-engine>/nvngx_dlss.dll")
+endif()
+if(EXISTS "${CMAKE_SOURCE_DIR}/assets/fonts/NotoSans-Regular.ttf")
+    add_custom_command(TARGET veyla-engine POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${CMAKE_SOURCE_DIR}/assets/fonts"
+            "$<TARGET_FILE_DIR:veyla-engine>/fonts")
 endif()
 

@@ -5,8 +5,10 @@
 #include "app/navigation.h"
 #include "audio/audio_engine.h"
 #include "core/models.h"
+#include "media/ai_worker_client.h"
 #include "media/decoder.h"
 #include "media/dx12_video.h"
+#include "session/adaptive.h"
 #include "overlay/overlay_window.h"
 #include "platform/gamepad.h"
 #include "platform/system_info.h"
@@ -18,6 +20,7 @@
 
 #include <atomic>
 #include <array>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <memory>
@@ -41,6 +44,7 @@ class AmdFsrFg;
 class NvDlssFg;
 class NvDlssSr;
 class NvDlssnr;
+class AsyncNeural;
 class NvReflex;
 }
 }  // namespace brp
@@ -102,13 +106,23 @@ private:
     bool EnsureFsr(int input_width, int input_height);
     bool EnsureDlssFgDx12(int width, int height);
     bool EnsureFsrFg(int width, int height);
+    void StopDlssFgDx12();
+    // Reconnect path: retain the NGX feature and its device/queue, drop only
+    // the stream-owned shared inputs and temporal history.
+    void SuspendDlssFgDx12();
     void StopFsrFg();
+    void LogGpuMemoryDetail(const char* tag);
     bool TickDlssFgDx12();
     bool EnsureDlssFg(int width, int height);
     void StopDlssFg();
     void RecordVideoShown();
     void ConnectStream();
     void DisconnectStream();
+    void SelectConsole(const ConsoleCandidate& candidate);
+    void ApplyManualConsoleAddress(const std::string& address);
+    void ClearManualConsoleAddress();
+    void SyncConsoleSettingsFromProfile();
+    void ResetConnectionIntent();
     void ToggleBorderlessFullscreen();
     void ApplyPresenterTarget();
     void BuildOverlayView();
@@ -138,6 +152,9 @@ private:
     bool Apply();
     void RefreshProfiles();
     void Toast(const std::wstring& text, bool error = false);
+    // Operation result for the bridge shell. `kind` is info, success or error;
+    // `action` lets the Rust toast offer the next step (currently "pairing").
+    void Notify(std::string text, const char* kind, std::string action = {});
     void ProbeIfNeeded(double now);
     void HandlePinInput();
     static LRESULT CALLBACK LowLevelKeyboardProc(int code, WPARAM wparam, LPARAM lparam);
@@ -184,6 +201,15 @@ private:
     std::wstring toast_text_;
     bool toast_error_ = false;
     double toast_until_ = 0.0;
+    // One UI-facing operation result channel. The sequence is the ordering
+    // key; the shell shows each result exactly once and never treats a stale
+    // service message as a new success.
+    std::uint64_t notice_seq_ = 0;
+    std::string notice_kind_ = "info";
+    std::string notice_text_;
+    std::string notice_action_;
+    std::chrono::steady_clock::time_point notice_at_{};
+    std::string last_apply_error_;
     std::uint64_t ui_frames_ = 0;
 
     brp::audio::Engine audio_;
@@ -199,6 +225,8 @@ private:
     double pad_override_until_ = -1.0;
     media::DecodedFrame video_frame_;
     bool have_frame_ = false;
+    int source_frame_w_ = 0;
+    int source_frame_h_ = 0;
     double video_phase_ = 0.0;
     // Playout clock trim: the consumer follows the producer's real rate. A
     // proportional-integral loop on the decoded queue depth keeps it at target.
@@ -256,14 +284,49 @@ private:
     double auto_fg_candidate_since_ = -1.0;
     int fg_dx12_h_ = 0;
     bool fg_dx12_reset_ = true;
+    struct FrameStage {
+        std::uint64_t id = 0;
+        double source_ms = 0.0;
+        double decoded_ms = 0.0;
+        double pull_ms = 0.0;
+        double nr_ms = 0.0;
+        double sr_ms = 0.0;
+        double fg_ms = 0.0;
+        double ready_ms = 0.0;
+        int slots = 2;
+    };
+    FrameStage stage_;
     struct FgPending {
         HANDLE shared = nullptr;
         bool generated = false;
         double due = 0.0;
         int set = 0;
+        std::uint64_t pair = 0;
+        double queued_at = 0.0;
+        // Correlated source/process evidence for this pair.
+        std::uint64_t frame_id = 0;
+        double decoded_ms = 0.0;
+        double source_ms = 0.0;
+        double ready_ms = 0.0;
+        double nr_ms = 0.0;
+        double sr_ms = 0.0;
+        double fg_ms = 0.0;
+        double interval_ms = 0.0;
+        int slots = 2;
     };
     std::deque<FgPending> fg_pending_;
     HANDLE fg_timer_ = nullptr;
+    std::uint64_t fg_pair_seq_ = 0;
+    int fg_pairs_submitted_ = 0;
+    int fg_pairs_completed_ = 0;
+    int fg_pairs_aborted_ = 0;
+    int fg_generated_drops_ = 0;
+    int fg_real_drops_ = 0;
+    double last_fg_unique_decoded_ms_ = -1.0;
+    double last_fg_unique_interval_ms_ = 0.0;
+    double last_fg_interval_ms_ = 0.0;
+    double last_fg_content_fps_ = 0.0;
+    session::FgBurstRate fg_burst_rate_;
     std::unique_ptr<brp::media::NvReflex> reflex_;
     int reflex_applied_ = -1;
     bool reflex_failed_ = false;
@@ -282,10 +345,53 @@ private:
     int nr_w_ = 0;
     int nr_h_ = 0;
     double nr_ms_ = 0.0;
+    // Reused output vector for the synchronous NR worker. Swapping it with the
+    // pooled decoded buffer avoids a second 8 MB allocation per frame without
+    // aliasing the input on a failed pending collection.
+    std::vector<std::uint8_t> nr_scratch_;
+    // Pool token travels with the pooled vector through the NR scratch swap.
+    std::shared_ptr<brp::media::CpuFramePool> nr_scratch_pool_;
     bool EnsureNr(int width, int height);
     void StopNr();
     void EnhanceNeural(media::DecodedFrame& frame);
     bool NeuralInWorkerWanted() const;
+    // Disposable per-session AI process. The in-process path remains the
+    // fallback when the worker is unavailable or dies.
+    bool StartAiWorker(int input_width, int input_height);
+    void StopAiWorker();
+    bool PollAiWorker();
+    void SubmitAiWorker(const media::DecodedFrame& frame);
+    void PrefetchAiWorker();
+    bool AiWorkerEnabled() const;
+    std::unique_ptr<brp::media::AiWorkerClient> ai_worker_;
+    bool ai_worker_active_ = false;
+    bool ai_worker_failed_ = false;
+    bool ai_worker_notice_shown_ = false;
+    bool ai_worker_pending_ = false;
+    bool ai_worker_sr_only_ = false;
+    bool ai_worker_fsr_ = false;
+    bool ai_worker_need_reset_ = true;
+    double ai_worker_deadline_at_ = -1.0;
+    double ai_worker_submit_steady_ms_ = 0.0;
+    double ai_worker_last_delivery_ms_ = 0.0;
+    brp::diag::Histogram ai_worker_delivery_;
+    std::uint64_t ai_worker_session_ = 0;
+    std::uint64_t ai_worker_frame_id_ = 0;
+    int ai_worker_output_w_ = 0;
+    int ai_worker_output_h_ = 0;
+    int ai_worker_pending_set_ = -1;
+    int ai_worker_pending_kind_ = 0;
+    media::AiWorkerClient::Output ai_worker_output_{};
+    bool ai_worker_have_output_ = false;
+    bool NrAsyncEnabled() const;
+    double NrAsyncDeadlineSec() const;
+    std::unique_ptr<brp::media::AsyncNeural> nr_async_;
+    bool nr_awaiting_ = false;
+    double nr_deadline_at_ = -1.0;
+    double nr_async_started_ = 0.0;
+    std::uint64_t nr_frame_id_ = 0;
+    unsigned long long nr_late_skips_ = 0;
+    unsigned long long nr_stale_results_ = 0;
     // Frame buffer 0 is the explicit lowest-latency mode; 1+ keeps vsync.
     bool PresentVsync() const;
     bool dlss_fg_failed_ = false;
@@ -305,6 +411,8 @@ private:
     std::string link_type_ = "unknown";
     int link_ticks_ = 39;  // compute on the first status publish
     int stats_ticks_ = 0;  // presentation stats line every ~5 s at Debug
+    int cpu_stats_ticks_ = 0;  // CPU frame ownership line every ~1 s at Debug
+    int gpu_mem_ticks_ = 0;    // idle VRAM probe every ~5 s
     int latency_ticks_ = 0;
     double fg_process_ms_sum_ = 0.0;
     double fg_motion_ms_sum_ = 0.0;
@@ -317,7 +425,6 @@ private:
     int motion_fast_hold_ = 0;
     int motion_slow_hold_ = 0;
     int fg_due_presented_ = 0;
-    int fg_due_dropped_ = 0;
     int fg_due_late_ = 0;
     double fg_schedule_base_ = -1.0;
     bool fg_anchor_pending_ = false;
@@ -367,15 +474,15 @@ private:
     RollingStats video_intervals_{512};
     RollingStats present_intervals_{512};
     RollingStats frame_age_{512};
-    unsigned long long present_fail_ = 0;
+    unsigned long long present_lost_ = 0;
     double last_present_end_ = -1.0;
     RollingStats loop_intervals_{512};
     double last_video_shown_at_ = -1.0;
     double cadence_p50_ = 0.0;
     double cadence_p99_ = 0.0;
     double loop_p99_ = 0.0;
-    unsigned long long present_misses_seen_ = 0;
-    unsigned long long present_misses_rate_ = 0;
+    unsigned long long refresh_holds_seen_ = 0;
+    unsigned long long refresh_holds_rate_ = 0;
     unsigned present_refresh_seen_ = 0;
     double present_refresh_hz_ = 0.0;
     unsigned last_source_refresh_ = 0;
@@ -398,6 +505,68 @@ private:
     double reconnect_at_ = -1.0;
     int reconnect_attempts_ = 0;
     int applied_render_target_ = -1;
+
+    // Phase 1.3 frame-delivery correlation. The ring is written only on the
+    // presentation thread, and only when the decoded queue reaches 3 frames.
+    struct QueueDiagEvent {
+        session::QueuePressureSample sample;
+        double wait_gpu_ms = 0.0;
+        double present_ms = 0.0;
+        double fg_process_ms = 0.0;
+        double nr_ms = 0.0;
+        double prep_ms = 0.0;
+        double pull_gap_ms = 0.0;
+        double loop_wait_ms = 0.0;
+        double fg_due_wait_ms = 0.0;
+        int fg_queue = 0;
+        int backbuffer = -1;
+        int buffer_setting = 0;
+        int presenter_state = 0;
+    };
+    static constexpr int kQueueDiagCapacity = 64;
+    std::array<QueueDiagEvent, kQueueDiagCapacity> queue_diag_{};
+    QueueDiagEvent last_fresh_diag_{};
+    bool have_fresh_diag_ = false;
+    int queue_diag_head_ = 0;
+    std::uint64_t queue_diag_total_ = 0;
+    std::uint64_t queue_diag_seen_ = 0;
+    std::uint64_t queue_diag_fresh_total_ = 0;
+    std::uint64_t queue_diag_fresh_seen_ = 0;
+    int queue_diag_peak_ = 0;
+    double last_pull_qpc_ms_ = 0.0;
+    double last_pull_gap_ms_ = 0.0;
+    double last_loop_wait_ms_ = 0.0;
+    double last_fg_due_wait_ms_ = 0.0;
+    void RecordQueuePressure(const session::QueuePressureSample& sample);
+    // 1 Hz aggregate. No per-frame disk write.
+    void LogFrameDelivery(double span);
+    brp::diag::Histogram stream_frame_wait_;
+    brp::diag::Histogram fg_due_wait_;
+    brp::diag::Histogram fg_process_diag_;
+    brp::diag::Histogram fg_pair_late_;
+    brp::diag::Histogram loop_wait_;
+    brp::diag::Histogram nr_process_;
+    brp::diag::Histogram prep_;
+    brp::diag::Histogram source_interval_diag_;
+    brp::diag::Histogram fg_gate_wait_;
+    brp::diag::Histogram fg_ready_late_;
+    brp::diag::Histogram fg_frame_age_;
+    brp::diag::Histogram fg_stage_nr_;
+    brp::diag::Histogram fg_stage_sr_;
+    brp::diag::Histogram fg_stage_fg_;
+    double nr_last_ms_ = 0.0;
+    double prep_last_ms_ = 0.0;
+    int fg_queue_max_ = 0;
+    unsigned long long fg_deadline_misses_ = 0;
+    unsigned long long fg_late_nr_ = 0;
+    unsigned long long fg_late_fg_ = 0;
+    unsigned long long fg_late_sr_ = 0;
+    unsigned long long fg_late_submit_ = 0;
+    unsigned long long fg_late_scheduler_ = 0;
+    unsigned long long fg_late_source_ = 0;
+    unsigned long long fg_gate_blocks_ = 0;
+    unsigned long long fg_pairs_dropped_ = 0;
+    int presenter_state_ = 0;  // 0 none, 1 frame wait, 2 FG timer, 3 present, 4 idle
 
     struct BenchResult {
         int requested_fps = 0;

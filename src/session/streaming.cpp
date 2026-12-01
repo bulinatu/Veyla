@@ -26,9 +26,11 @@ namespace brp::session {
 namespace {
 
 void LogCallback(ChiakiLogLevel level, const char* msg, void* user) {
-    (void)user;
     if (!msg) {
         return;
+    }
+    if (user) {
+        static_cast<Streaming*>(user)->OnChiakiLog(msg);
     }
     const char* tag = "debug";
     switch (level) {
@@ -215,6 +217,8 @@ bool Streaming::Start(const Profile& profile, int width, int height, int bitrate
     // thread drains this in a few milliseconds per frame, so the extra depth
     // only helps during a burst and does not add steady-state latency.
     max_video_queue_ = EncodedQueueFrames(profile.fps, profile.frame_buffer > 0);
+    encoded_pool_.Clear();
+    encoded_pool_.SetLimit(max_video_queue_ + 2);
     measured_content_fps_.store(std::clamp(profile.fps, 24, 120));
 
     std::vector<uint8_t> account(8, 0);
@@ -262,8 +266,18 @@ bool Streaming::Start(const Profile& profile, int width, int height, int bitrate
         chiaki_session_set_haptics_sink(&session_, &haptics);
     }
 
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        message_ = "Connecting to " + profile.host;
+    }
+    state_.store(StreamState::Connecting);
     if (chiaki_session_start(&session_) != CHIAKI_ERR_SUCCESS) {
         error = "session start failed";
+        state_.store(StreamState::Failed);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            message_ = "Session start failed";
+        }
         chiaki_session_fini(&session_);
         decoder_.Close();
         return false;
@@ -279,9 +293,17 @@ bool Streaming::Start(const Profile& profile, int width, int height, int bitrate
     ordered_emergency_ = 0;
     ordered_mode_.store(false);
     buffer_drops_.store(0);
-    duplicate_drops_.store(0);
+    duplicate_drops_total_.store(0);
+    stats_duplicate_drops_.store(0);
+    queue_pressure_seq_.store(0);
+    queue_pressure_peak_.store(0);
     stats_unique_frames_.store(0);
     unique_drop_total_.store(0);
+    unique_received_total_.store(0);
+    unique_submitted_total_.store(0);
+    unique_discarded_total_.store(0);
+    unique_interval_us_.store(0);
+    last_unique_decoded_ms_ = -1.0;
     primed_ = false;
     last_drought_ = -100.0;
     last_recovery_ = 0.0;
@@ -305,6 +327,9 @@ bool Streaming::Start(const Profile& profile, int width, int height, int bitrate
     stats_idr_requests_.store(0);
     stats_stale_unique_drops_.store(0);
     stats_fresh_unique_drops_.store(0);
+    stats_fec_failures_.store(0);
+    stats_chiaki_idr_recoveries_.store(0);
+    stats_recovered_frames_.store(0);
     decoded_queue_peak_.store(0);
     stats_max_dropped_age_us_.store(0);
     stats_encode_wait_us_.store(0);
@@ -326,15 +351,14 @@ bool Streaming::Start(const Profile& profile, int width, int height, int bitrate
         video_queue_.clear();
         video_queue_drops_.store(0);
     }
-    session_live_.store(true);
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        message_ = "Connecting to " + profile.host;
+    session_live_.store(state_.load() != StreamState::Failed);
+    // Do not overwrite an early CHIAKI_EVENT_QUIT: a fast IN_USE response can
+    // arrive before chiaki_session_start returns. The state was set to
+    // Connecting before the start call, so a quit remains Failed.
+    const bool failed_during_start = state_.load() == StreamState::Failed;
+    if (!failed_during_start) {
+        decode_thread_ = std::thread(&Streaming::DecodeThreadMain, this);
     }
-    state_.store(StreamState::Connecting);
-    // Spawn last: the decode thread updates state_/message_ when the first
-    // frame is ready, so the Connecting state must already be in place.
-    decode_thread_ = std::thread(&Streaming::DecodeThreadMain, this);
     return true;
 }
 
@@ -348,11 +372,16 @@ void Streaming::Stop() {
         std::lock_guard<std::mutex> lock(video_mutex_);
         video_run_ = false;
         video_queue_.clear();
+        encoded_pool_.Clear();
     }
     video_cv_.notify_all();
     if (decode_thread_.joinable()) {
         decode_thread_.join();
     }
+    // A stopped or failed session must not leave decoded frames for the next
+    // Watch/Connect to consume. This is a diagnostic discard, not a drop.
+    DiscardQueuedFrames();
+    frame_cv_.notify_all();
 
     std::lock_guard<std::mutex> api(api_mutex_);
     if (initialised_) {
@@ -423,9 +452,24 @@ void Streaming::Stop() {
 
 bool Streaming::VideoCallback(uint8_t* buf, size_t size, int32_t frames_lost, bool recovered,
                               void* user) {
-    (void)recovered;
-    static_cast<Streaming*>(user)->OnVideo(buf, size, frames_lost);
+    Streaming* self = static_cast<Streaming*>(user);
+    if (recovered) {
+        self->stats_recovered_frames_.fetch_add(1, std::memory_order_relaxed);
+    }
+    self->OnVideo(buf, size, frames_lost);
     return true;
+}
+
+void Streaming::OnChiakiLog(const char* message) {
+    if (!message) {
+        return;
+    }
+    if (std::strstr(message, "FEC failed")) {
+        stats_fec_failures_.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (std::strstr(message, "waiting for IDR")) {
+        stats_chiaki_idr_recoveries_.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 void Streaming::OnVideo(uint8_t* buf, size_t size, int32_t frames_lost) {
@@ -451,12 +495,14 @@ void Streaming::OnVideo(uint8_t* buf, size_t size, int32_t frames_lost) {
         // and sent from the decode thread, never while holding this lock: the
         // RTP thread must get back to recvfrom immediately.
         if (video_queue_.size() >= max_video_queue_) {
+            encoded_pool_.Give(std::move(video_queue_.front().bytes));
             video_queue_.pop_front();
             video_queue_drops_.fetch_add(1);
             stats_video_queue_drops_.fetch_add(1);
             overflow = true;
         }
         EncodedUnit unit;
+        unit.bytes = encoded_pool_.Take();
         unit.bytes.assign(buf, buf + size);
         unit.enqueued_at = std::chrono::steady_clock::now();
         video_queue_.push_back(std::move(unit));
@@ -542,7 +588,12 @@ void Streaming::DecodeThreadMain() {
         service_idr(dequeue_ms);
 
         const auto decode_start = std::chrono::steady_clock::now();
-        if (!decoder_.Feed(unit.bytes.data(), unit.bytes.size())) {
+        const bool fed = decoder_.Feed(unit.bytes.data(), unit.bytes.size());
+        {
+            std::lock_guard<std::mutex> lock(video_mutex_);
+            encoded_pool_.Give(std::move(unit.bytes));
+        }
+        if (!fed) {
             if (session_live_.load()) {
                 chiaki_session_request_idr(&session_);
             }
@@ -571,11 +622,33 @@ void Streaming::DecodeThreadMain() {
             }
             last_decoded_at_ = arrived;
             have_last_decoded_ = true;
+            frame.id = ++decoded_frame_id_;
             frame.decoded_ms =
                 std::chrono::duration<double, std::milli>(arrived.time_since_epoch()).count();
+            frame.source_ms =
+                unit.enqueued_at.time_since_epoch().count() != 0
+                    ? std::chrono::duration<double, std::milli>(
+                          unit.enqueued_at.time_since_epoch())
+                          .count()
+                    : frame.decoded_ms;
 
             if (!frame.duplicate) {
                 ++unique;
+                if (last_unique_decoded_ms_ > 0.0 &&
+                    frame.decoded_ms > last_unique_decoded_ms_) {
+                    const double interval_ms =
+                        frame.decoded_ms - last_unique_decoded_ms_;
+                    if (interval_ms >= 6.0 && interval_ms <= 50.0) {
+                        unique_interval_us_.store(
+                            std::llround(interval_ms * 1000.0),
+                            std::memory_order_relaxed);
+                    } else if (interval_ms > 50.0) {
+                        // Pause or timestamp discontinuity: tell the pacer not
+                        // to carry the previous burst into the resumed stream.
+                        unique_interval_us_.store(0, std::memory_order_relaxed);
+                    }
+                }
+                last_unique_decoded_ms_ = frame.decoded_ms;
             }
             {
                 std::lock_guard<std::mutex> lock(frame_mutex_);
@@ -585,7 +658,7 @@ void Streaming::DecodeThreadMain() {
                 // which read like a 9-frame buffer when the real cap is 8.
                 while (frames_.size() > 8) {
                     if (frames_.front().duplicate || frames_.front().near_duplicate) {
-                        duplicate_drops_.fetch_add(1);
+                        NoteDuplicateDrop(1);
                     } else {
                         NoteUniqueDrop(frames_.front());
                         buffer_drops_.fetch_add(1);
@@ -651,6 +724,7 @@ void Streaming::DecodeThreadMain() {
             frame_count_.fetch_add(decoded);
             stats_frames_.fetch_add(decoded);
             stats_unique_frames_.fetch_add(unique);
+            unique_received_total_.fetch_add(static_cast<std::uint64_t>(unique));
             if (state_.load() != StreamState::Streaming) {
                 state_.store(StreamState::Streaming);
                 std::lock_guard<std::mutex> lock(mutex_);
@@ -956,12 +1030,15 @@ bool Streaming::TakeNewestFrame(media::DecodedFrame& out) {
         }
         frames_.erase(frames_.begin(), frames_.begin() + dropped);
         buffer_drops_.fetch_add(unique);
-        duplicate_drops_.fetch_add(duplicates);
+        NoteDuplicateDrop(duplicates);
         unique_drop_total_.fetch_add(static_cast<uint64_t>(unique));
         primed_ = false;
     }
     out = std::move(frames_.front());
     frames_.pop_front();
+    if (!out.duplicate) {
+        unique_submitted_total_.fetch_add(1);
+    }
     last_queue_ = static_cast<int>(frames_.size());
     return true;
 }
@@ -988,8 +1065,24 @@ bool Streaming::TakeFrameNow(media::DecodedFrame& out) {
     }
     out = std::move(frames_.front());
     frames_.pop_front();
+    if (!out.duplicate) {
+        unique_submitted_total_.fetch_add(1);
+    }
     last_queue_ = static_cast<int>(frames_.size());
     return true;
+}
+
+void Streaming::DiscardQueuedFrames() {
+    std::lock_guard<std::mutex> lock(frame_mutex_);
+    for (const auto& frame : frames_) {
+        if (!frame.duplicate) {
+            unique_discarded_total_.fetch_add(1);
+        }
+    }
+    frames_.clear();
+    last_queue_ = 0;
+    primed_ = false;
+    ordered_emergency_ = 0;
 }
 
 void Streaming::NoteUniqueDrop(const media::DecodedFrame& frame) {
@@ -998,17 +1091,13 @@ void Streaming::NoteUniqueDrop(const media::DecodedFrame& frame) {
             std::chrono::steady_clock::now().time_since_epoch())
             .count();
     const double age_ms = now_ms - frame.decoded_ms;
+    if (IsFreshUniqueDrop(age_ms, measured_content_fps_.load(std::memory_order_relaxed))) {
+        stats_fresh_unique_drops_.fetch_add(1);
+    } else {
+        stats_stale_unique_drops_.fetch_add(1);
+    }
     if (age_ms < 0.0 || age_ms > 2000.0) {
         return;
-    }
-    const double stale_threshold_ms =
-        2000.0 / static_cast<double>(
-                     std::clamp(measured_content_fps_.load(std::memory_order_relaxed),
-                                24, 120));
-    if (age_ms > stale_threshold_ms) {
-        stats_stale_unique_drops_.fetch_add(1);
-    } else {
-        stats_fresh_unique_drops_.fetch_add(1);
     }
     const long long age_us =
         static_cast<long long>(std::llround(age_ms * 1000.0));
@@ -1018,21 +1107,60 @@ void Streaming::NoteUniqueDrop(const media::DecodedFrame& frame) {
     }
 }
 
-bool Streaming::TakeFrameOrdered(media::DecodedFrame& out, int max_queue) {
+bool Streaming::TakeFrameOrdered(media::DecodedFrame& out, int max_queue,
+                                 QueuePressureSample* pressure) {
     std::lock_guard<std::mutex> lock(frame_mutex_);
     ordered_mode_.store(true);
     if (frames_.empty()) {
         last_queue_ = 0;
         return false;
     }
+    QueuePressureSample sample;
+    const int entry_depth = static_cast<int>(frames_.size());
+    const bool sampled = pressure != nullptr && QueuePressureObserved(entry_depth);
+    if (sampled) {
+        const double now_ms =
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+        sample.seq = queue_pressure_seq_.fetch_add(1) + 1;
+        sample.depth = entry_depth;
+        sample.configured_buffer = max_queue;
+        sample.oldest_age_ms = FrameAgeMs(frames_.front().decoded_ms, now_ms);
+        sample.newest_age_ms = FrameAgeMs(frames_.back().decoded_ms, now_ms);
+        sample.head_duplicate = frames_.front().duplicate;
+        sample.newest_duplicate = frames_.back().duplicate;
+        for (const auto& frame : frames_) {
+            sample.any_duplicate = sample.any_duplicate || frame.duplicate;
+            sample.any_near_duplicate =
+                sample.any_near_duplicate || frame.near_duplicate;
+        }
+        stats_queue3_events_.fetch_add(1);
+        int peak = queue_pressure_peak_.load();
+        while (entry_depth > peak &&
+               !queue_pressure_peak_.compare_exchange_weak(peak, entry_depth)) {
+        }
+    }
     // A 30 fps game in a 60 fps container leaves an identical frame between
-    // every pair. Discard those before the queue guard can count them as
-    // dropped output; they are visually free and keep a 4x pair from building
-    // a backlog. Never remove the last frame: a static scene must still have
-    // something to present.
-    while (frames_.size() > 1 && frames_.front().duplicate) {
-        frames_.pop_front();
-        duplicate_drops_.fetch_add(1);
+    // every pair. Discard every repeat, not only a repeat at the head: the
+    // queue can be [unique, duplicate, unique] when a burst arrives, and
+    // dropping the head unique frame there was a real fresh-frame drop even
+    // though the duplicate was visually free. Never remove the last frame: a
+    // static scene must still have something to present.
+    while (frames_.size() > 1) {
+        const int repeat = FindRepeatedFrameIndex(
+            frames_, [](const media::DecodedFrame& frame) { return frame.duplicate; });
+        if (repeat < 0) {
+            break;
+        }
+        frames_.erase(frames_.begin() + repeat);
+        NoteDuplicateDrop(1);
+        if (sampled) {
+            sample.dropped_duplicate = true;
+            sample.dropped_total++;
+            stats_queue3_duplicate_drops_.fetch_add(1);
+            stats_queue3_trims_.fetch_add(1);
+        }
     }
     const auto now = std::chrono::steady_clock::now();
     const double seconds =
@@ -1061,21 +1189,32 @@ bool Streaming::TakeFrameOrdered(media::DecodedFrame& out, int max_queue) {
         allowed = std::max(limit, ordered_target_.load() + 1);
     }
     while (static_cast<int>(frames_.size()) > allowed) {
-        // Prefer a near-identical frame over a real one. These are the frames
-        // whose duplicate classification was conservative, so the pacer would
-        // otherwise count them as visible drops.
-        const auto repeat = std::find_if(
-            frames_.begin(), frames_.end(),
-            [](const media::DecodedFrame& frame) { return frame.near_duplicate; });
-        if (repeat != frames_.end()) {
-            frames_.erase(repeat);
-            duplicate_drops_.fetch_add(1);
+        // Prefer a repeat anywhere over a unique frame. The leading pass above
+        // removes exact duplicates; this pass also catches near-identical
+        // frames whose classification was conservative. Both are visually free
+        // and must not be counted as fresh unique drops.
+        const int repeat = FindRepeatedFrameIndex(
+            frames_, [](const media::DecodedFrame& frame) {
+                return frame.duplicate || frame.near_duplicate;
+            });
+        if (repeat >= 0) {
+            frames_.erase(frames_.begin() + repeat);
+            NoteDuplicateDrop(1);
+            if (sampled) {
+                sample.dropped_duplicate = true;
+                sample.dropped_total++;
+                stats_queue3_duplicate_drops_.fetch_add(1);
+                stats_queue3_trims_.fetch_add(1);
+            }
             continue;
         }
         if (limit == 1 && ordered_emergency_ < 1) {
             ++ordered_emergency_;
             last_ordered_drop_ = seconds;
             allowed = limit + ordered_emergency_;
+            if (sampled) {
+                sample.emergency_raised = true;
+            }
             continue;
         }
         if (limit > 1 && ordered_target_.load() < 3) {
@@ -1083,21 +1222,52 @@ bool Streaming::TakeFrameOrdered(media::DecodedFrame& out, int max_queue) {
             last_ordered_drop_ = seconds;
             last_ordered_recovery_ = seconds;
             allowed = std::max(limit, ordered_target_.load() + 1);
+            if (sampled) {
+                sample.target_raised = true;
+            }
             continue;
         }
+        const double now_ms =
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+        const bool fresh = IsFreshUniqueDrop(
+            FrameAgeMs(frames_.front().decoded_ms, now_ms),
+            measured_content_fps_.load(std::memory_order_relaxed));
         NoteUniqueDrop(frames_.front());
         frames_.pop_front();
         buffer_drops_.fetch_add(1);
         unique_drop_total_.fetch_add(1);
         last_ordered_drop_ = seconds;
+        if (sampled) {
+            sample.dropped_unique = true;
+            sample.dropped_fresh = sample.dropped_fresh || fresh;
+            sample.dropped_stale = sample.dropped_stale || !fresh;
+            sample.dropped_total++;
+            stats_queue3_trims_.fetch_add(1);
+            if (fresh) {
+                stats_queue3_fresh_drops_.fetch_add(1);
+            } else {
+                stats_queue3_stale_drops_.fetch_add(1);
+            }
+        }
     }
     out = std::move(frames_.front());
     frames_.pop_front();
+    if (!out.duplicate) {
+        unique_submitted_total_.fetch_add(1);
+    }
     last_queue_ = static_cast<int>(frames_.size());
+    if (sampled) {
+        sample.allowed = allowed;
+        sample.remaining_depth = last_queue_;
+        *pressure = sample;
+    }
     return true;
 }
 
-bool Streaming::TakeFrame(media::DecodedFrame& out, int buffer, bool paced) {
+bool Streaming::TakeFrame(media::DecodedFrame& out, int buffer, bool paced,
+                          QueuePressureSample* pressure) {
     std::lock_guard<std::mutex> lock(frame_mutex_);
     ordered_mode_.store(false);
     const auto now = std::chrono::steady_clock::now();
@@ -1127,6 +1297,28 @@ bool Streaming::TakeFrame(media::DecodedFrame& out, int buffer, bool paced) {
         return false;
     }
 
+    QueuePressureSample sample;
+    const int entry_depth = static_cast<int>(frames_.size());
+    const bool sampled = pressure != nullptr && QueuePressureObserved(entry_depth);
+    if (sampled) {
+        const double now_ms =
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+        sample.seq = queue_pressure_seq_.fetch_add(1) + 1;
+        sample.depth = entry_depth;
+        sample.configured_buffer = max_buffer;
+        sample.oldest_age_ms = FrameAgeMs(frames_.front().decoded_ms, now_ms);
+        sample.newest_age_ms = FrameAgeMs(frames_.back().decoded_ms, now_ms);
+        sample.head_duplicate = frames_.front().duplicate;
+        sample.newest_duplicate = frames_.back().duplicate;
+        for (const auto& frame : frames_) {
+            sample.any_duplicate = sample.any_duplicate || frame.duplicate;
+            sample.any_near_duplicate =
+                sample.any_near_duplicate || frame.near_duplicate;
+        }
+    }
+
     // A console in a 30/48 fps mode still sends 60 fps by repeating frames.
     // Discard a repeated frame at the head before the queue-depth guard can
     // drop a unique frame; that guard was the source of the 3-5 visible skips
@@ -1134,7 +1326,13 @@ bool Streaming::TakeFrame(media::DecodedFrame& out, int buffer, bool paced) {
     // visually free.
     while (frames_.size() > 1 && frames_.front().duplicate) {
         frames_.pop_front();
-        duplicate_drops_.fetch_add(1);
+        NoteDuplicateDrop(1);
+        if (sampled) {
+            sample.dropped_duplicate = true;
+            sample.dropped_total++;
+            stats_queue3_duplicate_drops_.fetch_add(1);
+            stats_queue3_trims_.fetch_add(1);
+        }
     }
 
     if (paced) {
@@ -1143,18 +1341,56 @@ bool Streaming::TakeFrame(media::DecodedFrame& out, int buffer, bool paced) {
         // the oldest frame and keep at most one spare. Emitting the oldest
         // preserves order; any deeper queue is latency without benefit.
         while (frames_.size() > 2) {
+            const bool fresh = IsFreshUniqueDrop(
+                FrameAgeMs(frames_.front().decoded_ms,
+                           std::chrono::duration<double, std::milli>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count()),
+                measured_content_fps_.load(std::memory_order_relaxed));
             if (frames_.front().duplicate || frames_.front().near_duplicate) {
-                duplicate_drops_.fetch_add(1);
+                NoteDuplicateDrop(1);
+                if (sampled) {
+                    sample.dropped_duplicate = true;
+                    sample.dropped_total++;
+                    stats_queue3_duplicate_drops_.fetch_add(1);
+                }
             } else {
                 NoteUniqueDrop(frames_.front());
                 buffer_drops_.fetch_add(1);
                 unique_drop_total_.fetch_add(1);
+                if (sampled) {
+                    sample.dropped_unique = true;
+                    sample.dropped_fresh = sample.dropped_fresh || fresh;
+                    sample.dropped_stale = sample.dropped_stale || !fresh;
+                    sample.dropped_total++;
+                    if (fresh) {
+                        stats_queue3_fresh_drops_.fetch_add(1);
+                    } else {
+                        stats_queue3_stale_drops_.fetch_add(1);
+                    }
+                }
+            }
+            if (sampled) {
+                stats_queue3_trims_.fetch_add(1);
             }
             frames_.pop_front();
         }
         out = std::move(frames_.front());
         frames_.pop_front();
+        if (!out.duplicate) {
+            unique_submitted_total_.fetch_add(1);
+        }
         last_queue_ = static_cast<int>(frames_.size());
+        if (sampled) {
+            sample.allowed = 2;
+            sample.remaining_depth = last_queue_;
+            *pressure = sample;
+            stats_queue3_events_.fetch_add(1);
+            int peak = queue_pressure_peak_.load();
+            while (sample.depth > peak &&
+                   !queue_pressure_peak_.compare_exchange_weak(peak, sample.depth)) {
+            }
+        }
         return true;
     }
 
@@ -1173,11 +1409,8 @@ bool Streaming::TakeFrame(media::DecodedFrame& out, int buffer, bool paced) {
     // the presenter one frame of slack while that recovery is in progress and
     // let it decay back to zero after the calm window. This is the difference
     // between a visible skip and a 16 ms cushion that disappears on its own.
-    const int adaptive_zero = AdaptiveZeroBuffer(buffer_target_.load());
-    const int target = max_buffer == 0
-                           ? adaptive_zero
-                           : std::max(buffer_floor_.load(),
-                                      std::clamp(buffer_target_.load(), 1, ceiling));
+    const int target = BufferedQueueTarget(
+        max_buffer, buffer_target_.load(), buffer_floor_.load());
     const int wanted = target + 1;
     // Prime the buffer once, then present every tick. Waiting on every tick
     // would halve the frame rate whenever the producer is slightly slower than
@@ -1206,26 +1439,67 @@ bool Streaming::TakeFrame(media::DecodedFrame& out, int buffer, bool paced) {
             });
         if (duplicate != frames_.end()) {
             frames_.erase(duplicate);
-            duplicate_drops_.fetch_add(1);
+            NoteDuplicateDrop(1);
+            if (sampled) {
+                sample.dropped_duplicate = true;
+                sample.dropped_total++;
+                stats_queue3_duplicate_drops_.fetch_add(1);
+                stats_queue3_trims_.fetch_add(1);
+            }
         } else {
             const int depth = buffer_target_.load();
             if (depth < ceiling) {
                 // The producer arrived in a burst. Buying one frame of slack
                 // costs ~16.7 ms and avoids throwing the burst away.
                 buffer_target_.store(depth + 1);
+                if (sampled) {
+                    sample.target_raised = true;
+                }
             }
             last_recovery_ = seconds;
             last_drop_ = seconds;
+            const double now_ms =
+                std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count();
+            const bool fresh = IsFreshUniqueDrop(
+                FrameAgeMs(frames_.front().decoded_ms, now_ms),
+                measured_content_fps_.load(std::memory_order_relaxed));
             NoteUniqueDrop(frames_.front());
             frames_.pop_front();
             buffer_drops_.fetch_add(1);
             unique_drop_total_.fetch_add(1);
+            if (sampled) {
+                sample.dropped_unique = true;
+                sample.dropped_fresh = sample.dropped_fresh || fresh;
+                sample.dropped_stale = sample.dropped_stale || !fresh;
+                sample.dropped_total++;
+                stats_queue3_trims_.fetch_add(1);
+                if (fresh) {
+                    stats_queue3_fresh_drops_.fetch_add(1);
+                } else {
+                    stats_queue3_stale_drops_.fetch_add(1);
+                }
+            }
         }
     }
 
     out = std::move(frames_.front());
     frames_.pop_front();
+    if (!out.duplicate) {
+        unique_submitted_total_.fetch_add(1);
+    }
     last_queue_ = static_cast<int>(frames_.size());
+    if (sampled) {
+        sample.allowed = wanted;
+        sample.remaining_depth = last_queue_;
+        *pressure = sample;
+        stats_queue3_events_.fetch_add(1);
+        int peak = queue_pressure_peak_.load();
+        while (sample.depth > peak &&
+               !queue_pressure_peak_.compare_exchange_weak(peak, sample.depth)) {
+        }
+    }
     return true;
 }
 
@@ -1259,16 +1533,25 @@ Streaming::StreamStats Streaming::ConsumeStats() {
     stats.buffer = ordered_mode_.load() ? std::max(0, ordered_target_.load() - 1)
                                         : buffer_target_.load();
     stats.buffer_drops = buffer_drops_.exchange(0);
-    stats.duplicate_drops = duplicate_drops_.exchange(0);
+    stats.duplicate_drops = stats_duplicate_drops_.exchange(0);
     stats.encoded_drops = stats_video_queue_drops_.exchange(0);
     stats.encoded_queue = video_queue_depth_.load(std::memory_order_relaxed);
     stats.encoded_peak = video_queue_peak_.exchange(0);
     stats.idr_requests = stats_idr_requests_.exchange(0);
     stats.stale_unique_drops = stats_stale_unique_drops_.exchange(0);
     stats.fresh_unique_drops = stats_fresh_unique_drops_.exchange(0);
+    stats.fec_failures = stats_fec_failures_.exchange(0);
+    stats.chiaki_idr_recoveries = stats_chiaki_idr_recoveries_.exchange(0);
+    stats.recovered_frames = stats_recovered_frames_.exchange(0);
     stats.decoded_queue_peak = decoded_queue_peak_.exchange(0);
     stats.max_dropped_age_ms =
         static_cast<double>(stats_max_dropped_age_us_.exchange(0)) / 1000.0;
+    stats.queue3_events = stats_queue3_events_.exchange(0);
+    stats.queue3_trims = stats_queue3_trims_.exchange(0);
+    stats.queue3_fresh_drops = stats_queue3_fresh_drops_.exchange(0);
+    stats.queue3_stale_drops = stats_queue3_stale_drops_.exchange(0);
+    stats.queue3_duplicate_drops = stats_queue3_duplicate_drops_.exchange(0);
+    stats.queue_pressure_peak = queue_pressure_peak_.exchange(0);
     const int wait_count = stats_encode_wait_count_.exchange(0);
     const long long wait_us = stats_encode_wait_us_.exchange(0);
     stats.encoded_wait_ms =

@@ -126,6 +126,8 @@ impl Settings {
             ("general.telemetry", Value::from(false)),
             ("console.name", Value::from("PS5")),
             ("console.address", Value::from("")),
+            ("console.manual_address", Value::from("")),
+            ("console.address_override", Value::from(false)),
             ("console.auto_discover", Value::from(true)),
             ("console.auto_reconnect", Value::from(true)),
             ("console.reconnect_delay_ms", Value::from(1500)),
@@ -210,6 +212,10 @@ impl Settings {
             ("advanced.log_level", Value::from("info")),
             ("advanced.prefer_gpu_present", Value::from(true)),
             ("ui.scale", Value::from(100)),
+            // Empty means "use the legacy ui.palette index"; built-in ids and
+            // custom ids are resolved by theme::resolve_active.
+            ("ui.theme_active", Value::from("")),
+            ("ui.custom_themes", Value::from("")),
             ("ui.animated_background", Value::from(true)),
             ("ui.boot_animation", Value::from(true)),
             ("ui.reduce_motion", Value::from(false)),
@@ -354,13 +360,20 @@ impl Settings {
             .map_err(io::Error::other)?;
         let tmp = self.path.with_extension("json.tmp");
         fs::write(&tmp, body.as_bytes())?;
-        if self.path.exists() {
-            let backup = self.path.with_extension("json.bak");
-            let _ = fs::copy(&self.path, backup);
+        let backup = self.path.with_extension("json.bak");
+        let had_old = self.path.exists();
+        if had_old {
+            let _ = fs::copy(&self.path, &backup);
         }
         // Windows cannot rename over an existing file.
         let _ = fs::remove_file(&self.path);
-        fs::rename(&tmp, &self.path)?;
+        if let Err(error) = fs::rename(&tmp, &self.path) {
+            // Never leave the app with no settings file when the rename fails.
+            if had_old {
+                let _ = fs::copy(&backup, &self.path);
+            }
+            return Err(error);
+        }
         self.dirty = false;
         Ok(())
     }
@@ -456,12 +469,20 @@ impl Preset {
 /// Status pushed by the engine over the bridge.
 #[derive(Clone, Debug, Default)]
 pub struct Status {
+    pub engine_version: String,
     pub state: String,
     pub connected: bool,
     pub streaming: bool,
     pub connecting: bool,
     pub armed: bool,
     pub message: String,
+    pub message_seq: u64,
+    pub message_kind: String,
+    pub message_age_ms: f64,
+    pub retry_eligible: bool,
+    pub auto_retry: bool,
+    pub failure: String,
+    pub retry_hint: String,
     pub console_name: String,
     pub console_address: String,
     pub codec: String,
@@ -479,7 +500,7 @@ pub struct Status {
     pub cadence_p50: f64,
     pub cadence_p99: f64,
     pub scanout_hz: f64,
-    pub present_misses: f64,
+    pub refresh_holds_per_s: f64,
     pub shown_fps: f64,
     pub age_ms: f64,
     pub present_lag_ms: f64,
@@ -517,8 +538,36 @@ pub struct Status {
     pub discovering: bool,
     pub pairing: bool,
     pub pairing_message: String,
+    pub pairing_seq: u64,
+    pub pairing_kind: String,
+    pub pairing_age_ms: f64,
+    pub notice_seq: u64,
+    pub notice_kind: String,
+    pub notice_text: String,
+    pub notice_action: String,
+    pub notice_age_ms: f64,
     pub psn_id: String,
     pub vram_mb: i64,
+}
+
+/// The last operation-result sequences the shell has already shown. Keeping
+/// this separate from `Status` means a status refresh cannot replay an old
+/// success or error, and a late worker cannot overwrite a newer result.
+#[derive(Clone, Debug, Default)]
+pub struct SeenNotices {
+    pub message: u64,
+    pub pairing: u64,
+    pub notice: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiNotice {
+    pub text: String,
+    pub error: bool,
+    pub action: String,
+    /// "shell", "pairing" or "message". Tests and diagnostics use it to prove
+    /// which result won when two channels became ready together.
+    pub source: &'static str,
 }
 
 impl Status {
@@ -526,15 +575,24 @@ impl Status {
         let g = |k: &str| value.get(k);
         let s = |k: &str| g(k).and_then(Value::as_str).unwrap_or_default().to_string();
         let i = |k: &str| g(k).and_then(Value::as_i64).unwrap_or(0);
+        let u = |k: &str| g(k).and_then(Value::as_u64).unwrap_or(0);
         let f = |k: &str| g(k).and_then(Value::as_f64).unwrap_or(0.0);
         let b = |k: &str| g(k).and_then(Value::as_bool).unwrap_or(false);
         Self {
+            engine_version: s("engine_version"),
             state: s("state"),
             connected: b("connected"),
             streaming: b("streaming"),
             connecting: b("connecting"),
             armed: b("armed"),
             message: s("message"),
+            message_seq: u("message_seq"),
+            message_kind: s("message_kind"),
+            message_age_ms: f("message_age_ms"),
+            retry_eligible: b("retry_eligible"),
+            auto_retry: b("auto_retry"),
+            failure: s("failure"),
+            retry_hint: s("retry_hint"),
             console_name: s("console_name"),
             console_address: s("console_address"),
             codec: s("codec"),
@@ -552,7 +610,7 @@ impl Status {
             cadence_p50: f("cadence_p50"),
             cadence_p99: f("cadence_p99"),
             scanout_hz: f("scanout_hz"),
-            present_misses: f("present_misses"),
+            refresh_holds_per_s: f("refresh_holds_per_s"),
             shown_fps: f("shown_fps"),
             age_ms: f("age_ms").max(0.0),
             present_lag_ms: f("present_lag_ms").max(0.0),
@@ -588,9 +646,87 @@ impl Status {
             discovering: b("discovering"),
             pairing: b("pairing"),
             pairing_message: s("pairing_message"),
+            pairing_seq: u("pairing_seq"),
+            pairing_kind: s("pairing_kind"),
+            pairing_age_ms: f("pairing_age_ms"),
+            notice_seq: u("notice_seq"),
+            notice_kind: s("notice_kind"),
+            notice_text: s("notice_text"),
+            notice_action: s("notice_action"),
+            notice_age_ms: f("notice_age_ms"),
             psn_id: s("psn_id"),
             vram_mb: i("vram_mb"),
         }
+    }
+
+    /// Returns the next operation result exactly once per sequence. Results
+    /// older than ten seconds are marked seen but not replayed: a shell that
+    /// reconnects after a failure must not present it as a fresh success.
+    pub fn take_notice(&self, seen: &mut SeenNotices) -> Option<UiNotice> {
+        const MAX_AGE_MS: f64 = 10_000.0;
+        let fresh = |age: f64| age >= 0.0 && age <= MAX_AGE_MS;
+
+        if self.notice_seq > seen.notice {
+            seen.notice = self.notice_seq;
+            if fresh(self.notice_age_ms)
+                && !self.notice_text.is_empty()
+                && self.notice_kind != "progress"
+            {
+                // Suppress service results that are older than this shell
+                // operation. A genuinely newer service result (for example a
+                // connect failure that completed after the shell action) stays
+                // unseen and is allowed to appear on the next snapshot.
+                if self.pairing_age_ms >= self.notice_age_ms {
+                    seen.pairing = self.pairing_seq;
+                }
+                if self.message_age_ms >= self.notice_age_ms {
+                    seen.message = self.message_seq;
+                }
+                return Some(UiNotice {
+                    text: self.notice_text.clone(),
+                    error: self.notice_kind == "error",
+                    action: self.notice_action.clone(),
+                    source: "shell",
+                });
+            }
+        }
+        if self.pairing_seq > seen.pairing {
+            seen.pairing = self.pairing_seq;
+            if fresh(self.pairing_age_ms)
+                && !self.pairing_message.is_empty()
+                && self.pairing_kind != "progress"
+            {
+                // If the connect result is older, it is not allowed to follow
+                // the pairing result as a separate stale toast.
+                if self.message_age_ms >= self.pairing_age_ms {
+                    seen.message = self.message_seq;
+                }
+                return Some(UiNotice {
+                    text: self.pairing_message.clone(),
+                    error: self.pairing_kind == "error",
+                    action: String::new(),
+                    source: "pairing",
+                });
+            }
+        }
+        if self.message_seq > seen.message {
+            seen.message = self.message_seq;
+            if fresh(self.message_age_ms)
+                && !self.message.is_empty()
+                && self.message_kind != "progress"
+            {
+                if self.pairing_age_ms >= self.message_age_ms {
+                    seen.pairing = self.pairing_seq;
+                }
+                return Some(UiNotice {
+                    text: self.message.clone(),
+                    error: self.message_kind == "error",
+                    action: String::new(),
+                    source: "message",
+                });
+            }
+        }
+        None
     }
 
     pub fn is_live(&self) -> bool {
@@ -628,5 +764,183 @@ pub fn log_line(message: &str) {
         .open(log_path())
     {
         let _ = writeln!(file, "{stamp} {message}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_operation_result_fields() {
+        let status = Status::from_json(&json!({
+            "message": "Remote Play on Console is already in use",
+            "message_seq": 7,
+            "message_kind": "error",
+            "message_age_ms": 120.0,
+            "retry_eligible": true,
+            "auto_retry": false,
+            "failure": "in_use",
+            "retry_hint": "Console is still releasing the previous session",
+            "pairing_message": "Registration failed (wrong PIN or unreachable console)",
+            "pairing_seq": 3,
+            "pairing_kind": "error",
+            "pairing_age_ms": 80.0,
+            "notice_seq": 11,
+            "notice_kind": "success",
+            "notice_text": "Manual console address applied",
+            "notice_action": "pairing",
+            "notice_age_ms": 40.0
+        }));
+        assert_eq!(status.message_seq, 7);
+        assert_eq!(status.message_kind, "error");
+        assert!(status.retry_eligible);
+        assert!(!status.auto_retry);
+        assert_eq!(status.failure, "in_use");
+        assert!(status.retry_hint.contains("releasing"));
+        assert_eq!(status.pairing_seq, 3);
+        assert_eq!(status.pairing_kind, "error");
+        assert_eq!(status.notice_seq, 11);
+        assert_eq!(status.notice_text, "Manual console address applied");
+        assert_eq!(status.notice_action, "pairing");
+    }
+
+    #[test]
+    fn parses_refresh_holds_separately_from_drops() {
+        let status = Status::from_json(&json!({
+            "refresh_holds_per_s": 180.0,
+            "shown_fps": 60.0,
+            "drops": 3
+        }));
+        assert!((status.refresh_holds_per_s - 180.0).abs() < 0.001);
+        assert_eq!(status.drops, 3);
+    }
+
+    #[test]
+    fn live_status_blocks_update_install() {
+        let mut status = Status::default();
+        assert!(!status.is_live());
+        status.streaming = true;
+        assert!(status.is_live());
+        status.streaming = false;
+        status.connected = true;
+        assert!(!status.is_live());
+    }
+
+    #[test]
+    fn shows_each_notice_once_and_keeps_action() {
+        let mut status = Status {
+            notice_seq: 1,
+            notice_kind: "success".into(),
+            notice_text: "Profile applied: Balanced".into(),
+            notice_action: "pairing".into(),
+            notice_age_ms: 10.0,
+            ..Status::default()
+        };
+        let mut seen = SeenNotices::default();
+        let notice = status.take_notice(&mut seen).expect("notice is shown");
+        assert_eq!(notice.text, "Profile applied: Balanced");
+        assert!(!notice.error);
+        assert_eq!(notice.action, "pairing");
+        assert_eq!(notice.source, "shell");
+        assert!(status.take_notice(&mut seen).is_none());
+
+        status.notice_seq = 2;
+        status.notice_kind = "error".into();
+        status.notice_text = "Profile apply failed: Access is denied".into();
+        status.notice_action.clear();
+        let notice = status.take_notice(&mut seen).expect("new error is shown");
+        assert!(notice.error);
+        assert!(notice.action.is_empty());
+    }
+
+    #[test]
+    fn ignores_stale_sequence_and_old_age() {
+        let mut status = Status {
+            message_seq: 4,
+            message_kind: "success".into(),
+            message: "Streaming 1920x1080@60".into(),
+            message_age_ms: 50.0,
+            ..Status::default()
+        };
+        let mut seen = SeenNotices {
+            message: 4,
+            ..SeenNotices::default()
+        };
+        assert!(status.take_notice(&mut seen).is_none());
+
+        status.message_seq = 5;
+        status.message_age_ms = 20_000.0;
+        assert!(status.take_notice(&mut seen).is_none());
+        // Marked seen even though it was too old: it must not replay later.
+        status.message_age_ms = 50.0;
+        assert!(status.take_notice(&mut seen).is_none());
+    }
+
+    #[test]
+    fn progress_is_not_a_notice_but_terminal_pairing_is() {
+        let mut status = Status {
+            pairing_seq: 2,
+            pairing_kind: "progress".into(),
+            pairing_message: "Pairing...".into(),
+            pairing_age_ms: 20.0,
+            ..Status::default()
+        };
+        let mut seen = SeenNotices::default();
+        assert!(status.take_notice(&mut seen).is_none());
+
+        status.pairing_seq = 3;
+        status.pairing_kind = "success".into();
+        status.pairing_message = "Paired successfully".into();
+        let notice = status.take_notice(&mut seen).expect("pairing result");
+        assert_eq!(notice.text, "Paired successfully");
+        assert!(!notice.error);
+        assert_eq!(notice.source, "pairing");
+    }
+
+    #[test]
+    fn shell_notice_supersedes_older_service_results() {
+        let status = Status {
+            notice_seq: 1,
+            notice_kind: "success".into(),
+            notice_text: "Manual console address applied".into(),
+            notice_age_ms: 10.0,
+            pairing_seq: 1,
+            pairing_kind: "error".into(),
+            pairing_message: "old pairing error".into(),
+            pairing_age_ms: 20.0,
+            message_seq: 1,
+            message_kind: "error".into(),
+            message: "old connect error".into(),
+            message_age_ms: 30.0,
+            ..Status::default()
+        };
+        let mut seen = SeenNotices::default();
+        let notice = status.take_notice(&mut seen).expect("shell notice");
+        assert_eq!(notice.text, "Manual console address applied");
+        assert_eq!(notice.source, "shell");
+        assert!(status.take_notice(&mut seen).is_none());
+    }
+
+    #[test]
+    fn newer_service_result_survives_shell_notice() {
+        let status = Status {
+            notice_seq: 1,
+            notice_kind: "success".into(),
+            notice_text: "Manual console address applied".into(),
+            notice_age_ms: 100.0,
+            message_seq: 1,
+            message_kind: "error".into(),
+            message: "connect failed after the shell action".into(),
+            message_age_ms: 10.0,
+            ..Status::default()
+        };
+        let mut seen = SeenNotices::default();
+        let shell = status.take_notice(&mut seen).expect("shell notice");
+        assert_eq!(shell.source, "shell");
+        let newer = status.take_notice(&mut seen).expect("newer service result");
+        assert_eq!(newer.text, "connect failed after the shell action");
+        assert_eq!(newer.source, "message");
     }
 }

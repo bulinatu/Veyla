@@ -82,8 +82,8 @@ opens **Settings > Pairing**:
 The chip disappears once a console is paired.
 
 Before 2.7.0 there was no setup screen at all: a new user could not discover or
-pair from the app and had to run `veyla-classic.exe`, open *Streaming > Console*
-and pair there. That detour is no longer needed.
+pair from the app and had to open the previous C++ shell's *Streaming > Console*
+page and pair there. That detour is no longer needed.
 
 
 Your settings live in `%APPDATA%\BetterRemotePlayNext` (kept from the original
@@ -99,8 +99,9 @@ project name, so existing pairings keep working).
 ## Updates
 
 Veyla checks [Releases](../../releases) at launch. When a newer version exists,
-the home screen offers the download and the installer applies it silently, then
-reopens the app. You can also update from **Advanced > Updates**.
+the home screen offers the download. The signed setup verifies itself, applies
+the update transactionally and reopens Veyla when you choose. You can also
+update from **Advanced > Updates**.
 
 ## Build from source
 
@@ -108,11 +109,16 @@ reopens the app. You can also update from **Advanced > Updates**.
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release --parallel
 powershell -File tools\build_ui.ps1
-powershell -File tools\package_release.ps1
+powershell -File tools\build_setup.ps1
+powershell -File tools\package_release.ps1 -NoZip
+powershell -File tools\build_installer.ps1 -Version 3.0.0-beta20 `
+  -SigningKey C:\secure\veyla-release-key.b64
+# Optional release signing: add -AuthenticodeThumbprint <thumbprint>.
+# See docs/31-release-signing.md before publishing anything.
 ```
 
 You need Visual Studio 2022 (C++20), CMake 3.25+, Rust (stable), Python 3 for
-the icon generator, the external FFmpeg 9.1 shared SDK, and the NVIDIA
+the icon generator, the BtbN FFmpeg 9.1 **LGPL shared** SDK, and the NVIDIA
 NGX/DLSS SDK headers. The pinned versions, SHA256 values and exact layout are
 in [`docs/build-reproducibility.md`](docs/build-reproducibility.md); the full
 dependency/licence manifest is
@@ -175,9 +181,13 @@ and the hours spent chasing the last few milliseconds.
 ## Credits
 
 - [chiaki-ng](https://github.com/streetpea/chiaki-ng) - the Remote Play protocol
-  implementation this project builds on.
+  implementation this project builds on (AGPL-3.0-only-OpenSSL).
+- [FFmpeg](https://ffmpeg.org) - LGPLv3 shared build via
+  [BtbN/FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds).
 - [GPUI](https://gpui.rs) by Zed Industries - the shell UI (Apache-2.0).
 - Inter and JetBrains Mono - SIL Open Font License.
+- Neural Rendering uses the separately installed NeuralScreen runtime; it is
+  not redistributed with Veyla.
 
 **Veyla is not affiliated with Sony Interactive Entertainment.** "PlayStation"
 and "PS5" are trademarks of Sony Interactive Entertainment Inc. This project

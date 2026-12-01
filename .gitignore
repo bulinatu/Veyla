@@ -35,7 +35,7 @@ logs/
 captures/
 profiles/*.local.toml
 
-# Secrets — never commit
+# Secrets ??? never commit
 secrets/
 *.token
 *.key
@@ -72,3 +72,6 @@ ui/target/
 third_party/amd-fsr/signedbin/
 # D3D12 debug layer (dev only; D3D12Core.dll is shipped)
 third_party/agility-sdk/x64/d3d12SDKLayers.dll
+
+# Unified installer build output
+installer/target/

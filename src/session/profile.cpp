@@ -1,7 +1,9 @@
 #include "session/profile.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -9,8 +11,27 @@
 #include <fstream>
 #include <sstream>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 namespace brp::session {
 namespace {
+
+std::atomic<unsigned long> g_temp_sequence{0};
+
+bool LooksLikeJsonObject(const std::string& json) {
+    const std::size_t first = json.find_first_not_of(" \t\r\n");
+    const std::size_t last = json.find_last_not_of(" \t\r\n");
+    return first != std::string::npos && last != std::string::npos &&
+           json[first] == '{' && json[last] == '}';
+}
 
 // --- tiny JSON helpers -----------------------------------------------------
 // The files we read are flat, machine-generated objects. A full JSON parser
@@ -345,6 +366,8 @@ bool Save(const Profile& profile, const std::string& path, std::string& detail) 
     json << "  \"device_type\": \"" << EscapeJson(profile.device_type) << "\",\n";
     json << "  \"target_id\": \"" << EscapeJson(profile.target_id) << "\",\n";
     json << "  \"host\": \"" << EscapeJson(profile.host) << "\",\n";
+    json << "  \"manual_host\": \"" << EscapeJson(profile.manual_host) << "\",\n";
+    json << "  \"use_manual_host\": " << (profile.use_manual_host ? "true" : "false") << ",\n";
     json << "  \"psn_numeric_id\": \"" << EscapeJson(profile.psn_numeric_id) << "\",\n";
     json << "  \"psn_account_id\": \"" << EscapeJson(profile.psn_account_id) << "\",\n";
     json << "  \"rp_key\": \""
@@ -415,12 +438,70 @@ json << "  \"testing_log\": " << profile.testing_log << ",\n";
     json << "  \"motion\": " << profile.motion << "\n";
     json << "}\n";
 
-    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    // Write a complete sibling file first, then replace the destination. A
+    // failed or interrupted write must never leave the previous valid profile
+    // replaced by a partial one.
+    const std::string body = json.str();
+    const fs::path destination(path);
+    fs::path temporary = destination;
+#ifdef _WIN32
+    temporary += ".tmp-" +
+                 std::to_string(static_cast<unsigned long>(::GetCurrentProcessId())) + "-" +
+                 std::to_string(static_cast<unsigned long long>(::GetTickCount64())) + "-" +
+                 std::to_string(g_temp_sequence.fetch_add(1, std::memory_order_relaxed));
+#else
+    temporary += ".tmp";
+#endif
+
+    std::ofstream file(temporary, std::ios::binary | std::ios::trunc);
     if (!file) {
-        detail = "cannot write " + path;
+        detail = "cannot write " + temporary.string();
         return false;
     }
-    file << json.str();
+    file.write(body.data(), static_cast<std::streamsize>(body.size()));
+    file.flush();
+    if (!file.good()) {
+        file.close();
+        fs::remove(temporary, ec);
+        detail = "cannot write " + temporary.string();
+        return false;
+    }
+    file.close();
+    if (!file.good()) {
+        fs::remove(temporary, ec);
+        detail = "cannot close " + temporary.string();
+        return false;
+    }
+
+    std::error_code size_ec;
+    const std::uintmax_t written = fs::file_size(temporary, size_ec);
+    if (size_ec || written != static_cast<std::uintmax_t>(body.size())) {
+        fs::remove(temporary, ec);
+        detail = "incomplete write " + temporary.string();
+        return false;
+    }
+
+#ifdef _WIN32
+    // Veyla stores this file under local %APPDATA% on NTFS, and the temporary
+    // file is a sibling. In that supported case MoveFileExW is a same-volume
+    // rename with replace; a failed move leaves the previous destination in
+    // place. ReplaceFileW is unnecessary complexity for this profile file.
+    if (!::MoveFileExW(temporary.c_str(), destination.c_str(),
+                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const DWORD error = ::GetLastError();
+        fs::remove(temporary, ec);
+        detail = "cannot replace " + path + " (error " + std::to_string(error) + ")";
+        return false;
+    }
+#else
+    fs::rename(temporary, destination, ec);
+    if (ec) {
+        const std::error_code rename_error = ec;
+        fs::remove(temporary, ec);
+        detail = "cannot replace " + path + ": " + rename_error.message();
+        return false;
+    }
+#endif
     detail = path;
     return true;
 }
@@ -431,12 +512,18 @@ bool Load(const std::string& path, Profile& profile, std::string& detail) {
         detail = "no session file";
         return false;
     }
+    if (!LooksLikeJsonObject(json)) {
+        detail = "session file is not a complete JSON object";
+        return false;
+    }
 
     Profile p;
     ExtractString(json, "name", p.name);
     ExtractString(json, "device_type", p.device_type);
     ExtractString(json, "target_id", p.target_id);
     ExtractString(json, "host", p.host);
+    ExtractString(json, "manual_host", p.manual_host);
+    ExtractBool(json, "use_manual_host", p.use_manual_host);
     ExtractString(json, "psn_numeric_id", p.psn_numeric_id);
     ExtractString(json, "psn_account_id", p.psn_account_id);
 

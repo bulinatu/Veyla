@@ -1,4 +1,4 @@
-# Builds a self-contained BetterRemotePlay folder (and zip) from build/Release.
+# Builds a self-contained Veyla RC folder (and zip) from build-perf/Release.
 # The user profile is never copied: session.json lives in %APPDATA%, not here.
 
 param(
@@ -15,7 +15,9 @@ $dest = Join-Path $distRoot "Veyla"
 $version = $Version
 if ([string]::IsNullOrWhiteSpace($version)) {
     $cmakeText = Get-Content -LiteralPath (Join-Path $root "CMakeLists.txt") -Raw
-    if ($cmakeText -match "project\s*\(\s*BetterRemotePlay\s+VERSION\s+([0-9.]+)") {
+    if ($cmakeText -match 'set\(BRP_APP_VERSION_STRING\s+"([^"]+)"\)') {
+        $version = $Matches[1]
+    } elseif ($cmakeText -match "project\s*\(\s*BetterRemotePlay\s+VERSION\s+([0-9.]+)") {
         $version = $Matches[1]
     }
 }
@@ -32,11 +34,14 @@ function Copy-Required([string]$source, [string]$destination) {
     Copy-Item -LiteralPath $source -Destination $destination -Force
 }
 
-if (-not (Test-Path (Join-Path $release "veyla-legacy.exe"))) {
-    throw "build-perf\Release\veyla-legacy.exe not found. Build the Release target first."
+if (-not (Test-Path (Join-Path $release "veyla-engine.exe"))) {
+    throw "build-perf\Release\veyla-engine.exe not found. Build the Release target first."
+}
+if (-not (Test-Path (Join-Path $release "veyla-ai-worker.exe"))) {
+    throw "build-perf\Release\veyla-ai-worker.exe not found. Build the AI worker target first."
 }
 
-$running = Get-Process veyla,veyla-engine,veyla-classic,veyla-legacy,brp,brpnext,brpnext-engine -ErrorAction SilentlyContinue |
+$running = Get-Process veyla,veyla-engine,veyla-ai-worker -ErrorAction SilentlyContinue |
     Where-Object { $_.Path -and $_.Path.StartsWith($dest, [System.StringComparison]::OrdinalIgnoreCase) }
 if ($running) {
     throw "Veyla is running from $dest. Close it before packaging."
@@ -48,21 +53,20 @@ New-Item -ItemType Directory -Path $dest -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $dest "fonts") -Force | Out-Null
 
 # --- core executable and FFmpeg runtime ------------------------------------
-Copy-Required (Join-Path $release "veyla-legacy.exe") (Join-Path $dest "veyla-legacy.exe")
-# 2.0 shell (Rust/GPUI) plus the headless engine it starts.
+# The Rust/GPUI launcher is the only supported graphical application.
 $uiRelease = Join-Path $root "ui\target\release\veyla.exe"
 Copy-Required $uiRelease (Join-Path $dest "veyla.exe")
 Copy-Required (Join-Path $release "veyla-engine.exe") $dest
-Copy-Required (Join-Path $release "veyla-classic.exe") (Join-Path $dest "veyla-classic.exe")
+Copy-Required (Join-Path $release "veyla-ai-worker.exe") $dest
 
-# Updater: lets a small patch zip replace only the files that changed.
-$updater = Join-Path $release "brp_update.exe"
-if (Test-Path -LiteralPath $updater) {
-    Copy-Item -LiteralPath $updater -Destination (Join-Path $dest "update.exe") -Force
-}
+# Installer/update: the setup executable is built separately by
+# tools/build_installer.ps1 and copied into the installed folder by the
+# installer itself. It is not part of the payload.
 foreach ($dll in @("avcodec-63.dll", "avformat-63.dll", "avutil-61.dll",
                    "swresample-7.dll", "swscale-10.dll")) {
-    Copy-Required (Join-Path $release $dll) $dest
+    # Source the runtime from the provisioned SDK, not the build folder: a
+    # stale GPL build must never end up in the package.
+    Copy-Required (Join-Path $root "third_party\ffmpeg\bin\$dll") $dest
 }
 
 # DLSS Super Resolution feature runtime (loaded from the executable folder).
@@ -103,45 +107,91 @@ Copy-Item -Path (Join-Path $fonts "*") -Destination (Join-Path $dest "fonts") `
 # point a manual shortcut at it as well.
 Copy-Required (Join-Path $root "assets\app.ico") (Join-Path $dest "app.ico")
 
-# --- NeuralScreen NR + DLSS FG worker --------------------------------------
-$native = Join-Path $root "third_party\neuralscreen\native"
-$nrNative = Join-Path $dest "nr\native"
-New-Item -ItemType Directory -Path $nrNative -Force | Out-Null
-
-foreach ($file in @("nvngx.dll", "nvngx.dll_ns-forwarder.dll", "nvngx_dlssnr.dll",
-                    "nvngx_dlssg.dll", "Spout.dll", "SpoutDX.dll")) {
-    Copy-Required (Join-Path $native $file) $nrNative
+# --- licenses and notices ----------------------------------------------------
+# Everything in this folder is redistributable with the shipped notice.
+$licenses = Join-Path $dest "licenses"
+New-Item -ItemType Directory -Path $licenses -Force | Out-Null
+Copy-Required (Join-Path $root "assets\fonts\OFL.txt") (Join-Path $licenses "FONTS-OFL.txt")
+Copy-Required (Join-Path $root "third_party\amd-fsr\docs\license.md") `
+    (Join-Path $licenses "AMD-FSR-LICENSE.md")
+Copy-Required (Join-Path $root "third_party\ffmpeg\LICENSE.txt") `
+    (Join-Path $licenses "FFmpeg-LGPLv3.txt")
+Copy-Required (Join-Path $root "vendor\chiaki-ng\LICENSES\AGPL-3.0-only-OpenSSL.txt") `
+    (Join-Path $licenses "chiaki-ng-AGPL-3.0-only-OpenSSL.txt")
+$ffmpegLicenseText = Get-Content -LiteralPath (Join-Path $licenses "FFmpeg-LGPLv3.txt") -Raw
+if ($ffmpegLicenseText -notmatch "GNU LESSER GENERAL PUBLIC LICENSE") {
+    throw "The FFmpeg runtime is not an LGPL build; refusing to package GPL binaries."
 }
 
-$fg = Join-Path $native "fg"
-$fgDest = Join-Path $nrNative "fg"
-New-Item -ItemType Directory -Path $fgDest -Force | Out-Null
-Copy-Required (Join-Path $fg "winmm.dll") $fgDest
-# The engine already imports the system winmm.dll, so the proxy is mapped from
-# a uniquely named copy. It still resolves dlssg_sm86 next to itself.
-Copy-Required (Join-Path $fg "winmm.dll") (Join-Path $fgDest "veyla_fg_proxy.dll")
-Copy-Required (Join-Path $fg "dlssg_sm86.ini") $fgDest
+$ffmpegSource = @"
+FFmpeg runtime source
 
-$sm86 = Join-Path $fg "dlssg_sm86"
-$sm86Dest = Join-Path $fgDest "dlssg_sm86"
-foreach ($sub in @("runtime", "backend", "kernels", "logs")) {
-    New-Item -ItemType Directory -Path (Join-Path $sm86Dest $sub) -Force | Out-Null
-}
-Copy-Required (Join-Path $sm86 "runtime\nvngx_dlssg.dll") (Join-Path $sm86Dest "runtime")
-Copy-Required (Join-Path $sm86 "backend\sm86_backend.dll") (Join-Path $sm86Dest "backend")
-Copy-Required (Join-Path $sm86 "kernels\fg_kernels.dll") (Join-Path $sm86Dest "kernels")
+The avcodec-63, avformat-63, avutil-61, swresample-7 and swscale-10 DLLs in
+this package are from the BtbN FFmpeg-Builds LGPL shared build for FFmpeg 9.1:
 
-# --- optional NVIDIA VFX runtime (legacy VFG only) --------------------------
-$vfx = Join-Path $root "third_party\nvidia-vfx\runtime"
-if (Test-Path $vfx) {
-    $vfxDest = Join-Path $dest "nvidia-vfx\runtime"
-    Copy-Item -LiteralPath $vfx -Destination $vfxDest -Recurse -Force
-    # VSR was removed from the client; do not ship its model/runtime.
-    foreach ($vsrOnly in @("nvngx_vsr.dll", "nvVFXVideoSuperRes.dll")) {
-        Remove-Item -LiteralPath (Join-Path $vfxDest $vsrOnly) -Force `
-            -ErrorAction SilentlyContinue
-    }
-}
+  https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/latest
+  asset: ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip
+  build: n9.1-7-gb19b76de55 (2026-11-30), LGPLv3, shared libraries
+
+The complete corresponding source for FFmpeg 9.1 and the build scripts are
+available from https://ffmpeg.org/download.html and
+https://github.com/FFmpeg-Builds/FFmpeg-Builds. The DLLs are separate files so
+they can be replaced with a compatible build.
+"@
+Set-Content -LiteralPath (Join-Path $licenses "FFmpeg-SOURCE.txt") -Value $ffmpegSource -Encoding UTF8
+
+$nvidiaNotice = @"
+NVIDIA DLSS Super Resolution runtime
+
+nvngx_dlss.dll is an NVIDIA Corporation object-code runtime distributed under
+the NVIDIA RTX SDKs License (v. March 14, 2024) as part of this application.
+It is not source code and may not be reverse engineered or redistributed
+separately. NVIDIA, DLSS and GeForce RTX are trademarks of NVIDIA Corporation.
+
+License: https://github.com/NVIDIA/DLSS/blob/main/LICENSE.txt
+"@
+Set-Content -LiteralPath (Join-Path $licenses "NVIDIA-DLSS-NOTICE.txt") -Value $nvidiaNotice -Encoding UTF8
+
+$d3d12Notice = @"
+Microsoft Agility SDK runtime
+
+D3D12\D3D12Core.dll is the Microsoft Direct3D 12 Agility SDK runtime,
+redistributed under Microsoft's terms for the Agility SDK.
+"@
+Set-Content -LiteralPath (Join-Path $licenses "MICROSOFT-D3D12-NOTICE.txt") -Value $d3d12Notice -Encoding UTF8
+
+$sourceOffer = @"
+Source and third-party notices
+
+The Veyla source tree used to build this package is the corresponding source
+for the application and for the AGPL-licensed chiaki-ng components. Build the
+local archive for this version with:
+
+    powershell -File tools\make_source_package.ps1 -Version $version
+
+It produces Veyla-$version-source.zip and a .sha256 sidecar. Before public
+distribution, publish that archive (or a compliant written offer) with the
+binaries and keep this notice with them. The project's configured repository
+reference is https://github.com/bulinatu/Veyla.
+
+The archive contains the Veyla working-tree snapshot, the pinned chiaki-ng
+base, the Veyla chiaki patch, the initialized chiaki third-party sources,
+build scripts and notices. The exact chiaki base, patch SHA256 and dependency
+pins are recorded in docs/build-reproducibility.md and the archive's
+build-info.json. No Sony code, console keys, game content or pairing
+credentials are included.
+
+The launcher and installer use GPUI (Apache-2.0) by Zed Industries and Rust
+(MIT/Apache-2.0). The installer also uses ring (ISC/Apache-2.0), zip (MIT),
+winreg (MIT) and windows-sys (MIT/Apache-2.0).
+Fonts are Noto Sans and Noto Sans Display under the SIL Open Font License; the
+full text is in FONTS-OFL.txt. FFmpeg is LGPLv3; see FFmpeg-LGPLv3.txt and
+FFmpeg-SOURCE.txt. AMD FidelityFX terms are in AMD-FSR-LICENSE.md. NVIDIA DLSS
+terms are in NVIDIA-DLSS-NOTICE.txt. chiaki-ng is AGPL-3.0-only-OpenSSL; the
+full text is in chiaki-ng-AGPL-3.0-only-OpenSSL.txt.
+"@
+Set-Content -LiteralPath (Join-Path $licenses "SOURCE-OFFER.txt") -Value $sourceOffer -Encoding UTF8
+Set-Content -LiteralPath (Join-Path $dest "version.txt") -Value $version -Encoding ASCII
 
 # --- MSVC runtime -----------------------------------------------------------
 foreach ($dll in @("vcruntime140.dll", "vcruntime140_1.dll", "vcruntime140_threads.dll",
@@ -156,8 +206,38 @@ foreach ($dll in @("vcruntime140.dll", "vcruntime140_1.dll", "vcruntime140_threa
 
 # --- readme -----------------------------------------------------------------
 $readme = @"
-Veyla 3.0.0 beta 18 - standalone build
-=======================================
+Veyla 3.0.0 beta 20 - Release Candidate
+========================================
+
+Release Candidate notes
+-----------------------
+- Adaptive transport: the Takion receive window and compressed queue scale with
+  bitrate/stream rate, so a short Wi-Fi burst no longer collapses the bitrate.
+- DLSS SR retries a transient init failure; DLSS-G runs only with a successful
+  SR output.
+- Optional Windows power optimization with a reversible Revert action.
+- The dock/subnav card surface, logging levels and captures from beta 19 are
+  included.
+- The AI worker is a disposable process per Remote Play session.
+- Release packaging includes only redistributable runtimes and their notices.
+
+What changed in 3.0.0 beta 20
+-----------------------------
+- Streaming adapts to the link: receive window and compressed queue scale with
+  the requested bitrate, queue overflow asks for an IDR off the RTP thread, and
+  congestion uses a short EWMA instead of collapsing on one burst.
+- Session threads get explicit priorities; diagnostics include queue depth,
+  encoded drops and IDR requests; the session summary includes them.
+- DLSS SR retries transient NGX init failures. DLSS-G requires SR output.
+- Home can warn when Windows power settings are suboptimal. Optimize is
+  optional and reversible.
+
+What changed in 3.0.0 beta 19
+-----------------------------
+- Log level in Settings > Diagnostics offers Error, Warn, Info, Debug and All.
+- All records Wi-Fi, ping, frame drops, timing, audio/controller state and the
+  full system summary for support logs. Debug/All are opt-in and can cost a few
+  frames.
 
 What changed in 3.0.0 beta 18
 -----------------------------
@@ -393,7 +473,7 @@ What changed in 3.0.0 beta 1
 - Frame repeats are no longer re-presented at 60 fps when the console sends
   30 fps content.
 
-Run veyla.exe. No installer, no console window, no background service.
+Run veyla.exe. No console window, no background service.
 
 What changed in 2.7.1
 ---------------------
@@ -408,7 +488,7 @@ What changed in 2.7.0
 - New users can set up a console inside the app: a "Set up your PS5" chip under
   the logo opens Settings > Pairing, with LAN discovery, PIN pairing and the PSN
   account link. Before 2.7.0 there was no setup screen at all and pairing had to
-  be done in veyla-classic.exe (Streaming > Console).
+  be done in the previous C++ shell (Streaming > Console).
 - The chip only appears while no console is paired.
 
 What changed in 2.6.2
@@ -494,11 +574,20 @@ What changed in 2.0
 
 Executables
 -----------
-- veyla.exe: the shell (Rust/GPUI). Start here.
-- veyla-engine.exe: headless stream engine, started by the shell with
+- veyla.exe: the only supported graphical launcher (Rust/GPUI). Start here.
+- veyla-engine.exe: headless stream engine, started by the launcher with
   --engine --bridge-port. Do not run it by hand.
-- veyla-classic.exe: the previous C++ shell, kept as a fallback.
-- veyla-legacy.exe: the original 0.5 reference shell.
+- veyla-ai-worker.exe: disposable per-session AI worker. The engine starts and
+  terminates it automatically; do not run it by hand.
+- veyla-setup.exe: the unified installer is copied into this folder on
+  install. It owns repair and uninstall; do not run it from the payload.
+
+Uninstall
+---------
+- Use Windows Settings > Installed apps > Veyla > Uninstall, or run
+  veyla-setup.exe --mode=uninstall --dir="<this folder>".
+- Settings, profiles and pairing data are kept by default. The uninstaller
+  can remove %APPDATA%\BetterRemotePlayNext when explicitly selected.
 
 First run
 ---------
@@ -524,14 +613,17 @@ Video and AI
 - Video: output resolution, render target, VSync, VRR, colour space,
   sharpening, display, bit depth, fullscreen on play.
 - Neural: DLSS Super Resolution (including DLAA), temporal history, DLSS
-  Frame Generation 2x/3x/4x, occlusion and motion safety.
-- Neural Render is the real depth + optical-flow path. Until its runtime is
-  installed the toggles are labelled and do not claim to be active.
-- DLSS 5 Neural Rendering runs in video mode through the vendor NGX feature-18
-  worker: synthetic depth/motion, history reset each frame, about 10 ms at
-  1080p. It enhances lighting and material detail but cannot invent scene
-  structure without the game's albedo, normals and camera matrices. HDR frames
-  bypass it (8-bit worker). Turn it on under Neural; recommended at 30 fps.
+  Frame Generation (2x with the driver runtime; higher counts only when the
+  optional runtime is installed), occlusion and motion safety.
+- DLSS-G 2x uses the signed NVIDIA driver runtime. 3x-6x and Neural Rendering
+  need a separately installed NeuralScreen runtime; the package does not ship
+  it. The UI labels them unavailable until that runtime is present and never
+  claims they are active without it.
+- When the runtime is installed, DLSS 5 Neural Rendering runs in video mode
+  through the vendor NGX feature-18 worker: synthetic depth/motion, history
+  reset each frame, about 10 ms at 1080p. It enhances lighting and material
+  detail but cannot invent scene structure without the game's albedo, normals
+  and camera matrices. HDR frames bypass it (8-bit worker).
 
 Audio, controller, overlay
 --------------------------
@@ -551,23 +643,35 @@ Requirements
 
 Updating
 --------
-- Close the app, extract the patch into this folder and run update.exe. It
-  copies only changed files, removes obsolete ones, writes version.txt and
-  starts the app again.
-- Use the full standalone zip for a clean install.
+- Use Settings > Updates inside Veyla. Veyla verifies the signed setup,
+  downloads it to a staging folder, closes the engine and launches the same
+  installer in update mode. The installer preserves settings and profiles,
+  verifies every file and rolls back on failure.
+- The downloaded file is Veyla-<version>-setup.exe; the .sig file is its
+  signed hash metadata. Do not run an unsigned setup.
+- The standalone zip is a development/portable copy; the setup executable is
+  the supported installation path.
 
 Your profile
 ------------
-%APPDATA%\BetterRemotePlay holds the legacy profile and session.json for
-brp.exe. %APPDATA%\BetterRemotePlayNext holds the Next settings. Neither is
-copied into this folder, and this build contains no pairing credentials.
+%APPDATA%\BetterRemotePlayNext holds next-settings.json, session.json and the
+profiles folder. A legacy %APPDATA%\BetterRemotePlay profile, when present, is
+read once and imported; it is never overwritten. Neither folder is copied into
+this package, and this build contains no pairing credentials.
 
 Runtimes
 --------
-- FFmpeg DLLs for video/audio decoding.
-- fonts\ for the engine's own text rendering.
-- nr\native\ for the NeuralScreen NGX worker (DLSS NR and DLSS-G presenter).
-- nvngx_dlss.dll for DLSS Super Resolution.
+- FFmpeg LGPLv3 DLLs for video/audio decoding (licenses\FFmpeg-*.txt).
+- fonts\ for the engine's own text rendering (licenses\FONTS-OFL.txt).
+- nvngx_dlss.dll for DLSS Super Resolution (licenses\NVIDIA-DLSS-NOTICE.txt).
+- amd-fsr\ for AMD FidelityFX Super Resolution (licenses\AMD-FSR-LICENSE.md).
+- chiaki-ng is linked into the engine under AGPL-3.0-only-OpenSSL
+  (licenses\chiaki-ng-AGPL-3.0-only-OpenSSL.txt). The corresponding source is
+  the separate source archive described in licenses\SOURCE-OFFER.txt.
+- Neural Rendering and DLSS-G above 2x are optional: they need a separately
+  installed vendor runtime that is not redistributed in this package. Without
+  it the app uses DLSS-G 2x from the NVIDIA driver when available, and reports
+  Neural Rendering as unavailable instead of faking it.
 - The app is not affiliated with Sony Interactive Entertainment.
 
 Brand
@@ -583,6 +687,39 @@ GPUI by Zed Industries (Apache-2.0). Inter and JetBrains Mono under the SIL
 Open Font License.
 "@
 Set-Content -LiteralPath (Join-Path $dest "README.txt") -Value $readme -Encoding UTF8
+
+# --- RC package integrity ---------------------------------------------------
+# The package must not contain retired launchers, user-supplied runtimes or
+# developer-only probes. Fail instead of silently shipping them.
+$forbidden = @()
+foreach ($pattern in @("veyla-classic.exe", "veyla-legacy.exe", "veyla-engine-*.exe",
+                       "brp.exe", "brpnext.exe", "brpnext-engine.exe",
+                       "*.pdb", "*.lib", "*.exp")) {
+    $forbidden += Get-ChildItem -LiteralPath $dest -Recurse -File -Filter $pattern `
+        -ErrorAction SilentlyContinue
+}
+foreach ($dir in @("nr", "nvidia-vfx")) {
+    $path = Join-Path $dest $dir
+    if (Test-Path -LiteralPath $path) {
+        $forbidden += Get-Item -LiteralPath $path
+    }
+}
+if ($forbidden.Count -gt 0) {
+    throw ("RC package contains forbidden entries: " +
+           (($forbidden | ForEach-Object { $_.FullName }) -join ", "))
+}
+foreach ($required in @("veyla.exe", "veyla-engine.exe", "veyla-ai-worker.exe",
+                        "version.txt", "README.txt",
+                        "licenses\FFmpeg-LGPLv3.txt", "licenses\FFmpeg-SOURCE.txt",
+                        "licenses\AMD-FSR-LICENSE.md",
+                        "licenses\NVIDIA-DLSS-NOTICE.txt",
+                        "licenses\chiaki-ng-AGPL-3.0-only-OpenSSL.txt",
+                        "licenses\SOURCE-OFFER.txt")) {
+    if (-not (Test-Path -LiteralPath (Join-Path $dest $required))) {
+        throw "RC package is missing $required"
+    }
+}
+
 # --- zip --------------------------------------------------------------------
 $suffix = ""
 $zip = Join-Path $distRoot "Veyla-$version-standalone$suffix.zip"

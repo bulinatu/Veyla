@@ -1,82 +1,95 @@
-# 21 - Standalone release package
+# 21 - Release package (Veyla 3.0.0-beta20 RC)
 
-`tools/package_release.ps1` builds a self-contained folder and zip from
-`build/Release`:
+`tools/package_release.ps1` builds the self-contained folder (and optional zip)
+from `build-perf/Release` plus `third_party/` runtimes.
 
 ```powershell
-cmake --build build --config Release --target brp
-powershell -ExecutionPolicy Bypass -File tools\package_release.ps1
+cmake --build build-perf --config Release --target veyla-engine veyla-ai-worker --parallel 8
+powershell -File tools\build_ui.ps1
+powershell -File tools\build_setup.ps1
+powershell -File tools\package_release.ps1 -NoZip
+powershell -File tools\build_installer.ps1 -Version 3.0.0-beta20 `
+  -SigningKey <release-key.b64> `
+  -AuthenticodeThumbprint <code-signing-thumbprint>
 ```
+
+`-AuthenticodeThumbprint` (or `-AuthenticodePfx`) is optional for local builds.
+When supplied, the three payload executables are signed before the manifest is
+hashed, the final setup is signed after the payload is appended, and the
+detached `.sig` is written from the signed setup bytes. Without a certificate
+the script still produces a valid Veyla-signed setup and prints
+`Authenticode: not signed`. See [`31-release-signing.md`](31-release-signing.md)
+for certificate requirements, PFX usage, verification and key rotation.
 
 Outputs:
 
-- `dist/BetterRemotePlay/` - the runnable folder (about 909 MB).
-- `dist/BetterRemotePlay-0.3-standalone.zip` - the same folder, zipped.
+- `dist/Veyla/` - the verified payload folder used to build the installer.
+- `dist/Veyla-3.0.0-beta20-setup.exe` - the supported signed installer.
+- `dist/Veyla-3.0.0-beta20-setup.exe.sig` - signed setup hash metadata.
+- `dist/Veyla-3.0.0-beta20-standalone.zip` - optional portable copy; not the
+  supported install/update path.
+- `dist/Veyla-3.0.0-beta20-source.zip` - corresponding-source archive built
+  separately by `tools\make_source_package.ps1`; it is not embedded in the
+  setup and is not uploaded by the packaging scripts.
 
-## What is inside
+`tools\publish_release.ps1` refuses to create a release unless the source
+archive and its `.sha256` sidecar are present, and uploads them with the setup
+pair. The archive is local until an authorized release is performed.
 
-| Item | Purpose |
-|---|---|
-| `brp.exe` | The app (Windows GUI subsystem, no console). |
-| `avcodec/avformat/avutil/swresample/swscale-*.dll` | FFmpeg decode/scale runtime. |
-| `fonts/` | Noto Sans + Noto Sans Display (SIL OFL, `OFL.txt`). |
-| `nvngx_dlss.dll` | DLSS Super Resolution feature runtime. |
-| `nr/native/` | NeuralScreen worker (`nvngx.dll` is the worker EXE), DLSSNR model, DLSSG runtime, the SM86 frame-generation proxy and its kernels. |
-| `nvidia-vfx/runtime/` | Optional legacy NVIDIA VFG runtime (VSR removed). |
-| `vcruntime140*.dll`, `msvcp140*.dll`, `concrt140.dll` | MSVC runtime, so no VC redist install is needed. |
-| `README.txt` | Friend-facing setup instructions. |
+`dist/` is gitignored. The package is a build artifact, not committed.
 
-`dist/` is gitignored; the package is a build artifact, not committed.
+## Contents
+
+| Item | Purpose | Required |
+|---|---|---|
+| `veyla.exe` | Rust/GPUI launcher; the only supported graphical app. | yes |
+| `veyla-engine.exe` | headless stream engine started by the launcher. | yes |
+| `veyla-ai-worker.exe` | disposable per-session AI worker. | yes |
+| `veyla-setup.exe` | unified installer, copied into the install folder by setup; owns install/update/repair/uninstall. | installed |
+| `version.txt` | installed version (`3.0.0-beta20`). | yes |
+| `README.txt` | user-facing setup, runtime and licensing summary. | yes |
+| `avcodec-63.dll`, `avformat-63.dll`, `avutil-61.dll`, `swresample-7.dll`, `swscale-10.dll` | BtbN FFmpeg 9.1 **LGPLv3** shared runtime. | yes |
+| `nvngx_dlss.dll` | signed NVIDIA DLSS SR feature runtime. | yes |
+| `amd-fsr/` | signed AMD FidelityFX loader, upscaler and frame-generation DLLs plus AMD license. | yes |
+| `D3D12/D3D12Core.dll` | Microsoft Agility SDK runtime (DX12 / FSR 4 path). | yes |
+| `fonts/` | Noto Sans + Noto Sans Display for engine text. | yes |
+| `app.ico` | shortcut icon. | optional |
+| `vcruntime140*.dll`, `msvcp140*.dll`, `concrt140.dll` | app-local MSVC runtime; avoids requiring the VC redist. | yes |
+| `licenses/` | FFmpeg LGPL/source, AMD FSR, NVIDIA DLSS, Microsoft D3D12, fonts and source-offer notices. | yes |
+
+### Deliberately not included
+
+- `veyla-classic.exe`, `veyla-legacy.exe`, `brp.exe`, `brpnext.exe` or any
+  obsolete launcher.
+- NeuralScreen's worker (`nvngx.dll`, `nvngx_dlssnr.dll`, Spout DLLs) and its
+  SM86 frame-generation proxy. Its PolyForm Strict license does not permit
+  redistribution without permission, and the NR DLL is a signature-mismatched
+  build. Neural Rendering remains supported when a user installs their own
+  runtime; DLSS-G 2x uses the signed NVIDIA driver runtime.
+- NVIDIA VFX legacy runtime (the app does not consume it).
+- probes, PDBs, import libraries, benchmark tools, local logs, settings,
+  profiles, pairing data or machine-specific files.
+
+The packaging script fails if a retired launcher, `nr/`, `nvidia-vfx/`, a
+PDB/lib/exp, or a required notice is missing. It also refuses a non-LGPL
+FFmpeg runtime.
 
 ## Personal data
 
-The package contains **no** `session.json`, pairing keys, PSN account ID or
-account token. The app stores its profile in
-`%APPDATA%\BetterRemotePlay\session.json` on the machine that runs it. The
-packaged app was tested with a clean `%APPDATA%`: it starts at Home and
-discovers a console on the local LAN, with empty registration keys and no PSN
-account.
+The package contains **no** `session.json`, pairing keys, PSN account token or
+account ID. Runtime data lives in `%APPDATA%\BetterRemotePlayNext` on the
+machine that runs Veyla. A legacy `%APPDATA%\BetterRemotePlay` profile, when
+present, is read once and imported without overwriting it.
 
 ## Runtime notes
 
-- DLSS SR / DLSSNR / DLSS FG need an NVIDIA RTX GPU and a recent NVIDIA driver.
-  Without one the app still streams using the regular upscalers.
-- The NeuralScreen worker uses `nr/native/nvngx.dll` as its executable. It is
-  deliberately named `.dll` by the upstream package; the app launches it with
-  `CREATE_NO_WINDOW`, so it never shows a console.
-- The optional `nvidia-vfx` runtime can be deleted if legacy VFG is not used.
-  The UI reports it as unavailable instead of failing.
-- `nvngx.dll` in `nr/native/` and `nvngx_dlss.dll` in the root are different
-  NGX components: one is the NeuralScreen worker, the other the DLSS SR feature
-  DLL.
-
-## Build 0.4, 19 Nov 2026 (14:43)
-
-- ZIP: `dist\BetterRemotePlay-0.3-standalone.zip`, 602.0 MB,
-  SHA256 `B40E215C4B02F9180C4AA7210EF566709E5B36DAB40F84E773ABA60C8BC31C22`.
-- Unpacked: 887.8 MB, 56 files: engine, model and cudart64_13.dll in rife\. Includes the RIFE model so another PC can build its own engine.
-- `dist\BetterRemotePlay\brp.exe` SHA256
-  `5F4EB657512FB4FE98338644E715881BDED59BD96998C4BDB2CAC5B97CFBCB9A`, identical
-  to `build\Release\brp.exe` at packaging time.
-- Includes `rife\rife425_1080.engine` (12.5 MB) when present in the release
-  folder. Written for one GPU architecture; another GPU needs its own engine.
-- No `session.json` or pairing data in the package. Runtime logs from the
-  build machine (*.log, *.jsonl) are stripped.
-
-## Optional RIFE runtime (TensorRT)
-
-The RIFE probe (`rife_probe.exe`) and, later, the RIFE engine in the app need a
-TensorRT 10.16 + CUDA 13 runtime on the PC. Nothing is bundled or linked:
-
-- Point `BRP_TENSORRT_DIR` (or `rife_probe --runtime=`) at a folder that contains
-  `nvinfer_10.dll` and `cudart64_13.dll`.
-- On the reference PC those come from an existing vs-mlrt install at
-  `...\vs-plugins\vsmlrt-cuda`, so no extra download was needed.
-- Build one engine per GPU and shape with `trtexec` (command in
-  `docs/15-frame-generation.md`). An engine built for another TensorRT version or
-  GPU architecture will not deserialize.
-- Without the runtime the app keeps using DLSS Frame Generation; the probe exits
-  with a clear message.
-
-This is the same arrangement as the NVIDIA VFX runtime: a user-supplied vendor
-runtime, not part of the AGPL source tree or the standalone ZIP.
+- Windows 10/11 x64; a PS5 or PS4 on the same LAN.
+- DLSS SR/DLAA and DLSS-G 2x need an NVIDIA RTX GPU and a recent driver.
+  Without one the app still streams and uses the regular upscalers.
+- Neural Rendering and DLSS-G above 2x need a separately installed vendor
+  runtime; the UI shows NR as unavailable until then and never claims it is
+  active when it is not.
+- FSR SR/FSR-G use the signed AMD runtimes in `amd-fsr/`.
+- The engine starts the AI worker next to itself. Missing/crashed worker
+  falls back to the existing in-process path.
+- No installer, console window or background service is required.

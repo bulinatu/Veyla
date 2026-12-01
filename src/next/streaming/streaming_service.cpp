@@ -14,6 +14,10 @@
 
 namespace brp::next {
 namespace {
+bool IsConsoleBusyError(const std::string& error) {
+    return error.find("already in use") != std::string::npos ||
+           error.find("is in use") != std::string::npos;
+}
 
 const char* StateName(session::StreamState state) {
     switch (state) {
@@ -73,31 +77,117 @@ bool HostReachable(const std::string& host, int port) {
     return reachable;
 }
 
+std::string ConsoleIdentity(const session::Profile& profile) {
+    return profile.target_id.empty() ? profile.host : profile.target_id;
+}
+
+bool SameConsoleIdentity(const session::Profile& profile,
+                         const ConsoleCandidate& candidate) {
+    // Target-bound credentials may be reused only when both sides expose the
+    // same stable console ID. Address equality alone is not sufficient: a
+    // different console can appear at the same address, and manual/legacy
+    // entries may have no ID at all. Explicit manual-host changes use a
+    // separate API that preserves the selected identity.
+    return !candidate.target_id.empty() && !profile.target_id.empty() &&
+           candidate.target_id == profile.target_id;
+}
+
 }  // namespace
 
 StreamingService::StreamingService(std::filesystem::path next_profile,
                                    std::filesystem::path legacy_profile)
-    : next_path_(std::move(next_profile)), legacy_path_(std::move(legacy_profile)) {}
+    : next_path_(std::move(next_profile)), legacy_path_(std::move(legacy_profile)) {
+    pairing_ = std::make_unique<session::Pairing>();
+    host_probe_ = [](const std::string& host, int port) {
+        return HostReachable(host, port);
+    };
+    psn_complete_ = [](const std::string& redirect, session::PsnAccount& out,
+                       std::string& detail) {
+        return session::PsnCompleteLogin(redirect, out, detail);
+    };
+    start_session_ = [this](const session::Profile& profile, int width, int height,
+                            int bitrate, std::string& error) {
+        return streaming_.Start(profile, width, height, bitrate, error);
+    };
+}
 
 StreamingService::~StreamingService() {
     Disconnect();
     JoinDiscovery();
 }
 
+void StreamingService::SetMessageLocked(std::string text, const char* kind) {
+    const std::string next_kind = kind == nullptr ? "progress" : kind;
+    if (message_ == text && message_kind_ == next_kind) {
+        return;
+    }
+    message_ = std::move(text);
+    message_kind_ = next_kind;
+    ++message_seq_;
+    message_at_ = std::chrono::steady_clock::now();
+}
+
+void StreamingService::SetFailureLocked(std::string text, std::string failure,
+                                        bool auto_retry) {
+    retry_eligible_ = true;
+    auto_retry_ = auto_retry;
+    failure_ = std::move(failure);
+    if (failure_ == "in_use") {
+        retry_hint_ =
+            "The console may still be releasing the previous Remote Play "
+            "session. Retry when it becomes available.";
+        text += " " + retry_hint_;
+    } else {
+        retry_hint_.clear();
+    }
+    SetMessageLocked(std::move(text), "error");
+}
+
+void StreamingService::SetPairingMessageLocked(std::string text, const char* kind) {
+    const std::string next_kind = kind == nullptr ? "progress" : kind;
+    if (pairing_message_ == text && pairing_kind_ == next_kind) {
+        return;
+    }
+    pairing_message_ = std::move(text);
+    pairing_kind_ = next_kind;
+    ++pairing_seq_;
+    pairing_at_ = std::chrono::steady_clock::now();
+}
+
+bool StreamingService::ConnectCurrentLocked(std::uint64_t operation) const {
+    return operation != 0 && connect_op_ == operation;
+}
+
+std::uint64_t StreamingService::BeginConnectLocked() {
+    const std::uint64_t operation = ++operation_seq_;
+    connect_op_ = operation;
+    last_session_failure_.clear();
+    return operation;
+}
+
+void StreamingService::CancelConnectLocked() {
+    // Invalidate the worker before joining it. Any progress or terminal result
+    // it publishes after this point is ignored.
+    ++operation_seq_;
+    connect_op_ = 0;
+}
+
 Status StreamingService::Load() {
     std::string detail;
     std::error_code ec;
-    loaded_ = false;
+    profile_committed_ = false;
     if (std::filesystem::exists(next_path_, ec)) {
         if (session::Load(next_path_.string(), profile_, detail)) {
-            loaded_ = true;
+            profile_committed_ = true;
             return Status::Ok();
         }
         LogWarning("[next] session load failed: " + detail);
     }
     if (std::filesystem::exists(legacy_path_, ec)) {
         if (session::Load(legacy_path_.string(), profile_, detail)) {
-            loaded_ = true;
+            // The legacy profile is valid even if the copy cannot be written.
+            // Keeping it usable preserves the existing migration behavior.
+            profile_committed_ = true;
             // Own a copy so pairing and updates never touch the old app.
             const Status saved = SaveProfile();
             if (!saved.ok()) {
@@ -128,49 +218,78 @@ Status StreamingService::Connect(const ConsoleSettings& console) {
     // A second request while the first session is still being established is
     // exactly what makes the console answer "Remote is already in use".
     if (streaming_.state() == session::StreamState::Streaming ||
-        streaming_.state() == session::StreamState::Connecting) {
+        streaming_.state() == session::StreamState::Connecting ||
+        connecting_.load()) {
         return Status::Error("session is already active");
     }
-    if (!loaded_ || !profile_.has_console()) {
-        return Status::Error("no console saved; discover or pair one first");
+
+    session::Profile profile;
+    std::string effective_host;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!profile_committed_ || !profile_.has_console()) {
+            return Status::Error("no console saved; discover or pair one first");
+        }
+        if (profile_.needs_pairing()) {
+            return Status::Error("console is not paired; enter the PIN first");
+        }
+        retry_eligible_ = false;
+        auto_retry_ = false;
+        failure_.clear();
+        retry_hint_.clear();
+        profile = profile_;
+        effective_host = ActiveHostLocked();
     }
-    if (profile_.needs_pairing()) {
-        return Status::Error("console is not paired; enter the PIN first");
-    }
-    session::Profile profile = profile_;
-    if (!console.address.empty()) {
-        profile.host = console.address;
-    }
-    if (profile.host.empty()) {
+
+    if (effective_host.empty()) {
         return Status::Error("console address is empty");
     }
-    profile.fps = console.fps == 30 ? 30 : 60;
-    profile.width = 1920;
-    profile.height = 1080;
-    profile.bitrate_kbps = std::clamp(stream_options_.bitrate_kbps, 1000, 200000);
-    profile.decoder = DecoderFromName(stream_options_.decoder);
-    profile.frame_buffer = std::clamp(stream_options_.frame_buffer, 0, 3);
+
+    // ConsoleSettings.address is a UI mirror only; the committed profile owns
+    // the selected console and the explicit manual-host choice.
+    session::Profile session_profile = profile;
+    session_profile.host = effective_host;
+    session_profile.fps = console.fps == 30 ? 30 : 60;
+    session_profile.width = 1920;
+    session_profile.height = 1080;
+    session_profile.bitrate_kbps =
+        std::clamp(stream_options_.bitrate_kbps, 1000, 200000);
+    session_profile.decoder = DecoderFromName(stream_options_.decoder);
+    session_profile.frame_buffer = std::clamp(stream_options_.frame_buffer, 0, 3);
     {
         char line[256] = {};
         std::snprintf(line, sizeof(line),
                       "stream: connect %s %dx%d@%d, %d kbps, window %u KB, "
                       "decoder %s, buffer %d",
-                      profile.host.c_str(), profile.width, profile.height, profile.fps,
-                      profile.bitrate_kbps,
-                      session::ReceiveWindowBytes(profile.bitrate_kbps) / 1024,
-                      stream_options_.decoder.c_str(), profile.frame_buffer);
+                      effective_host.c_str(), session_profile.width,
+                      session_profile.height, session_profile.fps,
+                      session_profile.bitrate_kbps,
+                      session::ReceiveWindowBytes(session_profile.bitrate_kbps) / 1024,
+                      stream_options_.decoder.c_str(), session_profile.frame_buffer);
         LogInfo(line);
     }
     JoinConnect();
     streaming_.Stop();
+    std::uint64_t operation = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        profile_.host = profile.host;
-        profile_.decoder = profile.decoder;
-        profile_.bitrate_kbps = profile.bitrate_kbps;
-        profile_.width = profile.width;
-        profile_.height = profile.height;
-        message_ = "Connecting to " + profile.host;
+        // The connection options are part of the active profile. Publish them
+        // only if persistence succeeds; the selected console host and any
+        // explicit manual-host choice remain separate and authoritative.
+        session::Profile persist = profile;
+        persist.fps = session_profile.fps;
+        persist.width = session_profile.width;
+        persist.height = session_profile.height;
+        persist.bitrate_kbps = session_profile.bitrate_kbps;
+        persist.decoder = session_profile.decoder;
+        persist.frame_buffer = session_profile.frame_buffer;
+        const Status saved = CommitProfileLocked(persist);
+        if (!saved.ok()) {
+            LogWarning("[next] could not persist connection profile: " +
+                       saved.message());
+        }
+        operation = BeginConnectLocked();
+        SetMessageLocked("Connecting to " + effective_host, "progress");
         stats_ = {};
         last_stats_ = std::chrono::steady_clock::now();
         session_seconds_ = 0.0;
@@ -182,6 +301,11 @@ Status StreamingService::Connect(const ConsoleSettings& console) {
         session_encoded_peak_ = 0;
         session_stale_drops_ = 0;
         session_fresh_drops_ = 0;
+        session_q3_events_ = 0;
+        session_q3_fresh_ = 0;
+        session_q3_stale_ = 0;
+        session_q3_duplicate_ = 0;
+        session_q3_peak_ = 0;
         session_dq_peak_ = 0;
         session_kbps_sum_ = 0.0;
         session_fps_min_ = 0;
@@ -192,45 +316,73 @@ Status StreamingService::Connect(const ConsoleSettings& console) {
         advice_.clear();
     }
     connecting_.store(true);
-    connect_thread_ = std::thread([this, profile]() {
-        bool reachable = HostReachable(profile.host, 9295);
+    connect_thread_ = std::thread([this, session_profile, operation]() {
+        bool reachable = host_probe_(session_profile.host, 9295);
         if (!reachable) {
             {
                 std::lock_guard<std::mutex> lock(mutex_);
-                message_ = "Waking console at " + profile.host + "...";
+                if (!ConnectCurrentLocked(operation)) {
+                    return;
+                }
+                SetMessageLocked("Waking console at " + session_profile.host + "...",
+                                 "progress");
             }
-            const bool ps5 = profile.device_type != "PS4";
+            const bool ps5 = session_profile.device_type != "PS4";
             for (int attempt = 0; attempt < 8 && !reachable; ++attempt) {
-                session::WakeConsole(profile.host,
-                                     profile.credentials.rp_regist_key.data(),
-                                     profile.credentials.rp_regist_key.size(), ps5);
+                session::WakeConsole(session_profile.host,
+                                     session_profile.credentials.rp_regist_key.data(),
+                                     session_profile.credentials.rp_regist_key.size(), ps5);
                 std::this_thread::sleep_for(std::chrono::milliseconds(2000));
-                reachable = HostReachable(profile.host, 9295);
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    if (!ConnectCurrentLocked(operation)) {
+                        return;
+                    }
+                }
+                reachable = host_probe_(session_profile.host, 9295);
             }
-        }
-        if (!reachable) {
-            std::lock_guard<std::mutex> lock(mutex_);
-            connecting_.store(false);
-            message_ = "Console is not reachable. Wake it or check the address.";
-            LogWarning("stream: " + profile.host +
-                       " is not reachable after the wake attempts");
-            return;
         }
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            message_ = "Starting session...";
+            if (!ConnectCurrentLocked(operation)) {
+                return;
+            }
+            if (!reachable) {
+                connecting_.store(false);
+                SetMessageLocked(
+                    "Console is not reachable. Wake it or check the address.",
+                    "error");
+                auto_retry_ = true;
+                failure_ = "unreachable";
+                retry_eligible_ = true;
+                retry_hint_.clear();
+                LogWarning("stream: " + session_profile.host +
+                           " is not reachable after the wake attempts");
+                return;
+            }
+            SetMessageLocked("Starting session...", "progress");
         }
         std::string error;
-        const bool ok =
-            streaming_.Start(profile, profile.width, profile.height,
-                            profile.bitrate_kbps, error);
+        const bool ok = start_session_(
+            session_profile, session_profile.width, session_profile.height,
+            session_profile.bitrate_kbps, error);
         std::lock_guard<std::mutex> lock(mutex_);
+        if (!ConnectCurrentLocked(operation)) {
+            return;
+        }
         connecting_.store(false);
         if (!ok) {
-            message_ = error.empty() ? "session start failed" : error;
+            std::string text = error.empty() ? "session start failed" : error;
+            const bool busy = IsConsoleBusyError(text);
+            SetFailureLocked(std::move(text), busy ? "in_use" : "start_failed",
+                             !busy);
             LogError("stream: start failed: " + message_);
         } else {
-            message_ = "Waiting for the first frame";
+            retry_eligible_ = false;
+            auto_retry_ = false;
+            failure_.clear();
+            retry_hint_.clear();
+            SetMessageLocked("Waiting for the first frame", "progress");
             LogInfo("stream: session started, waiting for the first frame");
         }
     });
@@ -240,13 +392,17 @@ Status StreamingService::Connect(const ConsoleSettings& console) {
 void StreamingService::Disconnect() {
     const bool was_active =
         streaming_.state() != session::StreamState::Idle || connecting_.load();
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        CancelConnectLocked();
+    }
     JoinConnect();
     streaming_.Stop();
     std::string summary;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (was_active && session_seconds_ > 0.5 && session_frames_ > 0) {
-            char line[360] = {};
+            char line[768] = {};
             const double avg_fps =
                 static_cast<double>(session_frames_) / session_seconds_;
             const double lost_pct =
@@ -258,15 +414,22 @@ void StreamingService::Disconnect() {
                 line, sizeof(line),
                 "stream: summary %.0fs, %lld frames, %.1f fps avg (min %d, max %d), "
                 "%lld lost (%.2f%%), %lld drops (%lld stale, %lld fresh, dqpeak %d), "
-                "%lld encdrops (peak %d), %lld idr, %d stalls, %.1f Mbps avg",
+                "%lld encdrops (peak %d), %lld idr, %d stalls, %.1f Mbps avg, "
+                "q3sess %lld (%lld fresh, %lld stale, %lld dup, peak %d)",
                 session_seconds_, session_frames_, avg_fps, session_fps_min_,
                 session_fps_max_, session_lost_, lost_pct, session_drops_,
                 session_stale_drops_, session_fresh_drops_, session_dq_peak_,
                 session_encoded_drops_, session_encoded_peak_, session_idr_,
-                session_stalls_.load(), avg_mbps);
+                session_stalls_.load(), avg_mbps, session_q3_events_,
+                session_q3_fresh_, session_q3_stale_, session_q3_duplicate_,
+                session_q3_peak_);
             summary = line;
         }
-        message_ = "Disconnected";
+        SetMessageLocked("Disconnected", "info");
+        retry_eligible_ = false;
+        auto_retry_ = false;
+        failure_.clear();
+        retry_hint_.clear();
         stats_ = {};
     }
     if (!summary.empty()) {
@@ -304,16 +467,22 @@ StreamSnapshot StreamingService::Snapshot() const {
     std::lock_guard<std::mutex> lock(mutex_);
     StreamSnapshot snapshot;
     const session::StreamState state = streaming_.state();
-    snapshot.state = connecting_.load() ? "connecting" : StateName(state);
+    snapshot.state = (!failure_.empty() && state == session::StreamState::Idle)
+                         ? "failed"
+                         : (connecting_.load() ? "connecting" : StateName(state));
     snapshot.connected = state == session::StreamState::Streaming;
     snapshot.streaming = snapshot.connected;
     snapshot.connecting = connecting_.load() ||
                           state == session::StreamState::Connecting;
-    snapshot.pairing = pairing_.state() == session::PairState::Running;
+    snapshot.retry_eligible = retry_eligible_;
+    snapshot.auto_retry = auto_retry_;
+    snapshot.failure = failure_;
+    snapshot.retry_hint = retry_hint_;
+    snapshot.pairing = pairing_->state() == session::PairState::Running;
     snapshot.discovering = discovering_.load();
     snapshot.has_credentials = profile_.credentials.present();
     snapshot.console_name = profile_.name;
-    snapshot.console_address = profile_.host;
+    snapshot.console_address = ActiveHostLocked();
     snapshot.target_id = profile_.target_id;
     snapshot.codec = "hevc";
     switch (profile_.decoder) {
@@ -347,34 +516,69 @@ StreamSnapshot StreamingService::Snapshot() const {
     snapshot.decoder_drops = stats_.buffer_drops;
     snapshot.encoded_drops = stats_.encoded_drops;
     snapshot.idr_requests = stats_.idr_requests;
+    snapshot.queue3_events = static_cast<int>(std::min<long long>(
+        session_q3_events_, 0x7fffffffLL));
+    snapshot.queue3_fresh_drops = static_cast<int>(std::min<long long>(
+        session_q3_fresh_, 0x7fffffffLL));
+    snapshot.queue3_stale_drops = static_cast<int>(std::min<long long>(
+        session_q3_stale_, 0x7fffffffLL));
+    snapshot.queue3_duplicate_drops = static_cast<int>(std::min<long long>(
+        session_q3_duplicate_, 0x7fffffffLL));
+    snapshot.queue_pressure_peak = session_q3_peak_;
+    snapshot.fec_failures = stats_.fec_failures;
+    snapshot.chiaki_idr_recoveries = stats_.chiaki_idr_recoveries;
+    snapshot.recovered_frames = stats_.recovered_frames;
     snapshot.jitter_ms = stats_.arrival_ms;
     if (stats_.frames > 0) {
         snapshot.loss_percent =
             100.0 * static_cast<double>(stats_.lost) / static_cast<double>(stats_.frames);
     }
-    snapshot.message = streaming_.message();
-    if (snapshot.message.empty()) {
-        snapshot.message = message_;
-    }
+    snapshot.message = message_;
+    snapshot.message_seq = message_seq_;
+    snapshot.message_kind = message_kind_;
     snapshot.pairing_message = pairing_message_;
+    snapshot.pairing_seq = pairing_seq_;
+    snapshot.pairing_kind = pairing_kind_;
+    const auto now = std::chrono::steady_clock::now();
+    if (message_seq_ != 0) {
+        snapshot.message_age_ms =
+            std::chrono::duration<double, std::milli>(now - message_at_).count();
+    }
+    if (pairing_seq_ != 0) {
+        snapshot.pairing_age_ms =
+            std::chrono::duration<double, std::milli>(now - pairing_at_).count();
+    }
     return snapshot;
 }
 
 Status StreamingService::Pair(std::uint32_t pin) {
-    if (!profile_.has_console()) {
-        return Status::Error("set the console address first");
-    }
     if (pin < 10000000u || pin > 99999999u) {
         return Status::Error("the PIN must be 8 digits");
     }
     std::lock_guard<std::mutex> lock(mutex_);
-    if (pairing_.state() == session::PairState::Running) {
+    if (!profile_committed_ || !profile_.has_console() ||
+        ActiveHostLocked().empty()) {
+        SetPairingMessageLocked("set the console address first", "error");
+        return Status::Error("set the console address first");
+    }
+    if (pairing_->state() == session::PairState::Running) {
+        SetPairingMessageLocked("pairing is already running", "error");
         return Status::Error("pairing is already running");
     }
-    if (!pairing_.Start(profile_, pin)) {
-        return Status::Error("could not start pairing");
+    session::Profile pairing_profile = profile_;
+    pairing_profile.host = ActiveHostLocked();
+    if (!pairing_->Start(pairing_profile, pin)) {
+        pairing_target_id_.clear();
+        pairing_op_ = 0;
+        const std::string detail = pairing_->message().empty()
+                                       ? "could not start pairing"
+                                       : pairing_->message();
+        SetPairingMessageLocked(detail, "error");
+        return Status::Error(detail);
     }
-    pairing_message_ = "Pairing...";
+    pairing_op_ = ++operation_seq_;
+    pairing_target_id_ = ConsoleIdentityLocked();
+    SetPairingMessageLocked("Pairing...", "progress");
     return Status::Ok();
 }
 
@@ -415,25 +619,58 @@ bool StreamingService::HasCredentials() const {
 }
 
 void StreamingService::Poll() {
-    pairing_.Poll();
-    const session::PairState pair_state = pairing_.state();
+    pairing_->Poll();
+    const session::PairState pair_state = pairing_->state();
     if (pair_state == session::PairState::Success) {
         session::Credentials credentials;
-        if (pairing_.TakeCredentials(credentials)) {
+        if (pairing_->TakeCredentials(credentials)) {
             std::lock_guard<std::mutex> lock(mutex_);
-            profile_.credentials = credentials;
-            pairing_message_ = "Paired successfully";
-            const Status saved = SaveProfile();
-            if (!saved.ok()) {
-                pairing_message_ += ": " + saved.message();
+            const bool current = pairing_op_ != 0;
+            if (current) {
+                const Status committed =
+                    CommitPairingResultLocked(credentials, pairing_target_id_);
+                SetPairingMessageLocked(
+                    committed.ok() ? "Paired successfully" : committed.message(),
+                    committed.ok() ? "success" : "error");
             }
+            pairing_target_id_.clear();
+            pairing_op_ = 0;
         }
     } else if (pair_state == session::PairState::Failed) {
         std::lock_guard<std::mutex> lock(mutex_);
-        pairing_message_ = pairing_.message();
+        // A failure from a pairing worker that belonged to a console we have
+        // already moved away from is not a failure of the current selection.
+        if (pairing_op_ != 0 && !pairing_target_id_.empty()) {
+            const std::string detail = pairing_->message().empty()
+                                           ? "Pairing failed"
+                                           : pairing_->message();
+            SetPairingMessageLocked(detail, "error");
+        }
+        pairing_target_id_.clear();
+        pairing_op_ = 0;
     } else if (pair_state == session::PairState::Running) {
         std::lock_guard<std::mutex> lock(mutex_);
-        pairing_message_ = "Pairing...";
+        if (pairing_op_ != 0) {
+            SetPairingMessageLocked("Pairing...", "progress");
+        }
+    }
+
+    // Surface errors raised inside the session worker. Poll is the single
+    // writer to the UI message, so an old session cannot race a newer connect.
+    if (streaming_.state() == session::StreamState::Failed) {
+        const std::string session_message = streaming_.message();
+        if (!session_message.empty()) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (connect_op_ != 0 && session_message != last_session_failure_) {
+                last_session_failure_ = session_message;
+                const bool busy = IsConsoleBusyError(session_message);
+                SetFailureLocked(session_message,
+                                 busy ? "in_use" : "session_ended", !busy);
+                if (busy) {
+                    LogWarning("stream: console busy during session start");
+                }
+            }
+        }
     }
 
     const auto now = std::chrono::steady_clock::now();
@@ -454,6 +691,11 @@ void StreamingService::Poll() {
             session_encoded_peak_ = std::max(session_encoded_peak_, stats.encoded_peak);
             session_stale_drops_ += stats.stale_unique_drops;
             session_fresh_drops_ += stats.fresh_unique_drops;
+            session_q3_events_ += stats.queue3_events;
+            session_q3_fresh_ += stats.queue3_fresh_drops;
+            session_q3_stale_ += stats.queue3_stale_drops;
+            session_q3_duplicate_ += stats.queue3_duplicate_drops;
+            session_q3_peak_ = std::max(session_q3_peak_, stats.queue_pressure_peak);
             session_dq_peak_ = std::max(session_dq_peak_, stats.decoded_queue_peak);
             session_kbps_sum_ += stats.kbps;
             if (stats.frames > 0) {
@@ -466,8 +708,13 @@ void StreamingService::Poll() {
                 }
                 ++session_fps_samples_;
             }
-            if (message_ == "Waiting for the first frame" && stats.frames > 0) {
-                message_ = "Streaming";
+            if (message_ == "Waiting for the first frame" && stats.frames > 0 &&
+                connect_op_ != 0) {
+                char streaming_line[64] = {};
+                std::snprintf(streaming_line, sizeof(streaming_line),
+                              "Streaming %dx%d@%d", profile_.width,
+                              profile_.height, profile_.fps);
+                SetMessageLocked(streaming_line, "success");
             }
         }
         // One line per second at Debug: source cadence, decoder time and every
@@ -480,20 +727,26 @@ void StreamingService::Poll() {
                 stats.frames > 0
                     ? 100.0 * static_cast<double>(stats.lost) / stats.frames
                     : 0.0;
-            char line[560] = {};
+            char line[720] = {};
             std::snprintf(
                 line, sizeof(line),
                 "stream: %.1f fps, lost %d (%.2f%%), decode %.1f/%.1f ms, queue %d, "
-                "buffer %d, drops %d stale %d fresh %d maxage %.1f, dqpeak %d, "
-                "encq %d encdrops %d idr %d, encwait %.1f/%.1f ms, arrival %.1f ms, "
-                "outliers %d, %.0f kbps",
+                "buffer %d, drops %d stale %d fresh %d dupint %d maxage %.1f, dqpeak %d, "
+                "encq %d encdrops %d idr %d fec %d chiakiidr %d recovered %d, "
+                "encwait %.1f/%.1f ms, arrival %.1f ms, outliers %d, %.0f kbps, "
+                "q3int %d/%d/%d/%d/%d pk %d",
                 fps, stats.lost, lost_pct, stats.decode_ms_avg, stats.decode_ms_max,
                 stats.queue, stats.buffer, stats.buffer_drops,
                 stats.stale_unique_drops, stats.fresh_unique_drops,
-                stats.max_dropped_age_ms, stats.decoded_queue_peak,
+                stats.duplicate_drops, stats.max_dropped_age_ms,
+                stats.decoded_queue_peak,
                 stats.encoded_queue, stats.encoded_drops, stats.idr_requests,
-                stats.encoded_wait_ms, stats.encoded_wait_max_ms, stats.arrival_ms,
-                stats.arrival_outliers, stats.kbps);
+                stats.fec_failures, stats.chiaki_idr_recoveries,
+                stats.recovered_frames, stats.encoded_wait_ms,
+                stats.encoded_wait_max_ms, stats.arrival_ms, stats.arrival_outliers,
+                stats.kbps, stats.queue3_events, stats.queue3_trims,
+                stats.queue3_fresh_drops, stats.queue3_stale_drops,
+                stats.queue3_duplicate_drops, stats.queue_pressure_peak);
             LogDebug(line);
         }
         if (stats.lost > 0 || stats.encoded_drops > 0) {
@@ -596,29 +849,202 @@ Status StreamingService::SetConsole(const ConsoleCandidate& candidate) {
         return Status::Error("console address is empty");
     }
     std::lock_guard<std::mutex> lock(mutex_);
-    profile_.host = candidate.address;
-    if (!candidate.name.empty()) {
-        profile_.name = candidate.name;
+    if (SessionBlocksConsoleChangeLocked()) {
+        return Status::Error("disconnect before selecting another console");
     }
-    if (!candidate.target_id.empty()) {
-        profile_.target_id = candidate.target_id;
+
+    const bool identity_changed = !SameConsoleIdentity(profile_, candidate);
+    const std::string previous_active_host = ActiveHostLocked();
+
+    session::Profile next = profile_;
+    next.host = candidate.address;
+    if (identity_changed) {
+        // Never carry target-bound credentials or stale display metadata to a
+        // different console. An empty discovered target is a deliberate clear.
+        next.target_id = candidate.target_id;
+        next.name = candidate.name;
+        next.device_type = candidate.device_type;
+        next.credentials = {};
+    } else {
+        if (!candidate.target_id.empty()) next.target_id = candidate.target_id;
+        if (!candidate.name.empty()) next.name = candidate.name;
+        if (!candidate.device_type.empty()) next.device_type = candidate.device_type;
     }
-    if (!candidate.device_type.empty()) {
-        profile_.device_type = candidate.device_type;
+    // Discovery selection is an explicit choice of the discovered endpoint.
+    // A manual host override is not carried across that action.
+    next.manual_host.clear();
+    next.use_manual_host = false;
+
+    const Status committed = CommitProfileLocked(std::move(next));
+    if (!committed.ok()) {
+        return committed;
     }
-    return SaveProfile();
+
+    if (identity_changed) {
+        // A pairing worker for the previous console must not publish into the
+        // newly selected profile. Poll() also verifies pairing_target_id_.
+        pairing_->Cancel();
+        pairing_target_id_.clear();
+        pairing_op_ = 0;
+        SetPairingMessageLocked("", "info");
+    } else if (previous_active_host != ActiveHostLocked() &&
+               pairing_->state() == session::PairState::Running) {
+        // The registration was started against the old endpoint. Cancel it
+        // rather than committing credentials for a stale address.
+        pairing_->Cancel();
+        pairing_target_id_.clear();
+        pairing_op_ = 0;
+        SetPairingMessageLocked("", "info");
+    }
+    CancelConnectLocked();
+    SetMessageLocked("", "info");
+    return committed;
+}
+
+Status StreamingService::SetManualHost(std::string host) {
+    if (host.empty()) {
+        return Status::Error("console address is empty");
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!profile_committed_ || !profile_.has_console()) {
+        return Status::Error("set the console address first");
+    }
+    if (SessionBlocksConsoleChangeLocked()) {
+        return Status::Error("disconnect before changing the console address");
+    }
+
+    const std::string previous_host = ActiveHostLocked();
+    session::Profile next = profile_;
+    next.manual_host = std::move(host);
+    next.use_manual_host = true;
+    const Status committed = CommitProfileLocked(std::move(next));
+    if (!committed.ok()) {
+        return committed;
+    }
+    if (previous_host != ActiveHostLocked() &&
+        pairing_->state() == session::PairState::Running) {
+        pairing_->Cancel();
+        pairing_target_id_.clear();
+        pairing_op_ = 0;
+        SetPairingMessageLocked("", "info");
+    }
+    CancelConnectLocked();
+    SetMessageLocked("", "info");
+    return committed;
+}
+
+Status StreamingService::ClearManualHost() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!profile_committed_ || !profile_.has_console()) {
+        return Status::Error("set the console address first");
+    }
+    if (SessionBlocksConsoleChangeLocked()) {
+        return Status::Error("disconnect before changing the console address");
+    }
+
+    const std::string previous_host = ActiveHostLocked();
+    session::Profile next = profile_;
+    next.manual_host.clear();
+    next.use_manual_host = false;
+    const Status committed = CommitProfileLocked(std::move(next));
+    if (!committed.ok()) {
+        return committed;
+    }
+    if (previous_host != ActiveHostLocked() &&
+        pairing_->state() == session::PairState::Running) {
+        pairing_->Cancel();
+        pairing_target_id_.clear();
+        pairing_op_ = 0;
+        SetPairingMessageLocked("", "info");
+    }
+    CancelConnectLocked();
+    SetMessageLocked("", "info");
+    return committed;
 }
 
 Status StreamingService::SaveProfile() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return CommitProfileLocked(profile_);
+}
+
+std::string StreamingService::ActiveHostLocked() const {
+    return profile_.use_manual_host && !profile_.manual_host.empty()
+               ? profile_.manual_host
+               : profile_.host;
+}
+
+bool StreamingService::SessionBlocksConsoleChange(session::StreamState state,
+                                                  bool connecting) {
+    return state == session::StreamState::Connecting ||
+           state == session::StreamState::Streaming || connecting;
+}
+
+bool StreamingService::SessionBlocksConsoleChangeLocked() const {
+    return SessionBlocksConsoleChange(streaming_.state(), connecting_.load());
+}
+
+std::string StreamingService::ActiveHost() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return ActiveHostLocked();
+}
+
+ConsoleSettings StreamingService::ConsoleMirror() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    ConsoleSettings mirror;
+    mirror.name = profile_.name;
+    mirror.address = ActiveHostLocked();
+    mirror.address_override = profile_.use_manual_host;
+    return mirror;
+}
+
+Status StreamingService::CommitProfileLocked(session::Profile next) {
     std::error_code ec;
     if (next_path_.has_parent_path()) {
         std::filesystem::create_directories(next_path_.parent_path(), ec);
+        if (ec) {
+            return Status::Error("cannot create session directory: " + ec.message());
+        }
     }
     std::string detail;
-    if (!session::Save(profile_, next_path_.string(), detail)) {
+    if (!session::Save(next, next_path_.string(), detail)) {
         return Status::Error("cannot save session: " + detail);
     }
+    // The candidate becomes authoritative only after the complete file has
+    // replaced the previous profile.
+    profile_ = std::move(next);
+    profile_committed_ = true;
     return Status::Ok();
+}
+
+Status StreamingService::CommitPairingResultLocked(
+    const session::Credentials& credentials, const std::string& pairing_target_id) {
+    if (!profile_committed_ || !profile_.has_console()) {
+        return Status::Error("select a console first");
+    }
+    if (pairing_target_id.empty() ||
+        ConsoleIdentityLocked() != pairing_target_id) {
+        return Status::Error("console changed; pair again");
+    }
+    session::Profile next = profile_;
+    next.credentials = credentials;
+    return CommitProfileLocked(std::move(next));
+}
+
+Status StreamingService::CommitPsnLocked(std::string account_id,
+                                         std::string numeric_id) {
+    session::Profile next = profile_;
+    next.psn_account_id = std::move(account_id);
+    next.psn_numeric_id = std::move(numeric_id);
+    return CommitProfileLocked(std::move(next));
+}
+
+bool StreamingService::CanConnectLocked() const {
+    return profile_committed_ && profile_.has_console() &&
+           !ActiveHostLocked().empty() && !profile_.needs_pairing();
+}
+
+std::string StreamingService::ConsoleIdentityLocked() const {
+    return ConsoleIdentity(profile_);
 }
 
 Status StreamingService::OpenPsnLogin(std::string& detail) {
@@ -630,14 +1056,14 @@ Status StreamingService::OpenPsnLogin(std::string& detail) {
 
 Status StreamingService::CompletePsnLogin(const std::string& redirect, std::string& detail) {
     session::PsnAccount account;
-    if (!session::PsnCompleteLogin(redirect, account, detail)) {
+    if (!psn_complete_(redirect, account, detail)) {
         return Status::Error(detail);
     }
     std::lock_guard<std::mutex> lock(mutex_);
-    profile_.psn_account_id = account.account_id;
-    profile_.psn_numeric_id = account.numeric_id;
-    const Status saved = SaveProfile();
+    const Status saved =
+        CommitPsnLocked(account.account_id, account.numeric_id);
     if (!saved.ok()) {
+        detail = saved.message();
         return saved;
     }
     return Status::Ok();
@@ -651,16 +1077,18 @@ void StreamingService::SetMotionEnabled(bool enabled) {
     streaming_.SetMotionEnabled(enabled);
 }
 
-bool StreamingService::TakeFrame(media::DecodedFrame& out, int buffer, bool paced) {
-    return streaming_.TakeFrame(out, buffer, paced);
+bool StreamingService::TakeFrame(media::DecodedFrame& out, int buffer, bool paced,
+                                 session::QueuePressureSample* pressure) {
+    return streaming_.TakeFrame(out, buffer, paced, pressure);
 }
 
 bool StreamingService::TakeNewestFrame(media::DecodedFrame& out) {
     return streaming_.TakeNewestFrame(out);
 }
 
-bool StreamingService::TakeFrameOrdered(media::DecodedFrame& out, int max_queue) {
-    return streaming_.TakeFrameOrdered(out, max_queue);
+bool StreamingService::TakeFrameOrdered(media::DecodedFrame& out, int max_queue,
+                                        session::QueuePressureSample* pressure) {
+    return streaming_.TakeFrameOrdered(out, max_queue, pressure);
 }
 
 bool StreamingService::WaitForFrame(int timeout_ms) {
@@ -690,6 +1118,17 @@ bool StreamingService::TakeHaptics(std::uint16_t& left, std::uint16_t& right) {
 bool StreamingService::Connected() const {
     return streaming_.state() == session::StreamState::Streaming;
 }
+
+bool StreamingService::profile_committed() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return profile_committed_;
+}
+
+bool StreamingService::ConnectReady() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return CanConnectLocked();
+}
+
 session::Profile StreamingService::Profile() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return profile_;

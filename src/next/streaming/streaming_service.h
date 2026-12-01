@@ -5,6 +5,7 @@
 #include "media/decoder.h"
 #include "session/pairing.h"
 #include "session/profile.h"
+#include "session/psn_auth.h"
 #include "session/streaming.h"
 
 namespace brp::audio {
@@ -14,6 +15,8 @@ class Engine;
 #include <atomic>
 #include <chrono>
 #include <filesystem>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -33,7 +36,10 @@ public:
     StreamingService& operator=(const StreamingService&) = delete;
 
     Status Load();
-    bool profile_loaded() const { return loaded_; }
+    // True only when the active profile is backed by a successful load or a
+    // successful transactional save. Pairing is checked separately.
+    bool profile_committed() const;
+    bool ConnectReady() const;
 
     void SetStreamSettings(const StreamingSettings& settings);
     Status Connect(const ConsoleSettings& console) override;
@@ -49,6 +55,14 @@ public:
     void Poll() override;
 
     Status SetConsole(const ConsoleCandidate& candidate);
+    // Explicit manual host override. This changes only the connection host;
+    // the selected console identity and credentials stay authoritative.
+    Status SetManualHost(std::string host);
+    Status ClearManualHost();
+    std::string ActiveHost() const;
+    // Read-only mirror for UI settings. It is derived from the committed
+    // profile and never feeds back into console selection.
+    ConsoleSettings ConsoleMirror() const;
     Status SaveProfile();
     Status OpenPsnLogin(std::string& detail);
     Status CompletePsnLogin(const std::string& redirect, std::string& detail);
@@ -63,13 +77,22 @@ public:
         streaming_.SetExternalDevice(device, context);
     }
     void SetBufferFloor(int floor) { streaming_.SetBufferFloor(floor); }
+    media::CpuFramePoolStats CpuPoolStats() const { return streaming_.CpuPoolStats(); }
     std::uint64_t UniqueDrops() const { return streaming_.UniqueDrops(); }
+    std::uint64_t UniqueReceived() const { return streaming_.UniqueReceived(); }
+    std::uint64_t UniqueSubmitted() const { return streaming_.UniqueSubmitted(); }
+    double UniqueIntervalMs() const { return streaming_.UniqueIntervalMs(); }
+    int DuplicateDrops() const { return streaming_.DuplicateDrops(); }
     void SetCpuPixels(bool cpu) { streaming_.SetCpuPixels(cpu); }
     bool SharedDecodeDevice() const { return streaming_.shared_device(); }
     void SetMotionEnabled(bool enabled);
-    bool TakeFrame(media::DecodedFrame& out, int buffer, bool paced);
+    bool TakeFrame(media::DecodedFrame& out, int buffer, bool paced,
+                   session::QueuePressureSample* pressure = nullptr);
     bool TakeNewestFrame(media::DecodedFrame& out);
-    bool TakeFrameOrdered(media::DecodedFrame& out, int max_queue);
+    bool TakeFrameOrdered(media::DecodedFrame& out, int max_queue,
+                          session::QueuePressureSample* pressure = nullptr);
+    void DiscardQueuedFrames() { streaming_.DiscardQueuedFrames(); }
+    std::uint64_t UniqueDiscarded() const { return streaming_.UniqueDiscarded(); }
     bool WaitForFrame(int timeout_ms);
     int QueueDepth();
     int BufferTarget() const;
@@ -83,22 +106,68 @@ public:
     double InputResponseAvgMs() const { return streaming_.input_response_avg_ms(); }
 
 private:
+    friend struct StreamingServiceTestPeer;
+
     void JoinConnect();
     void JoinDiscovery();
     void UpdateStats();
+
+    // All profile writes go through this transaction. The caller must hold
+    // mutex_. The active profile is replaced only after persistence succeeds.
+    Status CommitProfileLocked(session::Profile next);
+    Status CommitPairingResultLocked(const session::Credentials& credentials,
+                                     const std::string& pairing_target_id);
+    Status CommitPsnLocked(std::string account_id, std::string numeric_id);
+    bool CanConnectLocked() const;
+    std::string ConsoleIdentityLocked() const;
+    std::string ActiveHostLocked() const;
+    static bool SessionBlocksConsoleChange(session::StreamState state,
+                                           bool connecting);
+    bool SessionBlocksConsoleChangeLocked() const;
+    // All user-facing progress/result writes go through these helpers while
+    // mutex_ is held. The sequence is the ordering key the shell uses; the
+    // connect generation is checked before an asynchronous worker may publish
+    // its result, so an old attempt can never overwrite a newer operation.
+    void SetMessageLocked(std::string text, const char* kind);
+    void SetFailureLocked(std::string text, std::string failure, bool auto_retry);
+    void SetPairingMessageLocked(std::string text, const char* kind);
+    bool ConnectCurrentLocked(std::uint64_t operation) const;
+    std::uint64_t BeginConnectLocked();
+    void CancelConnectLocked();
 
     mutable std::mutex mutex_;
     session::Profile profile_;
     session::Streaming streaming_;
     StreamingSettings stream_options_{};
-    session::Pairing pairing_;
+    std::unique_ptr<session::IPairing> pairing_;
+    // Seams used by deterministic tests; production installs the real
+    // chiaki/network implementations in the constructor.
+    std::function<bool(const std::string&, int)> host_probe_;
+    std::function<bool(const session::Profile&, int, int, int, std::string&)>
+        start_session_;
+    std::function<bool(const std::string&, session::PsnAccount&, std::string&)>
+        psn_complete_;
     std::thread connect_thread_;
     std::thread discovery_thread_;
     std::atomic<bool> connecting_{false};
     std::atomic<bool> discovering_{false};
     std::vector<ConsoleCandidate> discovered_;
+    std::uint64_t operation_seq_ = 0;
+    std::uint64_t connect_op_ = 0;
+    std::uint64_t message_seq_ = 0;
     std::string message_;
+    std::string message_kind_ = "progress";
+    std::chrono::steady_clock::time_point message_at_{};
+    std::uint64_t pairing_op_ = 0;
+    std::uint64_t pairing_seq_ = 0;
     std::string pairing_message_;
+    std::string pairing_kind_ = "progress";
+    std::chrono::steady_clock::time_point pairing_at_{};
+    bool retry_eligible_ = false;
+    bool auto_retry_ = false;
+    std::string failure_;
+    std::string last_session_failure_;
+    std::string retry_hint_;
     session::Streaming::StreamStats stats_{};
     std::chrono::steady_clock::time_point last_stats_{};
     // Session totals: the disconnect summary is the quickest way to see what a
@@ -112,6 +181,11 @@ private:
     int session_encoded_peak_ = 0;
     long long session_stale_drops_ = 0;
     long long session_fresh_drops_ = 0;
+    long long session_q3_events_ = 0;
+    long long session_q3_fresh_ = 0;
+    long long session_q3_stale_ = 0;
+    long long session_q3_duplicate_ = 0;
+    int session_q3_peak_ = 0;
     int session_dq_peak_ = 0;
     double session_kbps_sum_ = 0.0;
     int session_fps_min_ = 0;
@@ -125,7 +199,10 @@ private:
     std::chrono::steady_clock::time_point last_warn_{};
     std::filesystem::path next_path_;
     std::filesystem::path legacy_path_;
-    bool loaded_ = false;
+    // The profile identity that was current when Pair() started. A delayed
+    // result for a different identity must never be committed.
+    std::string pairing_target_id_;
+    bool profile_committed_ = false;
 };
 
 }  // namespace brp::next

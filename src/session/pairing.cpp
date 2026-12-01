@@ -179,6 +179,7 @@ void Pairing::Cancel() {
         chiaki_regist_fini(&impl_->regist);
         impl_->initialised = false;
         impl_->finished_handled = true;
+        credentials_ready_.store(false);
         state_.store(PairState::Failed);
         std::lock_guard<std::mutex> lock(mutex_);
         message_ = "Registration cancelled";

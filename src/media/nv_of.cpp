@@ -176,7 +176,16 @@ bool NvOf::Start(ID3D12Device* device, ID3D12CommandQueue* queue, int width, int
         detail = "NvOF command objects failed";
         return false;
     }
-    list_->Close();
+    const HRESULT initial_close = list_->Close();
+    if (FAILED(initial_close)) {
+        char text[96] = {};
+        std::snprintf(text, sizeof(text),
+                      "NvOF initial command-list Close failed 0x%08lX",
+                      static_cast<unsigned long>(initial_close));
+        std::fprintf(stderr, "[nvof] %s\n", text);
+        detail = text;
+        return false;
+    }
     fence_event_ = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
     of_event_ = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!fence_event_ || !of_event_) {
@@ -359,8 +368,17 @@ bool NvOf::Execute(ID3D12Resource* current, ID3D12Resource* previous,
         }
     }
 
-    if (FAILED(allocator_->Reset()) || FAILED(list_->Reset(allocator_.Get(), nullptr))) {
-        detail = "NvOF compute reset failed";
+    const HRESULT allocator_reset = allocator_->Reset();
+    const HRESULT list_reset =
+        FAILED(allocator_reset) ? E_FAIL : list_->Reset(allocator_.Get(), nullptr);
+    if (FAILED(allocator_reset) || FAILED(list_reset)) {
+        char text[120] = {};
+        std::snprintf(text, sizeof(text),
+                      "NvOF compute reset failed (alloc 0x%08lX, list 0x%08lX)",
+                      static_cast<unsigned long>(allocator_reset),
+                      static_cast<unsigned long>(list_reset));
+        std::fprintf(stderr, "[nvof] %s\n", text);
+        detail = text;
         return false;
     }
     D3D12_RESOURCE_BARRIER barriers[2]{};
@@ -420,8 +438,14 @@ bool NvOf::Execute(ID3D12Resource* current, ID3D12Resource* previous,
 }
 
 bool NvOf::SubmitCompute(std::string& detail) {
-    if (FAILED(list_->Close())) {
-        detail = "NvOF compute close failed";
+    const HRESULT close = list_->Close();
+    if (FAILED(close)) {
+        char text[96] = {};
+        std::snprintf(text, sizeof(text),
+                      "NvOF compute Close failed 0x%08lX",
+                      static_cast<unsigned long>(close));
+        std::fprintf(stderr, "[nvof] %s\n", text);
+        detail = text;
         return false;
     }
     ID3D12CommandList* lists[] = {list_.Get()};
