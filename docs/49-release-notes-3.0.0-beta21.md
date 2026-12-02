@@ -67,6 +67,12 @@ claim of support.
   output is claimed as validated on RTX 30 or RTX 20.
 - `system_info_probe` on the reference RTX 4090 reports
   `proxy_valid=1`, `proxy_supported=0`, `dlss_fg_multi=0`, `nr_valid=1`.
+- The signed setup was built with the recovered RSA-3072 release key. Its
+  detached signature and setup hash passed `update_verify_probe`; the embedded
+  manifest signature passed, all 44 payload files matched their hashes, and a
+  fresh isolated install reported version `3.0.0-beta21`.
+- The Beta20 and Beta21 release-key headers/installer public keys are
+  byte-identical in Git, so the existing update trust chain is unchanged.
 
 ## Enabling the optional runtimes
 

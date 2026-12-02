@@ -150,9 +150,8 @@ setup currently reports `NotSigned`. It is validly signed by the Veyla release
 RSA key and verified by `update_verify_probe`, but the Windows Authenticode
 condition remains open until a legitimate certificate is supplied.
 
-The Beta21 build environment also did not contain the offline
-`veyla-release-key.b64` private key. The public half is still in the tree, so
-the correct recovery is to restore the matching private key and rebuild the
-setup. Do not generate a replacement key and publish a setup signed by it:
-beta20 installations would reject that package, and the update chain would be
-broken.
+The Beta21 release used the recovered offline release RSA key. Its public
+modulus/exponent were verified against both `src/next/update/release_key.h` and
+`installer/src/release_key.rs` before signing. The private key remains outside
+the repository in the secure release location and is never included in the
+payload, source archive, logs or release assets.
