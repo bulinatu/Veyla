@@ -130,10 +130,25 @@ bool NvDlssFg::Start(ID3D11Device* device, const std::wstring& feature_dir, int 
     multiplier_ = official_only ? 2 : requested_multiplier_;
     const std::filesystem::path dir(feature_dir);
     const std::wstring core_dir = NgxCoreDirectory();
+    // The 0.4.x proxy packages ship their own 310.9.16 runtime. Asking NGX for
+    // the driver-store nvngx_dlssg.dll bypasses that redirect (the proxy sees a
+    // concrete generation-A path and forwards it), which is exactly the
+    // 0xBAD/generation-A failure. When the proxy is active, point NGX at the
+    // proxy's bundled runtime instead.
+    std::filesystem::path proxy_runtime;
+    DlssgProxyLayout proxy_layout;
+    if (ResolveDlssgProxyLayout(dir.wstring(), &proxy_layout)) {
+        proxy_runtime = std::filesystem::path(proxy_layout.root) /
+                        L"dlssg_sm86" / L"runtime" / L"nvngx_dlssg.dll";
+    }
     std::filesystem::path feature = dir / L"nvngx_dlssg.dll";
     std::wstring feature_root = dir.wstring();
     std::error_code ec;
-    if (!core_dir.empty()) {
+    if (DlssgProxyLoaded() && !proxy_runtime.empty() &&
+        std::filesystem::exists(proxy_runtime, ec)) {
+        feature = proxy_runtime;
+        feature_root = proxy_runtime.parent_path().wstring();
+    } else if (!core_dir.empty()) {
         const std::filesystem::path driver_feature =
             std::filesystem::path(core_dir) / L"nvngx_dlssg.dll";
         if (std::filesystem::exists(driver_feature, ec)) {
@@ -146,11 +161,29 @@ bool NvDlssFg::Start(ID3D11Device* device, const std::wstring& feature_dir, int 
         return false;
     }
     feature_dir_ = feature_root;
+    // Make the proxy's bundled runtime resident before NGX asks for its
+    // feature. The NGX core otherwise opens the driver-store generation-A
+    // nvngx_dlssg.dll by absolute path, bypassing the proxy redirect.
+    if (DlssgProxyLoaded() && feature == proxy_runtime) {
+        HMODULE primed = ::LoadLibraryExW(
+            feature.c_str(), nullptr,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS |
+                LOAD_LIBRARY_SEARCH_USER_DIRS);
+        if (!primed) {
+            detail = "cannot load the proxy bundled runtime (error " +
+                     std::to_string(::GetLastError()) + ")";
+            return false;
+        }
+    }
     if (!EnsureDevice(detail)) {
         return false;
     }
     ::SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_USER_DIRS);
     ::AddDllDirectory(dir.c_str());
+    if (!feature_root.empty() &&
+        _wcsicmp(feature_root.c_str(), dir.c_str()) != 0) {
+        ::AddDllDirectory(feature_root.c_str());
+    }
     if (!core_dir.empty()) {
         ::AddDllDirectory(core_dir.c_str());
     }

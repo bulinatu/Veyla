@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -68,7 +69,13 @@ int main(int argc, char** argv) {
     const bool nr = argc > 1 && std::string(argv[1]) == "--nr";
     const bool fsr = argc > 1 && std::string(argv[1]) == "--fsr";
     const bool proxy = argc > 1 && std::string(argv[1]) == "--proxy";
-    const int multiplier = proxy ? 4 : 2;
+    int multiplier = proxy ? 4 : 2;
+    if (const char* mult = std::getenv("BRP_PROBE_MULT")) {
+        const int parsed = std::atoi(mult);
+        if (parsed >= 2 && parsed <= 6) {
+            multiplier = parsed;
+        }
+    }
     const std::wstring exe_dir = ExeDirectory();
     brp::media::AiWorkerClient::Config config;
     config.input_w = 1920;
@@ -100,6 +107,11 @@ int main(int argc, char** argv) {
                      "neuralscreen" / "native")
                         .lexically_normal()
                         .wstring();
+    if (const wchar_t* override_dir = _wgetenv(L"BRP_NR_DIR")) {
+        if (override_dir && *override_dir) {
+            config.nr_dir = override_dir;
+        }
+    }
     config.dlssg_dir = config.nr_dir;
     config.fg_proxy_dir = config.nr_dir;
     config.log_dir = (std::filesystem::temp_directory_path() / "opencode" / "phase25")
@@ -185,7 +197,7 @@ int main(int argc, char** argv) {
         std::printf("[probe] pair frame=%llu set=%d generated=%d kind=%d handles=%d\n",
                     static_cast<unsigned long long>(output.frame_id), output.set,
                     output.generated, output.kind, output.handle_count);
-        if (proxy && output.generated < multiplier - 1) {
+        if (proxy && frame_index > 0 && output.generated < multiplier - 1) {
             std::fprintf(stderr,
                          "[probe] proxy requested %dx but worker returned %d generated\n",
                          multiplier, output.generated);

@@ -1,14 +1,19 @@
-# Known limitations - 3.0.0-beta21
+# Known limitations - 3.0.0-beta22
 
-## Pre-release (3.0.0-beta21)
+## Pre-release (3.0.0-beta22)
 
-- **The SM75/SM86 proxy is only usable on RTX 20/30.** The recovered package
-  does not contain Ada/SM89 kernels. On this RTX 4090 test machine the proxy
-  backend refused `CreateFeature` with `0xBAD0000B`; Beta21 therefore excludes
-  RTX 40 by default and keeps the official 2x runtime. The RTX 30 proxy path
-  is implemented and gated, but no RTX 30 hardware was available for an actual
-  3x-6x output validation in this environment. Do not infer 4x/6x from the
-  selector alone.
+- **RTX 40 needs the modern 0.4.x proxy layout.** The older winmm-only
+  SM75/SM86 package has no Ada/SM89 kernels and its backend refused
+  `CreateFeature` with `0xBAD0000B` on this RTX 4090. The 0.4.2 package that
+  ships `version.dll` and the newer PTX route armed on the same GPU: the
+  synthetic worker probe returned 2/3/4/5 generated frames for 3x-6x, and a
+  real PS5 stream ran 4x with `requested=4 effective=4 generated=3`. RTX 40 is
+  enabled only when that modern layout validates. RTX 20/30 execution remains
+  hardware-blocked here because no such GPU is present.
+- **The proxy's INI caps the multiplier.** 0.4.2 defaults to
+  `MaxGeneratedFrames=3` (4x). Set it to `5` (or use the supplied configurator)
+  before requesting 6x; the Worker reports the negotiated maximum and falls
+  back truthfully when the runtime refuses the request.
 - **The worker is the authority.** The UI reports requested, effective,
   maximum and generated counts from `veyla-ai-worker.exe`. A mapped proxy that
   did not load `sm86_backend.dll` is reported as not ready and the Worker is
@@ -16,26 +21,23 @@
 - **NeuralScreen remains user-supplied.** Its PolyForm Strict license does not
   permit redistribution. The package contains no NR worker/DLL or proxy files;
   `runtime-import` / `scripts/install-ai-runtime.ps1` provide the guided import.
-  NR was active in a four-frame synthetic Worker probe, not in a real stream.
-- **No real PS5 streaming validation was performed for Beta21.** The published
-  package is ready for controlled hardware validation, not a claim of a
-  completed live-session test.
-- **Authenticode signing remains pending.** No trusted code-signing certificate
-  was available; the setup is RSA-signed for the Veyla updater but not
-  Authenticode-trusted.
-- **AGPL source publication remains required** with the binaries. The source
-  archive is built and hashed before publication.
-
-
+  NR was active in a synthetic NR→SR chain probe and the Worker probe, not in a
+  real stream.
+- **Real PS5 validation is partial.** Beta22 was exercised against a live PS5
+  at 1920x1080 → 2560x1440 with DLSS SR + DLSS-G 4x through the 0.4.2 proxy:
+  the Worker reported `requested=4 effective=4 max=6 generated=3`, the engine
+  displayed around 120 fps from a ~30 fps source, and captured pairs contained
+  three generated frames per real frame. Long soak, HDR, 4K and RTX 20/30
+  hardware were not available.
 - **Neural Rendering runtime is not bundled.** NeuralScreen's worker and
   `nvngx_dlssnr.dll` are licensed under PolyForm Strict 1.0.0 (noncommercial,
   no redistribution without permission) and the NR DLL is a signature-mismatched
   310.8 build. The app keeps the capability when a user installs a runtime and
   points `BRP_NR_DIR` at it; otherwise the UI reports NR as unavailable. DLSS-G
   2x still uses the signed NVIDIA driver runtime.
-- **DLSS-G above 2x needs the optional SM86 proxy.** It is user-supplied for
-  the same reason; the package does not include it, so the multiplier stays at
-  the driver-supported 2x.
+- **DLSS-G above 2x needs the optional proxy.** It is user-supplied for the
+  same reason; the package does not include it, so the multiplier stays at the
+  driver-supported 2x until a validated runtime is imported.
 - **FSR SR worker is probe-validated, not AMD-end-to-end validated.** No AMD
   hardware was available. FSR-G remains in-process.
 - **Optical Flow is blocked on driver 32.0.16.2124** by an NVIDIA runtime
@@ -49,11 +51,11 @@
 - **AGPL source publication remains pending.** The local source archive and
   `.sha256` sidecar are prepared and verified, but public distribution must
   publish them (or a compliant written offer) with the binaries.
-- **Active-stream update protection is validated.** On a live PS5 session the
-  update card and download remained available, Install was rejected with
-  "Disconnect before installing the update", no setup process started, and the
-  stream continued. After disconnect, the isolated staging install accepted the
-  update and restarted at beta21.
+- **Active-stream update protection was validated in Beta21.** On a live PS5
+  session the update card and download remained available, Install was rejected
+  with "Disconnect before installing the update", no setup process started, and
+  the stream continued. After disconnect, the isolated staging install accepted
+  the update and restarted at beta21. It was not re-run for Beta22.
 - **Protected custom installation paths** require a writable destination or a
   manual administrator launch; automatic UAC relaunch is not implemented.
 - **Standalone ZIP is optional.** It is a portable payload copy, not the
@@ -72,11 +74,12 @@ flat-depth path.
 
 ## Frame generation rates
 
-- DLSS-G 2x is the clean cadence.
-- 3x-6x require the user-supplied SM86 proxy; at 60 fps input the worker lands
-  near 150-165 generated fps, between display refreshes.
-- 4x from a 30 fps source asks for 120 but measured ~94 fps with late generated
-  frames in this environment. It is not offered as the smooth path.
+- DLSS-G 2x is the clean cadence and the fallback when no proxy is present.
+- 3x-6x require the user-supplied 0.4.x proxy. On the RTX 4090, 4x from a
+  ~30 fps PS5 source produced around 120 output fps with three generated
+  frames per pair; 6x was validated in the synthetic probe with
+  `MaxGeneratedFrames=5`. A 60 fps source at 6x is still limited by worker and
+  display headroom, not by the selector.
 - RIFE 4.25 Lite performs one midpoint per pair and is only used below 45 fps.
   It cannot generate two frames per source at 60 fps within the latency budget.
 
@@ -103,5 +106,5 @@ flat-depth path.
   content used for testing is 30 fps.
 - Multi-hour soak, RTX 5080 second-machine pass, HDR display, and secondary
   monitor fullscreen were not available in this session.
-- 120 fps output was verified on the 1080p worker path; 1440p DLSS-G is limited
-  by the worker to about 100 generated fps.
+- 1440p DLSS-G 4x was verified at around 120 output fps from a ~30 fps source;
+  60 fps sources at 4x/6x and 1440p high-refresh soak testing remain open.

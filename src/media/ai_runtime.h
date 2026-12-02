@@ -11,6 +11,9 @@ namespace brp::media::runtime {
 struct ProxyStatus {
     bool present = false;
     bool valid = false;
+    // 0.4.x packages expose version.dll and support the newer-PTX route on
+    // RTX 40. Older 0.3.x winmm-only packages do not.
+    bool modern = false;
     std::wstring dir;
     std::string version;
     std::string error;

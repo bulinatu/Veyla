@@ -209,20 +209,24 @@ Copy-Item -LiteralPath (Join-Path $root "scripts\install-ai-runtime.ps1") `
     -Destination (Join-Path $dest "install-ai-runtime.ps1") -Force
 
 $readme = @"
-Veyla 3.0.0 beta 21 - Pre-release
+Veyla 3.0.0 beta 22 - Pre-release
 =================================
 
 Pre-release notes
 -----------------
-- The AI Worker now owns the entire AI runtime lifecycle, including the
-  optional DLSSG-SM86 proxy, DLSS Super Resolution, DLSS-G and Neural
-  Rendering orchestration.
+- The AI Worker owns the entire AI runtime lifecycle, including the optional
+  DLSS-G proxy, DLSS Super Resolution, DLSS-G and Neural Rendering
+  orchestration.
 - Feature status shown in the UI comes from the Worker. Requested, effective,
   maximum and generated frame counts are reported separately; a multiplier is
   never marked active merely because the proxy file exists.
-- The proxy is loaded before NGX initialization and only on SM75/SM86
-  (RTX 20/30). RTX 40 is excluded unless the user explicitly supplies a
-  validated SM89-capable runtime; RTX 50 uses native NVIDIA MFG.
+- The modern 0.4.x proxy layout (version.dll, dlssg_sm86.ini and
+  dlssg_sm86\) is accepted directly and normalized during import. On this
+  machine it armed on an RTX 4090 and a real PS5 stream ran 4x with
+  requested=4 effective=4 generated=3. The older winmm-only SM75/SM86 package
+  is still excluded on RTX 40.
+- 0.4.2 defaults to MaxGeneratedFrames=3 (4x). Set it to 5 for 6x; the Worker
+  reports the negotiated maximum and falls back truthfully.
 - Neural Rendering is optional and independently bypassable. The Worker
   manages its NeuralScreen child, monitors it and never injects the MFG proxy
   into that child.
@@ -232,7 +236,17 @@ Pre-release notes
   The included install-ai-runtime.ps1 does the same merge from a folder or ZIP:
     powershell -File install-ai-runtime.ps1 -Source <runtime-folder-or-zip>
 - Release packaging includes only redistributable runtimes and their notices.
-  The NeuralScreen worker/DLL and the SM86 proxy remain user-supplied.
+  The NeuralScreen worker/DLL and the proxy remain user-supplied.
+- Real PS5 validation is partial: 1080p -> 1440p, DLSS SR + DLSS-G 4x, about
+  120 output fps from a ~30 fps source. Long soak, HDR, 4K and RTX 20/30
+  hardware were not available.
+
+What changed in 3.0.0 beta 21
+-----------------------------
+- The AI Worker owns the proxy and Neural Rendering lifecycle.
+- DLSS-G 2x stays on the signed NVIDIA driver runtime; multi-frame requests
+  use only a validated user-supplied proxy.
+- The Worker reports requested, effective, maximum and generated counts.
 
 What changed in 3.0.0 beta 20
 -----------------------------

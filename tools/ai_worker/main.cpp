@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <future>
 #include <cstring>
 #include <cwchar>
@@ -242,7 +243,6 @@ struct Session {
                const std::wstring& nr_dir, const std::wstring& dlssg_dir,
                const std::wstring& fsr_dir, bool force_2x, bool proxy_files,
                bool proxy_is_mapped, bool proxy_is_ready,
-               const std::string& proxy_detail,
                const brp::media::runtime::AiRuntimeStatus& runtime,
                std::string& detail) {
         input_w = init.i0;
@@ -257,21 +257,10 @@ struct Session {
             return false;
         }
         requested_multiplier = std::clamp(init.i9, 2, 6);
-        if (proxy_is_mapped && !proxy_is_ready && requested_multiplier > 2) {
-            // A half-armed proxy hooks NGX globally and refuses CreateFeature.
-            // Fail this worker so the shell can relaunch it without the proxy
-            // on the signed 2x runtime.
-            detail = "proxy mapped but backend handshake failed; refusing "
-                     "to initialize NGX with a half-armed proxy";
-            return false;
-        }
         this->proxy_present = proxy_files;
         this->proxy_mapped = proxy_is_mapped;
         this->proxy_ready = proxy_is_ready;
         this->proxy_error = proxy_files && !proxy_is_ready;
-        if (!proxy_detail.empty()) {
-            startup_detail = "proxy: " + proxy_detail + "; ";
-        }
         nr_runtime_present = runtime.nr.present;
         nr_runtime_valid = runtime.nr.valid;
         if (!runtime.nr.error.empty()) {
@@ -371,12 +360,29 @@ struct Session {
                         return false;
                     }
                 }
+                if (const char* capture_dir = std::getenv("VEYLA_FG_CAPTURE_DIR")) {
+                    if (capture_dir && *capture_dir) {
+                        int capture_frames = 12;
+                        if (const char* capture_count =
+                                std::getenv("VEYLA_FG_CAPTURE_FRAMES")) {
+                            capture_frames = std::max(1, std::atoi(capture_count));
+                        }
+                        fg->StartCapture(capture_frames, capture_dir);
+                    }
+                }
                 generated = fg->actual_generated();
                 effective_multiplier = fg->effective_multiplier();
                 max_multiplier = fg->max_multiplier();
                 requested_multiplier = fg->requested_multiplier();
                 fallback = effective_multiplier > 0 &&
                            requested_multiplier != effective_multiplier;
+                // 0.4.x arms the backend when the DLSS-G feature/runtime is
+                // requested, not merely when the proxy maps. Re-check now that
+                // NvDlssFg has loaded the feature.
+                if (proxy_mapped && !proxy_ready) {
+                    proxy_ready = brp::media::DlssgProxyReady();
+                    proxy_error = !proxy_ready;
+                }
                 free_sets = (1u << fg->output_set_count()) - 1u;
             }
         }
@@ -554,9 +560,12 @@ int wmain(int argc, wchar_t** argv) {
     std::error_code proxy_ec;
     const bool proxy_present =
         runtime.proxy.present ||
-        (std::filesystem::exists(std::filesystem::path(fg_proxy_dir) / L"fg" /
-                                     L"winmm.dll",
-                                 proxy_ec) &&
+        ((std::filesystem::exists(std::filesystem::path(fg_proxy_dir) / L"fg" /
+                                      L"version.dll",
+                                  proxy_ec) ||
+          std::filesystem::exists(std::filesystem::path(fg_proxy_dir) / L"fg" /
+                                      L"winmm.dll",
+                                  proxy_ec)) &&
          std::filesystem::exists(std::filesystem::path(fg_proxy_dir) / L"fg" /
                                      L"dlssg_sm86" / L"runtime" /
                                      L"nvngx_dlssg.dll",
@@ -592,14 +601,17 @@ int wmain(int argc, wchar_t** argv) {
     Session session;
     std::string detail;
     if (!session.Start(message, ngx_dir, nr_dir, dlssg_dir, fsr_dir,
-                       wants_mfg && !proxy_ready, proxy_present, proxy_mapped,
-                       proxy_ready, proxy_detail, runtime, detail)) {
+                       wants_mfg && !proxy_mapped, proxy_present, proxy_mapped,
+                       proxy_ready, runtime, detail)) {
         Message error = brp::media::aiipc::Make(MsgType::Error, message.session);
         error.i0 = 1;
         std::snprintf(error.text, sizeof(error.text), "%s", detail.c_str());
         WriteMessage(pipe, error);
         Log(("init failed: " + detail).c_str());
         return 3;
+    }
+    if (session.proxy_ready) {
+        proxy_detail.clear();
     }
 
     Message ready = brp::media::aiipc::Make(MsgType::Ready, message.session);

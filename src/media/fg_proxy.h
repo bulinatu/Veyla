@@ -8,6 +8,21 @@
 
 namespace brp::media {
 
+// The proxy can be supplied in either Veyla's normalized layout
+//   <dir>\fg\{version|winmm}.dll + dlssg_sm86.ini + dlssg_sm86\
+// or the upstream 0.4.x layout
+//   <dir>\{version|winmm}.dll + dlssg_sm86.ini + dlssg_sm86\
+// ResolveProxyLayout validates that shape and returns the folder that owns
+// the proxy DLL, INI, backend, kernels and runtime.
+struct DlssgProxyLayout {
+    bool valid = false;
+    std::wstring root;
+    std::wstring dll;
+};
+
+bool ResolveDlssgProxyLayout(const std::wstring& feature_dir,
+                             DlssgProxyLayout* layout);
+
 // feature_dir contains nvngx_dlssg.dll and the fg\winmm.dll proxy (usually
 // <install>\nr\native). The engine already imports the system winmm.dll, and
 // Windows de-duplicates modules by base name, so the proxy is loaded from a

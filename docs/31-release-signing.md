@@ -49,7 +49,7 @@ Example with a certificate already installed in the current user's store:
 
 ```powershell
 powershell -File tools\build_installer.ps1 `
-  -Version 3.0.0-beta21 `
+  -Version 3.0.0-beta22 `
   -SigningKey C:\secure\veyla-release-key.b64 `
   -AuthenticodeThumbprint 0123456789ABCDEF0123456789ABCDEF01234567 `
   -TimestampUrl http://timestamp.digicert.com
@@ -61,7 +61,7 @@ only for the `signtool` invocation and zeroes the unmanaged copy afterwards:
 ```powershell
 $pfxPassword = Read-Host "PFX password" -AsSecureString
 powershell -File tools\build_installer.ps1 `
-  -Version 3.0.0-beta21 `
+  -Version 3.0.0-beta22 `
   -SigningKey C:\secure\veyla-release-key.b64 `
   -AuthenticodePfx C:\secure\veyla-codesign.pfx `
   -AuthenticodePfxPassword $pfxPassword
@@ -84,18 +84,18 @@ Get-AuthenticodeSignature .\dist\Veyla\veyla-engine.exe |
   Format-List Status, SignerCertificate
 Get-AuthenticodeSignature .\dist\Veyla\veyla-ai-worker.exe |
   Format-List Status, SignerCertificate
-Get-AuthenticodeSignature .\dist\Veyla-3.0.0-beta21-setup.exe |
+Get-AuthenticodeSignature .\dist\Veyla-3.0.0-beta22-setup.exe |
   Format-List Status, SignerCertificate
 
 # `signtool verify /pa /all` is the stronger check; it validates the chain
 # and the timestamp. The build script runs it automatically when signing.
-signtool verify /pa /all .\dist\Veyla-3.0.0-beta21-setup.exe
+signtool verify /pa /all .\dist\Veyla-3.0.0-beta22-setup.exe
 
 # The Veyla update signature must still match the signed setup bytes.
 .\build-perf\Release\update_verify_probe.exe `
-  .\dist\Veyla-3.0.0-beta21-setup.exe `
-  .\dist\Veyla-3.0.0-beta21-setup.exe.sig `
-  3.0.0-beta21
+  .\dist\Veyla-3.0.0-beta22-setup.exe `
+  .\dist\Veyla-3.0.0-beta22-setup.exe.sig `
+  3.0.0-beta22
 ```
 
 Do not distribute a standalone ZIP that was built before Authenticode
@@ -150,8 +150,11 @@ setup currently reports `NotSigned`. It is validly signed by the Veyla release
 RSA key and verified by `update_verify_probe`, but the Windows Authenticode
 condition remains open until a legitimate certificate is supplied.
 
-The Beta21 release used the recovered offline release RSA key. Its public
-modulus/exponent were verified against both `src/next/update/release_key.h` and
-`installer/src/release_key.rs` before signing. The private key remains outside
-the repository in the secure release location and is never included in the
-payload, source archive, logs or release assets.
+The Beta21 release used the recovered offline release RSA key. The Beta22
+release candidate uses the same key. Its public modulus/exponent were verified
+against both `src/next/update/release_key.h` and `installer/src/release_key.rs`
+before signing. The private key remains outside the repository in the secure
+release location and is never included in the payload, source archive, logs or
+release assets. No production Authenticode certificate is available, so the
+Beta22 executable identity remains `NotSigned`; the RSA-signed update chain is
+independent of that Windows publisher identity.

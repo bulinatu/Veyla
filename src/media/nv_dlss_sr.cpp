@@ -1,4 +1,5 @@
 #include "media/nv_dlss_sr.h"
+#include "media/fg_proxy.h"
 #include "media/ngx_state.h"
 
 #include <dxgi.h>
@@ -9,6 +10,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 
@@ -110,7 +112,16 @@ bool NvDlssSr::LoadRuntime(const std::wstring& directory, std::string& detail) {
 
     const std::wstring core_dir = NgxCoreDirectory();
     std::wstring core_path = core_dir + L"\\_nvngx.dll";
-    if (core_dir.empty() || ::GetFileAttributesW(core_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    // With the SM86 proxy active, initialize through the game-facing NGX
+    // loader. Initializing through _nvngx first freezes the driver-store
+    // generation-A feature path before the proxy can redirect it.
+    if (DlssgProxyLoaded() && !core_dir.empty()) {
+        const std::wstring loader = core_dir + L"\\nvngx.dll";
+        if (::GetFileAttributesW(loader.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            core_path = loader;
+        }
+    } else if (core_dir.empty() ||
+               ::GetFileAttributesW(core_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
         core_path = dir.wstring() + L"\\_nvngx.dll";
     }
     if (::GetFileAttributesW(core_path.c_str()) == INVALID_FILE_ATTRIBUTES) {

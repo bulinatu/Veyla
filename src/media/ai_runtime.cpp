@@ -1,5 +1,7 @@
 #include "media/ai_runtime.h"
 
+#include "media/fg_proxy.h"
+
 #include <windows.h>
 #include <winver.h>
 
@@ -250,12 +252,9 @@ std::vector<fs::path> Candidates(const fs::path& install_dir, const std::wstring
 }
 
 std::wstring FindProxyDir(const std::vector<fs::path>& candidates, bool* present) {
-    std::error_code ec;
     for (const auto& dir : candidates) {
-        if (fs::exists(dir / L"fg" / L"winmm.dll", ec) &&
-            fs::exists(dir / L"fg" / L"dlssg_sm86" / L"runtime" /
-                           L"nvngx_dlssg.dll",
-                       ec)) {
+        DlssgProxyLayout layout;
+        if (ResolveDlssgProxyLayout(dir.wstring(), &layout)) {
             *present = true;
             return dir.wstring();
         }
@@ -316,7 +315,7 @@ bool CopyMissingFile(const fs::path& source, const fs::path& destination,
 }
 
 bool CopyTreeMissing(const fs::path& source, const fs::path& destination,
-                     std::string& detail) {
+                     std::string& detail, bool overwrite = false) {
     std::error_code ec;
     if (!fs::exists(source, ec)) {
         return true;
@@ -344,7 +343,23 @@ bool CopyTreeMissing(const fs::path& source, const fs::path& destination,
         if (it->path().parent_path().filename() == L"logs") {
             continue;
         }
-        if (!CopyMissingFile(it->path(), destination / relative, detail)) {
+        const fs::path target = destination / relative;
+        // A proxy upgrade must replace the backend, kernels and runtime; a
+        // stale 310.2.1 runtime beside a 0.4.x proxy silently selects the
+        // generation-A path. Preserve the user's INI so multiplier choices
+        // survive, and preserve all NR files by default.
+        if (overwrite && target.extension() != L".ini" &&
+            fs::exists(target, ec)) {
+            fs::copy_file(it->path(), target,
+                          fs::copy_options::overwrite_existing, ec);
+            if (ec) {
+                detail = "cannot replace " + Narrow(target.wstring()) + ": " +
+                         ec.message();
+                return false;
+            }
+            continue;
+        }
+        if (!CopyMissingFile(it->path(), target, detail)) {
             return false;
         }
     }
@@ -360,8 +375,9 @@ bool RuntimeSourceRoot(const fs::path& source, fs::path* root, std::string& deta
         source / L"Veyla" / L"nr" / L"native",
     };
     for (const auto& candidate : candidates) {
+        DlssgProxyLayout layout;
         if (fs::exists(candidate / L"nvngx_dlssnr.dll", ec) ||
-            fs::exists(candidate / L"fg" / L"winmm.dll", ec) ||
+            ResolveDlssgProxyLayout(candidate.wstring(), &layout) ||
             fs::exists(candidate / L"nvngx.dll", ec)) {
             *root = candidate;
             return true;
@@ -450,9 +466,13 @@ bool HasPeExport(const std::wstring& path, const char* name) {
 }
 
 bool ValidateProxyRuntime(const std::wstring& proxy_dir, std::string& detail) {
-    const fs::path dir(proxy_dir);
-    const fs::path fg = dir / L"fg";
-    const fs::path winmm = fg / L"winmm.dll";
+    DlssgProxyLayout layout;
+    if (!ResolveDlssgProxyLayout(proxy_dir, &layout)) {
+        detail = "missing fg\\version.dll or fg\\winmm.dll proxy layout";
+        return false;
+    }
+    const fs::path fg(layout.root);
+    const fs::path winmm(layout.dll);
     const fs::path ini = fg / L"dlssg_sm86.ini";
     const fs::path backend = fg / L"dlssg_sm86" / L"backend" / L"sm86_backend.dll";
     const fs::path kernels = fg / L"dlssg_sm86" / L"kernels" / L"fg_kernels.dll";
@@ -471,7 +491,7 @@ bool ValidateProxyRuntime(const std::wstring& proxy_dir, std::string& detail) {
         return false;
     }
     if (!HasPeExport(winmm.wstring(), "DlssgProxy_Role")) {
-        detail = "fg\\winmm.dll does not export DlssgProxy_Role";
+        detail = Narrow(winmm.wstring()) + " does not export DlssgProxy_Role";
         return false;
     }
     int max_generated = 0;
@@ -537,14 +557,25 @@ AiRuntimeStatus InspectAiRuntime(const std::wstring& install_dir,
 
     status.proxy.present = proxy_present;
     if (proxy_present) {
+        DlssgProxyLayout layout;
+        const bool has_layout =
+            ResolveDlssgProxyLayout(status.proxy.dir, &layout);
+        status.proxy.modern =
+            has_layout &&
+            fs::path(layout.dll).filename().wstring() == L"version.dll";
         std::string detail;
         status.proxy.valid = ValidateProxyRuntime(status.proxy.dir, detail);
         status.proxy.error = status.proxy.valid ? std::string() : detail;
-        status.proxy.version = FileVersion(fs::path(status.proxy.dir) / L"fg" /
-                                           L"winmm.dll");
+        status.proxy.version =
+            FileVersion(has_layout ? fs::path(layout.dll)
+                                   : fs::path(status.proxy.dir) / L"fg" /
+                                         L"winmm.dll");
+        const fs::path proxy_root =
+            has_layout ? fs::path(layout.root)
+                       : fs::path(status.proxy.dir) / L"fg";
         int max_generated = 0;
-        if (ReadIniInt(fs::path(status.proxy.dir) / L"fg" / L"dlssg_sm86.ini",
-                       "FrameGeneration", "MaxGeneratedFrames", &max_generated)) {
+        if (ReadIniInt(proxy_root / L"dlssg_sm86.ini", "FrameGeneration",
+                       "MaxGeneratedFrames", &max_generated)) {
             status.proxy.max_generated_frames = max_generated;
         }
     }
@@ -580,8 +611,9 @@ bool ImportAiRuntime(const std::wstring& source_dir, const std::wstring& install
         return false;
     }
     const fs::path target = fs::path(install_dir) / L"nr" / L"native";
-    const fs::path source_fg = root / L"fg";
-    const bool has_proxy = fs::exists(source_fg / L"winmm.dll", ec);
+    DlssgProxyLayout proxy_layout;
+    const bool has_proxy =
+        ResolveDlssgProxyLayout(root.wstring(), &proxy_layout);
     const fs::path source_nr = root / L"nvngx_dlssnr.dll";
     const bool has_nr = fs::exists(source_nr, ec) &&
                         fs::exists(root / L"nvngx.dll", ec);
@@ -609,7 +641,26 @@ bool ImportAiRuntime(const std::wstring& source_dir, const std::wstring& install
         return false;
     }
     if (has_proxy) {
-        if (!CopyTreeMissing(source_fg, target / L"fg", detail)) {
+        // Normalize either the upstream 0.4.x root layout or Veyla's fg\
+        // layout into <install>\nr\native\fg. Replace proxy binaries on an
+        // upgrade but keep the user's INI.
+        if (!CopyTreeMissing(fs::path(proxy_layout.root), target / L"fg", detail,
+                             true)) {
+            return false;
+        }
+        // Newer 0.4.x proxies redirect the NGX core's app-relative
+        // nvngx_dlssg.dll request. Stage the bundled runtime beside the
+        // application executables as well; this is the user-supplied feature
+        // runtime, never a Veyla-bundled file.
+        const fs::path proxy_runtime = fs::path(proxy_layout.root) /
+                                       L"dlssg_sm86" / L"runtime" /
+                                       L"nvngx_dlssg.dll";
+        const fs::path staged_runtime = fs::path(install_dir) / L"nvngx_dlssg.dll";
+        fs::copy_file(proxy_runtime, staged_runtime,
+                      fs::copy_options::overwrite_existing, ec);
+        if (ec) {
+            detail = "cannot stage " + Narrow(proxy_runtime.wstring()) + ": " +
+                     ec.message();
             return false;
         }
     }

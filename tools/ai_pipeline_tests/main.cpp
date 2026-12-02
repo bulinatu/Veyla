@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -24,6 +25,14 @@ void Expect(bool condition, const std::string& message) {
         std::cout << "  FAIL " << message << "\n";
         ++g_failures;
     }
+}
+
+std::filesystem::path ProxyDll(const std::filesystem::path& root) {
+    const auto modern = root / L"fg" / L"version.dll";
+    if (std::filesystem::exists(modern)) {
+        return modern;
+    }
+    return root / L"fg" / L"winmm.dll";
 }
 
 std::filesystem::path RepoRuntime() {
@@ -84,8 +93,9 @@ void TestRealRuntime(const std::filesystem::path& repo_runtime) {
     std::string detail;
     Expect(brp::media::runtime::ValidateProxyRuntime(repo_runtime.wstring(), detail),
            "proxy PE/export/INI validation passes: " + detail);
-    if (!brp::media::runtime::HasPeExport(
-            (repo_runtime / L"fg" / L"winmm.dll").wstring(), "DlssgProxy_Role")) {
+    const auto proxy_dll = ProxyDll(repo_runtime);
+    if (!brp::media::runtime::HasPeExport(proxy_dll.wstring(),
+                                          "DlssgProxy_Role")) {
         std::cout << "  FAIL proxy role export not found\n";
         ++g_failures;
     } else {
@@ -97,6 +107,9 @@ void TestRealRuntime(const std::filesystem::path& repo_runtime) {
         std::filesystem::current_path().wstring());
     Expect(status.proxy.present && status.proxy.valid,
            "discovery finds a valid proxy in the repo runtime");
+    Expect(status.proxy.modern ==
+               std::filesystem::exists(repo_runtime / L"fg" / L"version.dll"),
+           "discovery reports the 0.4.x version.dll layout");
     Expect(status.nr.present && status.nr.valid,
            "discovery finds a valid NR runtime in the repo runtime");
     Expect(status.dlssg_present, "discovery finds the DLSS-G feature runtime");
@@ -125,11 +138,119 @@ void TestAutoImport(const std::filesystem::path& root,
     std::string detail;
     Expect(brp::media::runtime::AutoImportAiRuntime(install.wstring(), detail),
            "runtime-import is merged automatically: " + detail);
+    const bool modern =
+        std::filesystem::exists(repo_runtime / L"fg" / L"version.dll");
     Expect(std::filesystem::exists(install / L"nr" / L"native" / L"fg" /
-                                       L"winmm.dll"),
+                                       (modern ? L"version.dll" : L"winmm.dll")),
            "proxy files landed in nr\\native");
+    Expect(std::filesystem::exists(install / L"nvngx_dlssg.dll"),
+           "proxy runtime was staged beside the application");
     Expect(std::filesystem::exists(install / L"nr" / L"native" / L"veyla-runtime.txt"),
            "runtime marker was written");
+}
+
+void TestModernProxyLayout(const std::filesystem::path& root,
+                           const std::filesystem::path& repo_runtime) {
+    std::cout << "0.4.x proxy layout\n";
+    if (repo_runtime.empty()) {
+        std::cout << "  skip no local runtime\n";
+        return;
+    }
+    const auto source = root / "modern-source";
+    std::error_code ec;
+    std::filesystem::create_directories(source / L"fg", ec);
+    std::filesystem::copy(repo_runtime / L"fg", source / L"fg",
+                          std::filesystem::copy_options::recursive |
+                              std::filesystem::copy_options::overwrite_existing,
+                          ec);
+    if (ec) {
+        std::cout << "  skip cannot stage proxy tree: " << ec.message() << "\n";
+        return;
+    }
+    // The real 0.4.x package ships version.dll directly. Renaming the old
+    // winmm proxy preserves the PE/export validation shape without depending
+    // on the user-supplied package being present in the test tree.
+    std::filesystem::rename(source / L"fg" / L"winmm.dll",
+                            source / L"fg" / L"version.dll", ec);
+    if (ec) {
+        std::cout << "  skip cannot stage version.dll: " << ec.message() << "\n";
+        return;
+    }
+    std::string detail;
+    Expect(brp::media::runtime::ValidateProxyRuntime(source.wstring(), detail),
+           "version.dll proxy layout validates: " + detail);
+    const auto status = brp::media::runtime::InspectAiRuntime(source.wstring());
+    Expect(status.proxy.present && status.proxy.valid && status.proxy.modern,
+           "discovery marks the version.dll proxy as modern");
+    const auto install = root / "modern-install";
+    Expect(brp::media::runtime::ImportAiRuntime(source.wstring(),
+                                                install.wstring(), detail),
+           "modern proxy imports: " + detail);
+    Expect(std::filesystem::exists(install / L"nvngx_dlssg.dll"),
+           "modern proxy runtime is staged beside the application");
+
+    // Simulate an upgrade from a stale proxy: the runtime must be replaced,
+    // while the user's INI (multiplier choice) must survive.
+    const auto installed_runtime =
+        install / L"nr" / L"native" / L"fg" / L"dlssg_sm86" / L"runtime" /
+        L"nvngx_dlssg.dll";
+    const auto installed_ini =
+        install / L"nr" / L"native" / L"fg" / L"dlssg_sm86.ini";
+    {
+        std::ofstream file(installed_runtime, std::ios::binary | std::ios::trunc);
+        file << "stale-runtime";
+    }
+    {
+        std::ofstream file(installed_ini, std::ios::app);
+        file << "\n; preserved-by-upgrade\n";
+    }
+    Expect(brp::media::runtime::ImportAiRuntime(source.wstring(),
+                                                install.wstring(), detail),
+           "proxy upgrade re-imports: " + detail);
+    Expect(std::filesystem::file_size(installed_runtime) ==
+               std::filesystem::file_size(
+                   source / L"fg" / L"dlssg_sm86" / L"runtime" /
+                   L"nvngx_dlssg.dll"),
+           "proxy upgrade replaces the stale runtime");
+    {
+        std::ifstream file(installed_ini, std::ios::binary);
+        const std::string text((std::istreambuf_iterator<char>(file)),
+                               std::istreambuf_iterator<char>());
+        Expect(text.find("preserved-by-upgrade") != std::string::npos,
+               "proxy upgrade preserves the user's INI");
+    }
+
+    const auto raw = root / "raw-source";
+    std::filesystem::create_directories(raw, ec);
+    for (const auto& entry :
+         std::filesystem::directory_iterator(source / L"fg")) {
+        std::filesystem::copy(entry.path(), raw / entry.path().filename(),
+                              std::filesystem::copy_options::recursive |
+                                  std::filesystem::copy_options::overwrite_existing,
+                              ec);
+        if (ec) {
+            std::cout << "  skip cannot stage raw layout: " << ec.message() << "\n";
+            return;
+        }
+    }
+    Expect(brp::media::runtime::ValidateProxyRuntime(raw.wstring(), detail),
+           "upstream 0.4.x root layout validates: " + detail);
+    const auto raw_status = brp::media::runtime::InspectAiRuntime(raw.wstring());
+    Expect(raw_status.proxy.present && raw_status.proxy.valid &&
+               raw_status.proxy.modern,
+           "discovery accepts the upstream 0.4.x root layout");
+    Expect(raw_status.proxy.max_generated_frames >= 1 &&
+               raw_status.proxy.max_generated_frames <= 5,
+           "upstream INI is read from the root layout");
+    const auto raw_install = root / "raw-install";
+    Expect(brp::media::runtime::ImportAiRuntime(raw.wstring(),
+                                                raw_install.wstring(), detail),
+           "upstream 0.4.x layout imports: " + detail);
+    Expect(std::filesystem::exists(raw_install / L"nr" / L"native" / L"fg" /
+                                       L"version.dll"),
+           "upstream layout is normalized into nr\\native\\fg");
+    Expect(std::filesystem::exists(raw_install / L"nvngx_dlssg.dll"),
+           "upstream proxy runtime is staged beside the application");
 }
 
 void TestImportFailure(const std::filesystem::path& root) {
@@ -160,6 +281,7 @@ int main() {
     TestImportFailure(root);
     const auto repo_runtime = RepoRuntime();
     TestAutoImport(root, repo_runtime);
+    TestModernProxyLayout(root, repo_runtime);
     TestRealRuntime(repo_runtime);
     std::error_code ec;
     std::filesystem::remove_all(root, ec);

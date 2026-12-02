@@ -431,7 +431,10 @@ bool NvDlssnr::Start(const std::wstring& worker_exe, const std::wstring& working
     // Optional DLSSG-SM86 proxy (user-supplied): it raises the Frame
     // Generation multiplier ceiling on non-RTX-50 cards. Injection happens
     // right after the process starts, long before the FG runtime is loaded.
-    const std::wstring proxy = working_dir + L"\\fg\\winmm.dll";
+    std::wstring proxy = working_dir + L"\\fg\\version.dll";
+    if (!std::filesystem::exists(proxy)) {
+        proxy = working_dir + L"\\fg\\winmm.dll";
+    }
     if (options.inject_fg_proxy && std::filesystem::exists(proxy)) {
         std::string proxy_detail;
         if (InjectProxy(process_, proxy, proxy_detail)) {

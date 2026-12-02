@@ -46,9 +46,24 @@ foreach ($candidate in @(
 
 $hasNr = (Test-Path (Join-Path $native "nvngx.dll") -PathType Leaf) -and
          (Test-Path (Join-Path $native "nvngx_dlssnr.dll") -PathType Leaf)
-$hasProxy = (Test-Path (Join-Path $native "fg\winmm.dll") -PathType Leaf) -and
-            (Test-Path (Join-Path $native "fg\dlssg_sm86\runtime\nvngx_dlssg.dll") -PathType Leaf) -and
-            (Test-Path (Join-Path $native "fg\dlssg_sm86\backend\sm86_backend.dll") -PathType Leaf)
+
+# Accept both Veyla's normalized layout (<native>\fg\...) and the upstream
+# 0.4.x release layout (<native>\version.dll + <native>\dlssg_sm86\...).
+$proxyRoot = ""
+foreach ($candidate in @((Join-Path $native "fg"), $native)) {
+    $proxyDll = Join-Path $candidate "version.dll"
+    if (-not (Test-Path $proxyDll -PathType Leaf)) {
+        $proxyDll = Join-Path $candidate "winmm.dll"
+    }
+    if ((Test-Path $proxyDll -PathType Leaf) -and
+        (Test-Path (Join-Path $candidate "dlssg_sm86.ini") -PathType Leaf) -and
+        (Test-Path (Join-Path $candidate "dlssg_sm86\runtime\nvngx_dlssg.dll") -PathType Leaf) -and
+        (Test-Path (Join-Path $candidate "dlssg_sm86\backend\sm86_backend.dll") -PathType Leaf)) {
+        $proxyRoot = $candidate
+        break
+    }
+}
+$hasProxy = -not [string]::IsNullOrWhiteSpace($proxyRoot)
 if (-not $hasNr -and -not $hasProxy) {
     throw "Source contains neither a complete NeuralScreen runtime nor the DLSSG-SM86 proxy."
 }
@@ -69,6 +84,18 @@ function Copy-Tree([string]$from, [string]$to) {
     }
 }
 
+function Copy-TreeForce([string]$from, [string]$to) {
+    if (-not (Test-Path -LiteralPath $from)) { return }
+    Get-ChildItem -LiteralPath $from -Recurse -File | ForEach-Object {
+        $relative = $_.FullName.Substring($from.Length).TrimStart('\', '/')
+        if ($_.Name -like '*.bak' -or $_.Name -like '*.log') { return }
+        if ($_.DirectoryName -match '\\logs$') { return }
+        $target = Join-Path $to $relative
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+        Copy-Item -LiteralPath $_.FullName -Destination $target -Force
+    }
+}
+
 $targets = New-Object System.Collections.Generic.List[string]
 if (-not [string]::IsNullOrWhiteSpace($AppDir)) {
     $targets.Add((Join-Path ([System.IO.Path]::GetFullPath($AppDir)) "nr\native"))
@@ -78,6 +105,15 @@ if (-not [string]::IsNullOrWhiteSpace($AppDir)) {
 }
 if (-not [string]::IsNullOrWhiteSpace($env:VEYLA_INSTALL_DIR)) {
     $targets.Add((Join-Path $env:VEYLA_INSTALL_DIR "nr\native"))
+}
+
+if ($hasProxy -and -not [string]::IsNullOrWhiteSpace($AppDir)) {
+    $appRoot = [System.IO.Path]::GetFullPath($AppDir)
+    $runtime = Join-Path $proxyRoot "dlssg_sm86\runtime\nvngx_dlssg.dll"
+    if (Test-Path $runtime -PathType Leaf) {
+        New-Item -ItemType Directory -Force -Path $appRoot | Out-Null
+        Copy-Item -LiteralPath $runtime -Destination (Join-Path $appRoot "nvngx_dlssg.dll") -Force
+    }
 }
 
 foreach ($target in $targets) {
@@ -94,11 +130,29 @@ foreach ($target in $targets) {
         Copy-Tree (Join-Path $native "libraries") (Join-Path $target "libraries")
     }
     if ($hasProxy) {
-        Copy-Tree (Join-Path $native "fg") (Join-Path $target "fg")
-        $proxy = Join-Path $target "fg\winmm.dll"
-        $copy = Join-Path $target "fg\veyla_fg_proxy.dll"
-        if ((Test-Path $proxy -PathType Leaf) -and
-            ((-not (Test-Path $copy -PathType Leaf)) -or $Force)) {
+        $fgTarget = Join-Path $target "fg"
+        # Replace proxy binaries on upgrade, but preserve the user's INI
+        # unless -Force explicitly asks to reset it.
+        foreach ($name in @("version.dll", "winmm.dll")) {
+            $from = Join-Path $proxyRoot $name
+            if (Test-Path $from -PathType Leaf) {
+                New-Item -ItemType Directory -Force -Path $fgTarget | Out-Null
+                Copy-Item -LiteralPath $from -Destination (Join-Path $fgTarget $name) -Force
+            }
+        }
+        $ini = Join-Path $proxyRoot "dlssg_sm86.ini"
+        if (Test-Path $ini -PathType Leaf) {
+            Copy-Missing $ini (Join-Path $fgTarget "dlssg_sm86.ini")
+        }
+        Copy-TreeForce (Join-Path $proxyRoot "dlssg_sm86") (Join-Path $fgTarget "dlssg_sm86")
+        Copy-TreeForce (Join-Path $proxyRoot "xefg") (Join-Path $fgTarget "xefg")
+        $proxy = if (Test-Path (Join-Path $fgTarget "version.dll") -PathType Leaf) {
+            Join-Path $fgTarget "version.dll"
+        } else {
+            Join-Path $fgTarget "winmm.dll"
+        }
+        $copy = Join-Path $fgTarget "veyla_fg_proxy.dll"
+        if (Test-Path $proxy -PathType Leaf) {
             Copy-Item -LiteralPath $proxy -Destination $copy -Force
         }
     }
@@ -113,7 +167,7 @@ foreach ($target in $targets) {
 }
 
 if ($hasProxy) {
-    $ini = Join-Path $native "fg\dlssg_sm86.ini"
+    $ini = Join-Path $proxyRoot "dlssg_sm86.ini"
     if (Test-Path $ini -PathType Leaf) {
         $max = Select-String -LiteralPath $ini -Pattern '^\s*MaxGeneratedFrames\s*=\s*(\d+)' |
             Select-Object -First 1

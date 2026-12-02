@@ -21,8 +21,10 @@
 
 ---
 
-> **3.0.0 beta 21 is out:** 15 complete themes, 41 semantic color roles, a full
-> custom theme editor, FSR and a unified installer. [Download the beta](https://github.com/bulinatu/Veyla/releases/tag/v3.0.0-beta21).
+> **3.0.0 beta 21 is the current published beta:** 15 complete themes, 41
+> semantic color roles, a full custom theme editor, FSR and a unified installer.
+> [Download beta 21](https://github.com/bulinatu/Veyla/releases/tag/v3.0.0-beta21).
+> A Beta22 release candidate is prepared locally and **not published** yet.
 > The latest stable build remains [2.7.10](https://github.com/bulinatu/Veyla/releases/tag/v2.7.10).
 
 ---
@@ -41,7 +43,7 @@ You pair once, pick a preset, and press **Connect & Play**.
 The latest beta is the active pre-release line. The stable build remains the
 conservative choice if you want the older standalone package.
 
-| Capability | **3.0.0 beta 21** (pre-release) | **2.7.10** (latest stable) |
+| Capability | **3.0.0 beta 22 RC** (local, unpublished) | **2.7.10** (latest stable) |
 |---|---|---|
 | Distribution | Unified per-user setup: install, update, repair and uninstall | Standalone ZIP + update executable |
 | Update safety | RSA-signed setup, manifest/hash verification, rollback and active-stream guard | In-app update flow with standalone update package |
@@ -49,7 +51,7 @@ conservative choice if you want the older standalone package.
 | Theme persistence | Custom themes saved and migrated; legacy `ui.palette` mapping | Not available |
 | UI | Light and dark themes, compact 5-column theme cards, smooth inertial scrolling | Legacy dark shell |
 | Upscaling | DLSS SR and AMD FSR 4.1.2 / 3.1.6 | DLSS SR only |
-| Frame generation | DLSS-G 2x clean path; 3x–6x only with a validated user-supplied SM75/SM86 proxy (RTX 20/30); FSR-G | DLSS-G 2x–6x legacy path |
+| Frame generation | DLSS-G 2x clean path; 3x–6x only with a validated user-supplied proxy (0.4.x `version.dll` layout validated on RTX 40, RTX 20/30 candidate; legacy SM75/SM86 on RTX 20/30); FSR-G | DLSS-G 2x–6x legacy path |
 | Neural Rendering | Optional external runtime; not bundled; UI reports unavailable until installed | Optional external runtime |
 | AI pipeline | Worker-owned proxy/NGX/NR lifecycle with authoritative requested/effective/max/generated status | Existing enhancement path |
 | Transport | Adaptive receive window/queue and frame-buffer adaptation | Fixed transport/queue |
@@ -58,7 +60,7 @@ conservative choice if you want the older standalone package.
 | Corresponding source | Published source archive with SHA-256 sidecar | Source repository only |
 
 > Beta features may still have known limitations. Read the
-> [beta release notes](docs/49-release-notes-3.0.0-beta21.md) and
+> [Beta22 RC release notes](docs/49-release-notes-3.0.0-beta22.md) and
 > [known limitations](docs/KNOWN_LIMITATIONS.md) before installing.
 
 ## What you get
@@ -67,9 +69,10 @@ conservative choice if you want the older standalone package.
 - 1080p60 by default, with a frame buffer of 0 - the lowest-latency path.
 - DLSS Super Resolution on RTX, or AMD FSR 4.1.2 / 3.1.6 on Radeon, to clean up and upscale the stream.
 - Native DLSS Frame Generation on DX12: official 2x on supported RTX GPUs.
-  RTX 50 keeps native MFG; RTX 20/30 can use a validated user-supplied
-  SM75/SM86 proxy for 3x-6x. RTX 40 is excluded unless a compatible SM89
-  runtime is explicitly supplied and accepted. FSR-G is available with FSR.
+  RTX 50 keeps native MFG; RTX 40 can use a validated user-supplied 0.4.x
+  proxy for 3x-6x (RTX 20/30 is a candidate but not hardware-validated here).
+  The older winmm-only SM75/SM86 package remains RTX 20/30-only. The Worker owns the proxy and reports whether it armed
+  before any multiplier is shown as active. FSR-G is available with FSR.
 - Optional Neural Rendering through a separately installed runtime. It is not
   bundled, and the UI reports it unavailable until the runtime is present.
   Drop the extracted `native` folder into
@@ -156,7 +159,7 @@ cmake --build build --config Release --parallel
 powershell -File tools\build_ui.ps1
 powershell -File tools\build_setup.ps1
 powershell -File tools\package_release.ps1 -NoZip
-powershell -File tools\build_installer.ps1 -Version 3.0.0-beta21 `
+powershell -File tools\build_installer.ps1 -Version 3.0.0-beta22 `
   -SigningKey C:\secure\veyla-release-key.b64
 # Optional release signing: add -AuthenticodeThumbprint <thumbprint>.
 # See docs/31-release-signing.md before publishing anything.
@@ -191,7 +194,8 @@ publish source or a build tree that contains them.
   client-side upscale, not a stream resolution.
 - **Neural Rendering runtime is not bundled.** It is user-supplied; the UI
   reports it unavailable until installed. DLSS-G above 2x also needs the
-  optional SM86 proxy.
+  optional 0.4.x proxy on RTX 20/30/40; the legacy winmm package is RTX 20/30
+  only.
 - **FSR SR** is probe-validated; AMD end-to-end hardware validation is still
   outstanding. **Optical Flow** remains blocked on the known NVIDIA driver
   `32.0.16.2124` issue; the global-motion fallback is used.
@@ -204,7 +208,7 @@ publish source or a build tree that contains them.
 - 150%/200% text scales are not exposed; the UI offers 90/100/110/125%.
 - HDR output and advanced display modes are not part of the validated beta
   path. See [`docs/KNOWN_LIMITATIONS.md`](docs/KNOWN_LIMITATIONS.md) and the
-  [beta release notes](docs/49-release-notes-3.0.0-beta21.md).
+  [Beta22 RC release notes](docs/49-release-notes-3.0.0-beta22.md).
 
 ## Roadmap
 

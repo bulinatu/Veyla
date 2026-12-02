@@ -1,4 +1,4 @@
-# Dependency manifest - Veyla 3.0.0-beta21 pre-release
+# Dependency manifest - Veyla 3.0.0-beta22 pre-release
 
 Status: **technical RC dependency audit complete**. The package can be built,
 installed and started from the folder; distribution still requires the AGPL
@@ -9,7 +9,7 @@ developer path, a build tree or `PATH`.
 
 | Component | Version / source | Ships? | License / notice | If unavailable |
 |---|---|---|---|---|
-| `veyla.exe` | Rust/GPUI launcher, `ui/Cargo.toml` 3.0.0-beta21 | yes | project code; GPUI Apache-2.0; Rust MIT/Apache-2.0 | app cannot start |
+| `veyla.exe` | Rust/GPUI launcher, `ui/Cargo.toml` 3.0.0-beta22 | yes | project code; GPUI Apache-2.0; Rust MIT/Apache-2.0 | app cannot start |
 | `veyla-engine.exe` | C++20 engine, CMake target `veyla-engine` | yes | project code; contains chiaki-ng AGPL-3.0-only-OpenSSL | app cannot stream |
 | `veyla-ai-worker.exe` | disposable per-session AI worker | yes | project code | in-process fallback remains |
 | `veyla-setup.exe` | GPUI unified installer from `installer/`; copied into the install folder | installed | project code; RSA-signed payload manifest and setup hash | app runs; updates/repair/uninstall unavailable until the latest setup is downloaded |
@@ -32,6 +32,7 @@ developer path, a build tree or `PATH`.
 | chiaki-ng | upstream `43728af2e639fecb8a7af1cd68c29820a40de973` + `patches/chiaki-ng-veyla-beta20.patch` | **AGPL-3.0-only-OpenSSL** | statically linked into engine; source offer required on distribution |
 | nanopb / jerasure / gf-complete | pins in the chiaki-ng submodules | zlib / BSD-style | static |
 | NVIDIA NGX headers | DLSS SDK 310.9.16, NGX API 1.5.0 | NVIDIA RTX SDKs License | headers are not in the package and are not redistributed |
+| User-supplied DLSS-G proxy | 0.4.2, `version.dll` + `dlssg_sm86\*` | third-party, no redistribution grant | validated on RTX 4090 at 4x (real PS5) and 3x-6x (synthetic); never packaged |
 | NVIDIA Optical Flow headers | tracked | MIT | compile-time |
 | AMD FidelityFX headers | upscaler 4.1.2, frame generation 4.0.2 | MIT | compile-time |
 
@@ -40,7 +41,7 @@ developer path, a build tree or `PATH`.
 | Runtime | License / reason | How to provide | Behavior without it |
 |---|---|---|---|
 | NeuralScreen worker (`nvngx.dll`, `nvngx_dlssnr.dll`, Spout DLLs) | **PolyForm Strict 1.0.0**, noncommercial and no redistribution without permission; `nvngx_dlssnr.dll` is a signature-mismatched 310.8 build | user installs the NeuralScreen package and either drops its native folder into `%APPDATA%\BetterRemotePlayNext\runtime-import` or uses `scripts/install-ai-runtime.ps1`; `BRP_NR_DIR` remains an advanced override | Neural Rendering is reported unavailable; DLSS SR and DLSS-G 2x from the NVIDIA driver remain available |
-| SM86 frame-generation proxy (`fg\winmm.dll`, `dlssg_sm86\*`) | NeuralScreen/third-party, no redistribution grant | same as above | DLSS-G stays at the driver-supported 2x; no 3x-6x. RTX 40 is excluded because the recovered package has no SM89 backend; RTX 20/30 are the supported candidate architectures |
+| Frame-generation proxy (`fg\version.dll` or `fg\winmm.dll`, `dlssg_sm86\*`) | NeuralScreen/third-party, no redistribution grant | same as above; both Veyla's `fg\` layout and the upstream 0.4.x root layout are accepted | DLSS-G stays at the driver-supported 2x; no 3x-6x. The 0.4.x `version.dll` layout armed on an RTX 4090 and was validated at 4x on a real PS5 stream; the older winmm-only package remains RTX 20/30-only |
 | NVIDIA VFX legacy runtime | NVIDIA proprietary; the app no longer consumes it | developer-only probes | no effect; it is not packaged |
 | TensorRT/RIFE weights | external; per-GPU engines | not part of 3.0 | RIFE is not used by the packaged app |
 

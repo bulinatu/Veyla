@@ -208,7 +208,11 @@ SystemInfo ProbeSystem() {
     info.nr_worker = ai.nr.present;
     info.nr_runtime_valid = ai.nr.valid;
     info.nr_error = ai.nr.error;
-    info.dlssg_dir = ai.dlssg_dir;
+    // Prefer the proxy's own runtime directory when the proxy is valid. The
+    // 0.4.x backend is built against the runtime it ships beside its INI and
+    // kernels; pointing NGX at a different copy can silently select the
+    // driver-store generation-A runtime.
+    info.dlssg_dir = ai.proxy.valid ? ai.proxy.dir : ai.dlssg_dir;
     info.dlss_fg = ai.dlssg_present;
     info.proxy_dir = ai.proxy.dir;
     info.proxy_present = ai.proxy.present;
@@ -218,12 +222,11 @@ SystemInfo ProbeSystem() {
     const bool rtx30 = info.gpu.name.find("RTX 30") != std::string::npos;
     const bool rtx40 = info.gpu.name.find("RTX 40") != std::string::npos;
     const bool rtx50_name = info.gpu.name.find("RTX 50") != std::string::npos;
-    // The recovered package is explicitly SM75/SM86. It has no SM89 (Ada)
-    // kernels, and the backend refuses CreateFeature on Ada with 0xBAD0000B.
-    // Do not map a known-incompatible proxy into the worker.
-    const char* rtx40_override = std::getenv("VEYLA_AI_SM86_RTX40");
-    const bool allow_rtx40 =
-        rtx40_override != nullptr && std::atoi(rtx40_override) != 0;
+    // 0.4.x packages expose version.dll and route the newer PTX path on Ada;
+    // the older winmm-only package is SM75/SM86 and its backend rejects Ada
+    // with 0xBAD0000B. Keep RTX 40 disabled unless the user supplied the
+    // modern layout and the Worker confirms it armed.
+    const bool allow_rtx40 = rtx40 && ai.proxy.modern;
     info.proxy_supported =
         info.proxy_valid && info.gpu.nvidia && (rtx20 || rtx30 ||
                                                 (rtx40 && allow_rtx40)) &&

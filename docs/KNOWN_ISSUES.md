@@ -34,8 +34,10 @@ These are the defects still open in 1.0. They are not hidden behind the UI.
   optical flow**. Video has no engine motion vectors; fast parallax, HUD edges
   and disocclusions can look "painted". This is a model limitation, not frame
   pacing (phase telemetry shows 0 late/superseded frames).
-- A 30 fps source reaches a clean 60 with 2x. 4x at 30 fps measured ~94 fps with
-  48-53 late generated frames, so it is not advertised as smooth.
+- With a validated 0.4.x proxy, 4x from a ~30 fps PS5 source produced about
+  120 output fps with `requested=4 effective=4 generated=3`; 6x was validated
+  in the synthetic Worker probe with `MaxGeneratedFrames=5`. 60 fps sources at
+  4x/6x and long soak remain workload-dependent and are not claimed as smooth.
 - RIFE is only used below 45 fps, at 1080p; 60 -> 120 RIFE is not possible with
   the 4.25 Lite engine at this latency budget.
 - Profile delete has no confirmation; rename/duplicate are not exposed.

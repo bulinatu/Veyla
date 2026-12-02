@@ -118,6 +118,40 @@ bool HasProxyRole(HMODULE module) {
 
 }  // namespace
 
+bool ResolveDlssgProxyLayout(const std::wstring& feature_dir,
+                             DlssgProxyLayout* layout) {
+    if (!layout) {
+        return false;
+    }
+    *layout = {};
+    if (feature_dir.empty()) {
+        return false;
+    }
+    const fs::path base(feature_dir);
+    const fs::path roots[] = {base / L"fg", base};
+    for (const auto& root : roots) {
+        std::error_code ec;
+        fs::path dll = root / L"version.dll";
+        if (!fs::exists(dll, ec)) {
+            dll = root / L"winmm.dll";
+        }
+        if (!fs::exists(dll, ec)) {
+            continue;
+        }
+        if (!fs::exists(root / L"dlssg_sm86.ini", ec) ||
+            !fs::exists(root / L"dlssg_sm86" / L"runtime" /
+                             L"nvngx_dlssg.dll",
+                         ec)) {
+            continue;
+        }
+        layout->valid = true;
+        layout->root = root.wstring();
+        layout->dll = dll.wstring();
+        return true;
+    }
+    return false;
+}
+
 bool DlssgProxyLoaded() {
     return g_loaded.load();
 }
@@ -198,13 +232,16 @@ bool LoadDlssgProxy(const std::wstring& feature_dir, std::string& detail) {
         return true;
     }
     g_feature_dir = feature_dir;
-    if (HMODULE existing = ::GetModuleHandleW(L"winmm.dll")) {
-        if (HasProxyRole(existing)) {
-            g_proxy_path = ModulePath(existing);
-            g_loaded.store(true);
-            g_detail = "proxy already resident";
-            detail.clear();
-            return true;
+    for (const wchar_t* name : {L"winmm.dll", L"version.dll",
+                                L"veyla_fg_proxy.dll"}) {
+        if (HMODULE existing = ::GetModuleHandleW(name)) {
+            if (HasProxyRole(existing)) {
+                g_proxy_path = ModulePath(existing);
+                g_loaded.store(true);
+                g_detail = "proxy already resident";
+                detail.clear();
+                return true;
+            }
         }
     }
     if (feature_dir.empty()) {
@@ -218,20 +255,15 @@ bool LoadDlssgProxy(const std::wstring& feature_dir, std::string& detail) {
         return false;
     }
 
-    const fs::path dir(feature_dir);
-    const fs::path fg = dir / L"fg";
-    fs::path source = fg / L"winmm.dll";
+    DlssgProxyLayout layout;
+    if (!ResolveDlssgProxyLayout(feature_dir, &layout)) {
+        detail = "version.dll or winmm.dll proxy layout not found";
+        g_detail = detail;
+        return false;
+    }
+    const fs::path fg(layout.root);
+    const fs::path source(layout.dll);
     std::error_code ec;
-    if (!fs::exists(source, ec)) {
-        detail = "fg\\winmm.dll not found";
-        g_detail = detail;
-        return false;
-    }
-    if (!fs::exists(fg / L"dlssg_sm86" / L"runtime" / L"nvngx_dlssg.dll", ec)) {
-        detail = "fg\\dlssg_sm86\\runtime\\nvngx_dlssg.dll not found";
-        g_detail = detail;
-        return false;
-    }
 
     // Map NVAPI first: the proxy identifies the physical GPU and installs its
     // architecture redirect from it. This is not an NGX initialization.
@@ -244,7 +276,7 @@ bool LoadDlssgProxy(const std::wstring& feature_dir, std::string& detail) {
     if (HasProxyRole(module)) {
         g_proxy_path = ModulePath(module);
         g_loaded.store(true);
-        g_detail = "proxy loaded from winmm.dll";
+        g_detail = "proxy loaded from " + source.filename().string();
         detail.clear();
         std::fprintf(stderr, "[fgproxy] source=%ls role=ok\n", source.c_str());
         return true;
@@ -290,7 +322,7 @@ bool LoadDlssgProxy(const std::wstring& feature_dir, std::string& detail) {
             copy_dir = cache;
             copy = copy_dir / L"veyla_fg_proxy.dll";
             if (!fs::exists(copy, ec)) {
-                fs::copy_file(cache / L"winmm.dll", copy,
+                fs::copy_file(cache / source.filename(), copy,
                               fs::copy_options::overwrite_existing, copy_ec);
             }
             if (copy_ec || !fs::exists(copy, ec)) {
