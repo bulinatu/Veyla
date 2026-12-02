@@ -21,9 +21,10 @@
 
 ---
 
-> **3.0.0 beta 21 is out:** 15 complete themes, 41 semantic color roles, a full
-> custom theme editor, FSR and a unified installer. [Download the beta](https://github.com/bulinatu/Veyla/releases/tag/v3.0.0-beta21).
-> The latest stable build remains [2.7.10](https://github.com/bulinatu/Veyla/releases/tag/v2.7.10).
+> **Beta 21 is in preparation.** The published pre-release remains
+> [3.0.0 beta 20](https://github.com/bulinatu/Veyla/releases/tag/v3.0.0-beta20);
+> the Beta 21 source is on branch `beta21-ai-worker`. The latest stable build
+> remains [2.7.10](https://github.com/bulinatu/Veyla/releases/tag/v2.7.10).
 
 ---
 
@@ -41,7 +42,7 @@ You pair once, pick a preset, and press **Connect & Play**.
 The latest beta is the active pre-release line. The stable build remains the
 conservative choice if you want the older standalone package.
 
-| Capability | **3.0.0 beta 21** (pre-release) | **2.7.10** (latest stable) |
+| Capability | **3.0.0 beta 21** (prepared) | **2.7.10** (latest stable) |
 |---|---|---|
 | Distribution | Unified per-user setup: install, update, repair and uninstall | Standalone ZIP + update executable |
 | Update safety | RSA-signed setup, manifest/hash verification, rollback and active-stream guard | In-app update flow with standalone update package |
@@ -96,8 +97,9 @@ conservative choice if you want the older standalone package.
 
 ## Install
 
-1. Download **`Veyla-3.0.0-beta21-setup.exe`** and its `.sig` from
-   [Releases](../../releases/tag/v3.0.0-beta21). The stable 2.7.10 standalone
+1. Download the current published **`Veyla-3.0.0-beta20-setup.exe`** and its
+   `.sig` from [Releases](../../releases/tag/v3.0.0-beta20). Beta 21 is not
+   published until its release signing key is restored. The stable 2.7.10 standalone
    build remains available from its own release for users who prefer it.
 2. Run the setup. The default per-user location is
    `%LOCALAPPDATA%\Programs\Veyla`; administrator rights are not required.
