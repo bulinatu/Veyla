@@ -75,13 +75,11 @@ bool DlssFg::Start(const std::wstring& runtime_dir, int width, int height, int m
     if (options.passes <= 0) {
         options.passes = 1;
     }
-    // 2x is the clean cadence; keep the official NVIDIA runtime. The SM86
-    // proxy is only needed to ask for more than 2x.
-    options.inject_fg_proxy =
-        multiplier > 2 &&
-        (std::filesystem::exists(dir / "fg" / "version.dll") ||
-         std::filesystem::exists(dir / "fg" / "winmm.dll"));
-    proxy_runtime_ = options.inject_fg_proxy;
+    // The AI Worker is the only owner of the MFG proxy. This legacy in-engine
+    // path must never inject it into the NR child, even when the Worker is
+    // unavailable; without the Worker the frame-generation ceiling stays 2x.
+    options.inject_fg_proxy = false;
+    proxy_runtime_ = false;
     // The worker reads this at queue creation. High priority keeps the motion
     // and FG queues ahead of ordinary desktop GPU work without asking for the
     // privileged realtime class.
