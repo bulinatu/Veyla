@@ -220,6 +220,17 @@ void NvDlssnr::TerminateWorker() {
     }
 }
 
+bool NvDlssnr::alive() const {
+    if (!ready_ || !process_) {
+        return false;
+    }
+    DWORD code = 0;
+    if (!::GetExitCodeProcess(process_, &code)) {
+        return false;
+    }
+    return code == STILL_ACTIVE;
+}
+
 void NvDlssnr::Stop() {
     pending_ = false;
     if (stdin_write_) {

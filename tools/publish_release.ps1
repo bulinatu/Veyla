@@ -1,6 +1,6 @@
 # Builds the artifacts for a Veyla GitHub release.
 #
-#   powershell -File tools\publish_release.ps1 -Version 3.0.0-beta20 `
+#   powershell -File tools\publish_release.ps1 -Version 3.0.0-beta21 `
 #       -SigningKey C:\secure\veyla-release-key.b64 -Repo owner/name
 #
 # Produces:

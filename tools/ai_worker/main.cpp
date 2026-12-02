@@ -1,5 +1,7 @@
 #include "media/ai_worker_ipc.h"
+#include "media/ai_runtime.h"
 #include "media/amd_fsr.h"
+#include "media/fg_proxy.h"
 #include "media/nv_dlss_fg.h"
 #include "media/nv_dlss_sr.h"
 #include "media/nv_dlssnr.h"
@@ -161,6 +163,16 @@ std::wstring ArgValue(int argc, wchar_t** argv, const wchar_t* key) {
     return {};
 }
 
+int ArgInt(int argc, wchar_t** argv, const wchar_t* key, int fallback) {
+    const std::wstring value = ArgValue(argc, argv, key);
+    if (value.empty()) {
+        return fallback;
+    }
+    wchar_t* end = nullptr;
+    const long parsed = std::wcstol(value.c_str(), &end, 10);
+    return end == value.c_str() ? fallback : static_cast<int>(parsed);
+}
+
 bool DuplicateIntoMain(HANDLE source, HANDLE main_process, std::uint64_t* out) {
     if (!source || source == INVALID_HANDLE_VALUE || !main_process) {
         return false;
@@ -189,6 +201,23 @@ struct Session {
     int sr_out_w = 0;
     int sr_out_h = 0;
     int generated = 0;
+    int requested_multiplier = 2;
+    int effective_multiplier = 0;
+    int max_multiplier = 0;
+    bool sr_active = false;
+    bool dlaa_active = false;
+    bool proxy_present = false;
+    bool proxy_mapped = false;
+    bool proxy_ready = false;
+    bool proxy_error = false;
+    bool nr_runtime_present = false;
+    bool nr_runtime_valid = false;
+    bool nr_initialized = false;
+    bool nr_active = false;
+    bool nr_processing = false;
+    bool nr_error = false;
+    bool fallback = false;
+    std::string startup_detail;
     std::uint32_t free_sets = 0;
     std::vector<std::uint8_t> input;
     std::vector<std::uint8_t> scaled;
@@ -211,7 +240,11 @@ struct Session {
 
     bool Start(const Message& init, const std::wstring& ngx_dir,
                const std::wstring& nr_dir, const std::wstring& dlssg_dir,
-               const std::wstring& fsr_dir, std::string& detail) {
+               const std::wstring& fsr_dir, bool force_2x, bool proxy_files,
+               bool proxy_is_mapped, bool proxy_is_ready,
+               const std::string& proxy_detail,
+               const brp::media::runtime::AiRuntimeStatus& runtime,
+               std::string& detail) {
         input_w = init.i0;
         input_h = init.i1;
         sr_in_w = init.i2;
@@ -223,6 +256,27 @@ struct Session {
             detail = "invalid worker geometry";
             return false;
         }
+        requested_multiplier = std::clamp(init.i9, 2, 6);
+        if (proxy_is_mapped && !proxy_is_ready && requested_multiplier > 2) {
+            // A half-armed proxy hooks NGX globally and refuses CreateFeature.
+            // Fail this worker so the shell can relaunch it without the proxy
+            // on the signed 2x runtime.
+            detail = "proxy mapped but backend handshake failed; refusing "
+                     "to initialize NGX with a half-armed proxy";
+            return false;
+        }
+        this->proxy_present = proxy_files;
+        this->proxy_mapped = proxy_is_mapped;
+        this->proxy_ready = proxy_is_ready;
+        this->proxy_error = proxy_files && !proxy_is_ready;
+        if (!proxy_detail.empty()) {
+            startup_detail = "proxy: " + proxy_detail + "; ";
+        }
+        nr_runtime_present = runtime.nr.present;
+        nr_runtime_valid = runtime.nr.valid;
+        if (!runtime.nr.error.empty()) {
+            startup_detail += "nr: " + runtime.nr.error + "; ";
+        }
         if (!CreateNvidiaDevice(&device, &context, detail)) {
             return false;
         }
@@ -230,7 +284,11 @@ struct Session {
         // feature objects, so initialize it concurrently with SR/FG. This cuts
         // the serial startup path by roughly the NR worker launch time.
         std::future<bool> nr_future;
-        if (init.i10 != 0) {
+        if (init.i10 != 0 && !nr_runtime_valid) {
+            nr_error = true;
+            startup_detail += "nr: runtime validation failed; ";
+            Log("NR requested but the runtime did not validate; bypassing");
+        } else if (init.i10 != 0) {
             brp::media::NvDlssnr::Options options;
             options.style = std::clamp(init.i11, 0, 2);
             options.intensity = init.f0;
@@ -239,6 +297,10 @@ struct Session {
             options.skin_structure = init.f3;
             options.work_scale = init.f4 > 0.0f ? init.f4 : 1.0f;
             options.passes = std::max(1, init.i12);
+            // The AI worker owns the only DLSS-G proxy. The NR child is a
+            // separate nvngx.dll --live process and must never be a second
+            // proxy host.
+            options.inject_fg_proxy = false;
             nr = std::make_unique<brp::media::NvDlssnr>();
             const std::wstring dir = nr_dir;
             const int width = input_w;
@@ -248,6 +310,7 @@ struct Session {
                 if (!nr->Start((std::filesystem::path(dir) / L"nvngx.dll").wstring(), dir,
                                width, height, options, nr_detail)) {
                     Log(("NR unavailable: " + nr_detail).c_str());
+                    startup_detail += "nr start: " + nr_detail + "; ";
                     return false;
                 }
                 return true;
@@ -272,6 +335,7 @@ struct Session {
             }
             fsr->SetSharpness(init.f5);
             fsr->SetResetEachFrame(true);
+            sr_active = true;
         } else {
             sr = std::make_unique<brp::media::NvDlssSr>();
             if (!sr->LoadRuntime(ngx_dir, detail)) {
@@ -281,40 +345,83 @@ struct Session {
                                 init.i6, init.i7, detail)) {
                 return false;
             }
+            sr_active = true;
+            dlaa_active = init.i7 >= 5;
             if (init.i8 != 0) {
                 fg = std::make_unique<brp::media::NvDlssFg>();
-                if (!fg->Start(device, dlssg_dir, sr_out_w, sr_out_h, init.i9, detail,
-                               sr->device12())) {
-                    return false;
+                const bool official_only = force_2x && requested_multiplier > 2;
+                if (!fg->Start(device, dlssg_dir, sr_out_w, sr_out_h,
+                               requested_multiplier, detail, sr->device12(),
+                               official_only)) {
+                    if (official_only) {
+                        // A mapped-but-unarmed proxy can make NGX reject the
+                        // feature. Retry once on the signed official runtime;
+                        // this is the required 2x fallback, not a silent 4x.
+                        Log(("DLSS-G proxy path failed; retrying official 2x: " +
+                             detail)
+                                .c_str());
+                        fg->Stop();
+                        detail.clear();
+                        if (!fg->Start(device, dlssg_dir, sr_out_w, sr_out_h, 2, detail,
+                                       sr->device12(), true)) {
+                            return false;
+                        }
+                        proxy_error = true;
+                    } else {
+                        return false;
+                    }
                 }
                 generated = fg->actual_generated();
+                effective_multiplier = fg->effective_multiplier();
+                max_multiplier = fg->max_multiplier();
+                requested_multiplier = fg->requested_multiplier();
+                fallback = effective_multiplier > 0 &&
+                           requested_multiplier != effective_multiplier;
                 free_sets = (1u << fg->output_set_count()) - 1u;
             }
         }
         if (nr_future.valid()) {
             if (!nr_future.get()) {
                 nr.reset();
+                nr_error = true;
             }
         }
+        nr_initialized = nr != nullptr;
+        nr_active = nr != nullptr;
+        nr_processing = nr != nullptr;
         input.resize(static_cast<std::size_t>(input_w) * input_h * 4u);
         return true;
     }
 
-    bool Process(const std::vector<std::uint8_t>& source, bool reset,
+    bool Process(const std::vector<std::uint8_t>& source, bool reset, bool hdr,
                  std::string& detail, int* set, int* generated_out, float* nr_ms,
                  float* sr_ms, float* fg_ms) {
         *nr_ms = 0.0f;
         *sr_ms = 0.0f;
         *fg_ms = 0.0f;
         const std::uint8_t* sr_input = source.data();
-        if (nr) {
+        if (hdr && nr) {
+            // HDR10/PQ input has no agreed NR guide space in this worker.
+            // Keep NR bypassed for the frame instead of feeding wrong data.
+            nr_processing = false;
+        } else if (nr && !nr->alive()) {
+            Log("NR worker exited; bypassing Neural Rendering for this session");
+            nr.reset();
+            nr_error = true;
+            nr_active = false;
+            nr_processing = false;
+        }
+        if (nr && !hdr) {
             const double started = NowMs();
             std::string nr_detail;
             if (nr->Process(source.data(), input_w, input_h, nr_out, nr_detail) &&
                 nr_out.size() == source.size()) {
                 sr_input = nr_out.data();
+                nr_processing = true;
             } else {
                 Log(("NR fallback: " + nr_detail).c_str());
+                nr_error = true;
+                nr_processing = false;
             }
             *nr_ms = static_cast<float>(NowMs() - started);
         }
@@ -370,7 +477,6 @@ struct Session {
 
 int wmain(int argc, wchar_t** argv) {
     ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
-    ::timeBeginPeriod(1);
     const std::wstring pipe_name = ArgValue(argc, argv, L"--pipe");
     const std::wstring shm_name = ArgValue(argc, argv, L"--shm");
     const std::wstring log_path = ArgValue(argc, argv, L"--log");
@@ -381,6 +487,12 @@ int wmain(int argc, wchar_t** argv) {
         // Older engines only passed --nr-dir. Keep that layout working for a
         // mixed development folder; the RC package always passes both.
         dlssg_dir = nr_dir;
+    }
+    std::wstring fg_proxy_dir = ArgValue(argc, argv, L"--fg-proxy-dir");
+    const bool sm86_proxy = ArgInt(argc, argv, L"--sm86-proxy", 0) != 0;
+    const int fg_multiplier_arg = ArgInt(argc, argv, L"--fg-multiplier", 2);
+    if (fg_proxy_dir.empty()) {
+        fg_proxy_dir = nr_dir;
     }
     const std::wstring fsr_dir = ArgValue(argc, argv, L"--fsr-dir");
     const std::wstring pid_text = ArgValue(argc, argv, L"--main-pid");
@@ -433,9 +545,55 @@ int wmain(int argc, wchar_t** argv) {
         Log("worker init message missing");
         return 2;
     }
+    wchar_t exe_path[MAX_PATH] = {};
+    ::GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+    const std::wstring install_dir =
+        std::filesystem::path(exe_path).parent_path().wstring();
+    const brp::media::runtime::AiRuntimeStatus runtime =
+        brp::media::runtime::InspectAiRuntime(install_dir, nr_dir);
+    std::error_code proxy_ec;
+    const bool proxy_present =
+        runtime.proxy.present ||
+        (std::filesystem::exists(std::filesystem::path(fg_proxy_dir) / L"fg" /
+                                     L"winmm.dll",
+                                 proxy_ec) &&
+         std::filesystem::exists(std::filesystem::path(fg_proxy_dir) / L"fg" /
+                                     L"dlssg_sm86" / L"runtime" /
+                                     L"nvngx_dlssg.dll",
+                                 proxy_ec));
+    const bool wants_mfg = sm86_proxy && message.i8 != 0 && message.i9 > 2;
+    bool proxy_mapped = false;
+    bool proxy_ready = false;
+    std::string proxy_detail;
+    if (wants_mfg) {
+        // This must happen before NvDlssSr::LoadRuntime/NGX initialization.
+        // The proxy package is loaded from fg\winmm.dll when it is the first
+        // winmm in the process, otherwise from the renamed copy. The first
+        // timer call below is deliberately after the map so the proxy sees a
+        // clean winmm state.
+        proxy_mapped = brp::media::LoadDlssgProxy(fg_proxy_dir, proxy_detail);
+    }
+    // The proxy's forwarded winmm path is armed before the first timer call.
+    // Steady-state processing still gets the 1 ms timer resolution.
+    ::timeBeginPeriod(1);
+    if (wants_mfg && proxy_mapped) {
+        proxy_ready =
+            brp::media::EnsureDlssgProxyReady(fg_proxy_dir, 3000, proxy_detail);
+        Log(("fgproxy: mapped=1 ready=" + std::to_string(proxy_ready ? 1 : 0) +
+             " detail=" + proxy_detail)
+                .c_str());
+    } else if (wants_mfg) {
+        Log(("fgproxy: mapped=0 ready=0 detail=" + proxy_detail).c_str());
+    }
+    if (fg_multiplier_arg > 2 && message.i9 != fg_multiplier_arg) {
+        Log("fg-multiplier argument differs from Init; Init is authoritative");
+    }
+
     Session session;
     std::string detail;
-    if (!session.Start(message, ngx_dir, nr_dir, dlssg_dir, fsr_dir, detail)) {
+    if (!session.Start(message, ngx_dir, nr_dir, dlssg_dir, fsr_dir,
+                       wants_mfg && !proxy_ready, proxy_present, proxy_mapped,
+                       proxy_ready, proxy_detail, runtime, detail)) {
         Message error = brp::media::aiipc::Make(MsgType::Error, message.session);
         error.i0 = 1;
         std::snprintf(error.text, sizeof(error.text), "%s", detail.c_str());
@@ -445,15 +603,48 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     Message ready = brp::media::aiipc::Make(MsgType::Ready, message.session);
-    ready.i0 = session.sr_out_w;
-    ready.i1 = session.sr_out_h;
-    ready.i2 = session.generated;
-    ready.i3 = session.fg ? 1 : 0;
-    ready.i4 = 1;
-    ready.i5 = session.nr ? 1 : 0;
-    ready.i6 = 1;
-    ready.i7 = session.fg ? session.fg->output_set_count()
-                          : (session.fsr ? 1 : session.sr->output_slot_count());
+    using namespace brp::media::aiipc;
+    SetReadyField(ready, ready::kSrWidth, session.sr_out_w);
+    SetReadyField(ready, ready::kSrHeight, session.sr_out_h);
+    SetReadyField(ready, ready::kGenerated, session.generated);
+    SetReadyField(ready, ready::kFgActive, session.fg ? 1 : 0);
+    SetReadyField(ready, ready::kWorkerReady, 1);
+    SetReadyField(ready, ready::kNrInitialized, session.nr_initialized ? 1 : 0);
+    SetReadyField(ready, ready::kOk, 1);
+    SetReadyField(ready, ready::kOutputSets,
+                  session.fg ? session.fg->output_set_count()
+                             : (session.fsr ? 1 : session.sr->output_slot_count()));
+    SetReadyField(ready, ready::kProxyPresent, session.proxy_present ? 1 : 0);
+    SetReadyField(ready, ready::kProxyMapped, session.proxy_mapped ? 1 : 0);
+    SetReadyField(ready, ready::kProxyReady, session.proxy_ready ? 1 : 0);
+    SetReadyField(ready, ready::kRequested, session.requested_multiplier);
+    SetReadyField(ready, ready::kEffective, session.effective_multiplier);
+    SetReadyField(ready, ready::kFsr, session.use_fsr ? 1 : 0);
+    SetReadyField(ready, ready::kMax, session.max_multiplier);
+    SetReadyField(ready, ready::kNrActive, session.nr_active ? 1 : 0);
+    SetReadyField(ready, ready::kNrChildPid,
+                  session.nr ? static_cast<std::int32_t>(session.nr->worker_pid())
+                             : 0);
+    SetReadyField(ready, ready::kNrProcessing, session.nr_processing ? 1 : 0);
+    SetReadyField(ready, ready::kSrActive, session.sr_active ? 1 : 0);
+    SetReadyField(ready, ready::kDlaaActive, session.dlaa_active ? 1 : 0);
+    SetReadyField(ready, ready::kDlssgActive, session.fg ? 1 : 0);
+    const bool mfg_active = session.fg && session.effective_multiplier > 2 &&
+                            (session.proxy_ready || !wants_mfg);
+    SetReadyField(ready, ready::kMfgActive, mfg_active ? 1 : 0);
+    const int pipeline_mode = (session.sr_active ? 1 : 0) |
+                              (session.fg ? 2 : 0) | (session.nr_active ? 4 : 0);
+    SetReadyField(ready, ready::kPipelineMode, pipeline_mode);
+    SetReadyField(ready, ready::kNrRuntimePresent,
+                  session.nr_runtime_present ? 1 : 0);
+    SetReadyField(ready, ready::kNrRuntimeValid, session.nr_runtime_valid ? 1 : 0);
+    SetReadyField(ready, ready::kProxyError, session.proxy_error ? 1 : 0);
+    SetReadyField(ready, ready::kNrError, session.nr_error ? 1 : 0);
+    SetReadyField(ready, ready::kFallback, session.fallback ? 1 : 0);
+    if (!session.startup_detail.empty() || !proxy_detail.empty()) {
+        std::snprintf(ready.text, sizeof(ready.text), "%s%s",
+                      session.startup_detail.c_str(), proxy_detail.c_str());
+    }
     if (session.fg) {
         for (int set = 0; set < session.fg->output_set_count(); ++set) {
             const int count = std::min(session.fg->output_count(set), 1 + brp::media::aiipc::kMaxGenerated);
@@ -484,14 +675,20 @@ int wmain(int argc, wchar_t** argv) {
             }
         }
     }
-    ready.i13 = session.use_fsr ? 1 : 0;
     if (!WriteMessage(pipe, ready)) {
         return 2;
     }
     {
-        char line[160];
-        std::snprintf(line, sizeof(line), "ready fsr=%d nr=%d sr_async=1",
-                      session.use_fsr ? 1 : 0, session.nr ? 1 : 0);
+        char line[320];
+        std::snprintf(line, sizeof(line),
+                      "ready fsr=%d nr=%d sr_async=1 requested=%d effective=%d "
+                      "max=%d generated=%d proxy_present=%d proxy_mapped=%d "
+                      "proxy_ready=%d fallback=%d",
+                      session.use_fsr ? 1 : 0, session.nr ? 1 : 0,
+                      session.requested_multiplier, session.effective_multiplier,
+                      session.max_multiplier, session.generated,
+                      session.proxy_present ? 1 : 0, session.proxy_mapped ? 1 : 0,
+                      session.proxy_ready ? 1 : 0, session.fallback ? 1 : 0);
         Log(line);
     }
     LogMemory(session.device, "ready");
@@ -541,8 +738,9 @@ int wmain(int argc, wchar_t** argv) {
                 float sr_ms = 0.0f;
                 float fg_ms = 0.0f;
                 std::string process_detail;
-                if (!session.Process(session.input, command.i3 != 0, process_detail,
-                                     &set, &generated, &nr_ms, &sr_ms, &fg_ms)) {
+                if (!session.Process(session.input, command.i3 != 0,
+                                     command.i4 != 0, process_detail, &set,
+                                     &generated, &nr_ms, &sr_ms, &fg_ms)) {
                     Message error = brp::media::aiipc::Make(MsgType::Error, session_id,
                                                             command.frame_id);
                     error.i0 = 2;
@@ -558,6 +756,8 @@ int wmain(int argc, wchar_t** argv) {
                 pair.i1 = generated;
                 pair.i2 = session.fg ? static_cast<int>(PairKind::FrameGeneration)
                                      : static_cast<int>(PairKind::SuperResolution);
+                pair.i3 = session.nr_active ? 1 : 0;
+                pair.i4 = session.nr_processing ? 1 : 0;
                 pair.f0 = nr_ms;
                 pair.f1 = sr_ms;
                 pair.f2 = fg_ms;

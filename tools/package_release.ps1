@@ -205,21 +205,34 @@ foreach ($dll in @("vcruntime140.dll", "vcruntime140_1.dll", "vcruntime140_threa
 }
 
 # --- readme -----------------------------------------------------------------
-$readme = @"
-Veyla 3.0.0 beta 20 - Release Candidate
-========================================
+Copy-Item -LiteralPath (Join-Path $root "scripts\install-ai-runtime.ps1") `
+    -Destination (Join-Path $dest "install-ai-runtime.ps1") -Force
 
-Release Candidate notes
------------------------
-- Adaptive transport: the Takion receive window and compressed queue scale with
-  bitrate/stream rate, so a short Wi-Fi burst no longer collapses the bitrate.
-- DLSS SR retries a transient init failure; DLSS-G runs only with a successful
-  SR output.
-- Optional Windows power optimization with a reversible Revert action.
-- The dock/subnav card surface, logging levels and captures from beta 19 are
-  included.
-- The AI worker is a disposable process per Remote Play session.
+$readme = @"
+Veyla 3.0.0 beta 21 - Pre-release
+=================================
+
+Pre-release notes
+-----------------
+- The AI Worker now owns the entire AI runtime lifecycle, including the
+  optional DLSSG-SM86 proxy, DLSS Super Resolution, DLSS-G and Neural
+  Rendering orchestration.
+- Feature status shown in the UI comes from the Worker. Requested, effective,
+  maximum and generated frame counts are reported separately; a multiplier is
+  never marked active merely because the proxy file exists.
+- The proxy is loaded before NGX initialization and only on SM75/SM86
+  (RTX 20/30). RTX 40 is excluded unless the user explicitly supplies a
+  validated SM89-capable runtime; RTX 50 uses native NVIDIA MFG.
+- Neural Rendering is optional and independently bypassable. The Worker
+  manages its NeuralScreen child, monitors it and never injects the MFG proxy
+  into that child.
+- Optional user runtimes can be dropped into
+  %APPDATA%\BetterRemotePlayNext\runtime-import and are merged into
+  <install>\nr\native on the next start. Existing user files are preserved.
+  The included install-ai-runtime.ps1 does the same merge from a folder or ZIP:
+    powershell -File install-ai-runtime.ps1 -Source <runtime-folder-or-zip>
 - Release packaging includes only redistributable runtimes and their notices.
+  The NeuralScreen worker/DLL and the SM86 proxy remain user-supplied.
 
 What changed in 3.0.0 beta 20
 -----------------------------
@@ -688,6 +701,34 @@ Open Font License.
 "@
 Set-Content -LiteralPath (Join-Path $dest "README.txt") -Value $readme -Encoding UTF8
 
+# --- optional AI runtime ----------------------------------------------------
+# NeuralScreen and the SM86 proxy are not redistributed by this project. A
+# written redistribution grant must be present before a package may include
+# them. Without that marker, the engine's runtime-import workflow is the only
+# supported path.
+$aiRedistributable = Test-Path -LiteralPath `
+    (Join-Path $root "third_party\neuralscreen\REDISTRIBUTION_OK") -PathType Leaf
+$aiSource = Join-Path $root "third_party\neuralscreen\native"
+if ($aiRedistributable -and (Test-Path -LiteralPath $aiSource -PathType Container)) {
+    $aiDest = Join-Path $dest "nr\native"
+    New-Item -ItemType Directory -Path $aiDest -Force | Out-Null
+    Get-ChildItem -LiteralPath $aiSource -Recurse -File |
+        Where-Object {
+            $_.Name -notlike '*.bak' -and
+            $_.Name -notlike '*.log' -and
+            $_.DirectoryName -notmatch '\\logs$'
+        } |
+        ForEach-Object {
+            $relative = $_.FullName.Substring($aiSource.Length).TrimStart('\', '/')
+            $target = Join-Path $aiDest $relative
+            New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force |
+                Out-Null
+            Copy-Item -LiteralPath $_.FullName -Destination $target -Force
+        }
+    Set-Content -LiteralPath (Join-Path $aiDest "VEYLA-REDISTRIBUTION.txt") `
+        -Value "Included under written redistribution permission." -Encoding UTF8
+}
+
 # --- RC package integrity ---------------------------------------------------
 # The package must not contain retired launchers, user-supplied runtimes or
 # developer-only probes. Fail instead of silently shipping them.
@@ -698,11 +739,15 @@ foreach ($pattern in @("veyla-classic.exe", "veyla-legacy.exe", "veyla-engine-*.
     $forbidden += Get-ChildItem -LiteralPath $dest -Recurse -File -Filter $pattern `
         -ErrorAction SilentlyContinue
 }
-foreach ($dir in @("nr", "nvidia-vfx")) {
+foreach ($dir in @("nvidia-vfx")) {
     $path = Join-Path $dest $dir
     if (Test-Path -LiteralPath $path) {
         $forbidden += Get-Item -LiteralPath $path
     }
+}
+$nrPath = Join-Path $dest "nr"
+if ((Test-Path -LiteralPath $nrPath) -and -not $aiRedistributable) {
+    $forbidden += Get-Item -LiteralPath $nrPath
 }
 if ($forbidden.Count -gt 0) {
     throw ("RC package contains forbidden entries: " +

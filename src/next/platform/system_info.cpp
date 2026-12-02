@@ -1,5 +1,7 @@
 #include "platform/system_info.h"
 
+#include "media/ai_runtime.h"
+
 #include <windows.h>
 
 #include <dxgi1_4.h>
@@ -7,6 +9,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <fstream>
 #include <iterator>
 #include <vector>
@@ -195,41 +198,39 @@ SystemInfo ProbeSystem() {
     info.exe_dir = ExeDirectory();
     const std::filesystem::path dir(info.exe_dir);
     std::error_code ec;
-    info.dlss_sr = std::filesystem::exists(dir / "nvngx_dlss.dll", ec);
-    info.nr_worker = false;
-    std::vector<std::filesystem::path> nr_candidates;
-    nr_candidates.push_back(dir / "nr" / "native");
-    nr_candidates.push_back(dir / ".." / ".." / "third_party" / "neuralscreen" /
-                            "native");
     std::error_code cwd_ec;
     const std::filesystem::path cwd = std::filesystem::current_path(cwd_ec);
-    if (!cwd_ec) {
-        nr_candidates.push_back(cwd / "third_party" / "neuralscreen" / "native");
-    }
-    bool proxy_available = false;
-    for (const auto& candidate : nr_candidates) {
-        std::error_code abs_ec;
-        const std::filesystem::path absolute =
-            std::filesystem::absolute(candidate, abs_ec);
-        const std::filesystem::path resolved = abs_ec ? candidate : absolute;
-        if (info.dlssg_dir.empty() &&
-            std::filesystem::exists(candidate / "nvngx_dlssg.dll", ec)) {
-            info.dlssg_dir = resolved.wstring();
-            info.dlss_fg = true;
-        }
-        if (std::filesystem::exists(candidate / "nvngx.dll", ec)) {
-            info.nr_dir = resolved.wstring();
-            info.nr_worker = true;
-        }
-        if (std::filesystem::exists(candidate / "fg" / "winmm.dll", ec) &&
-            std::filesystem::exists(candidate / "fg" / "dlssg_sm86" / "runtime" /
-                                        "nvngx_dlssg.dll",
-                                    ec)) {
-            proxy_available = true;
-        }
-    }
-    // The signed NVIDIA driver runtime is enough for 2x frame generation. It
-    // is preferred only when no packaged feature DLL is present.
+
+    const brp::media::runtime::AiRuntimeStatus ai =
+        brp::media::runtime::InspectAiRuntime(info.exe_dir);
+    info.dlss_sr = ai.dlss_sr_present;
+    info.nr_dir = ai.nr.dir;
+    info.nr_worker = ai.nr.present;
+    info.nr_runtime_valid = ai.nr.valid;
+    info.nr_error = ai.nr.error;
+    info.dlssg_dir = ai.dlssg_dir;
+    info.dlss_fg = ai.dlssg_present;
+    info.proxy_dir = ai.proxy.dir;
+    info.proxy_present = ai.proxy.present;
+    info.proxy_valid = ai.proxy.valid;
+    info.proxy_error = ai.proxy.error;
+    const bool rtx20 = info.gpu.name.find("RTX 20") != std::string::npos;
+    const bool rtx30 = info.gpu.name.find("RTX 30") != std::string::npos;
+    const bool rtx40 = info.gpu.name.find("RTX 40") != std::string::npos;
+    const bool rtx50_name = info.gpu.name.find("RTX 50") != std::string::npos;
+    // The recovered package is explicitly SM75/SM86. It has no SM89 (Ada)
+    // kernels, and the backend refuses CreateFeature on Ada with 0xBAD0000B.
+    // Do not map a known-incompatible proxy into the worker.
+    const char* rtx40_override = std::getenv("VEYLA_AI_SM86_RTX40");
+    const bool allow_rtx40 =
+        rtx40_override != nullptr && std::atoi(rtx40_override) != 0;
+    info.proxy_supported =
+        info.proxy_valid && info.gpu.nvidia && (rtx20 || rtx30 ||
+                                                (rtx40 && allow_rtx40)) &&
+        !rtx50_name;
+    // The signed NVIDIA driver runtime is enough for 2x frame generation. The
+    // proxy is only a candidate until the AI worker confirms its backend
+    // handshake; file presence alone must not be presented as active MFG.
     if (info.dlssg_dir.empty()) {
         const std::wstring core = NgxCoreDirectory();
         if (!core.empty() &&
@@ -240,13 +241,13 @@ SystemInfo ProbeSystem() {
         }
     }
     // Blackwell gets MFG from the signed driver runtime. Turing, Ampere and
-    // Ada need the optional SM86 proxy, which is a user-supplied runtime and
-    // is not part of the shipped package.
+    // Ada need the optional SM86 proxy, which is user-supplied.
     const bool rtx20_plus =
         info.gpu.nvidia && info.gpu.name.find("RTX") != std::string::npos;
     const bool rtx50 = info.gpu.name.find("RTX 50") != std::string::npos;
     info.dlss_fg_multi =
-        info.dlss_fg && rtx20_plus && (rtx50 || proxy_available);
+        info.dlss_fg && rtx20_plus &&
+        (rtx50 ? true : info.proxy_supported);
 
     // AMD FSR SDK 2.4: loader + upscaler + frame generation signed DLLs.
     std::vector<std::filesystem::path> fsr_candidates;

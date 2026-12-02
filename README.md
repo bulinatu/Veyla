@@ -21,8 +21,8 @@
 
 ---
 
-> **3.0.0 beta 20 is out:** 15 complete themes, 41 semantic color roles, a full
-> custom theme editor, FSR and a unified installer. [Download the beta](https://github.com/bulinatu/Veyla/releases/tag/v3.0.0-beta20).
+> **3.0.0 beta 21 is out:** 15 complete themes, 41 semantic color roles, a full
+> custom theme editor, FSR and a unified installer. [Download the beta](https://github.com/bulinatu/Veyla/releases/tag/v3.0.0-beta21).
 > The latest stable build remains [2.7.10](https://github.com/bulinatu/Veyla/releases/tag/v2.7.10).
 
 ---
@@ -41,7 +41,7 @@ You pair once, pick a preset, and press **Connect & Play**.
 The latest beta is the active pre-release line. The stable build remains the
 conservative choice if you want the older standalone package.
 
-| Capability | **3.0.0 beta 20** (pre-release) | **2.7.10** (latest stable) |
+| Capability | **3.0.0 beta 21** (pre-release) | **2.7.10** (latest stable) |
 |---|---|---|
 | Distribution | Unified per-user setup: install, update, repair and uninstall | Standalone ZIP + update executable |
 | Update safety | RSA-signed setup, manifest/hash verification, rollback and active-stream guard | In-app update flow with standalone update package |
@@ -49,16 +49,16 @@ conservative choice if you want the older standalone package.
 | Theme persistence | Custom themes saved and migrated; legacy `ui.palette` mapping | Not available |
 | UI | Light and dark themes, compact 5-column theme cards, smooth inertial scrolling | Legacy dark shell |
 | Upscaling | DLSS SR and AMD FSR 4.1.2 / 3.1.6 | DLSS SR only |
-| Frame generation | DLSS-G 2x clean path; 3x–6x with optional user-supplied SM86 proxy; FSR-G | DLSS-G 2x–6x legacy path |
+| Frame generation | DLSS-G 2x clean path; 3x–6x only with a validated user-supplied SM75/SM86 proxy (RTX 20/30); FSR-G | DLSS-G 2x–6x legacy path |
 | Neural Rendering | Optional external runtime; not bundled; UI reports unavailable until installed | Optional external runtime |
-| AI pipeline | Disposable per-session AI worker with fallback and worker diagnostics | Existing enhancement path |
+| AI pipeline | Worker-owned proxy/NGX/NR lifecycle with authoritative requested/effective/max/generated status | Existing enhancement path |
 | Transport | Adaptive receive window/queue and frame-buffer adaptation | Fixed transport/queue |
 | Diagnostics | Stream and AI-worker metrics, queue depth, drops, IDR and worker latency | Basic live stream diagnostics |
 | System tuning | Optional reversible Windows power optimization | Optimize preset |
 | Corresponding source | Published source archive with SHA-256 sidecar | Source repository only |
 
 > Beta features may still have known limitations. Read the
-> [beta release notes](docs/48-release-notes-3.0.0.md) and
+> [beta release notes](docs/49-release-notes-3.0.0-beta21.md) and
 > [known limitations](docs/KNOWN_LIMITATIONS.md) before installing.
 
 ## What you get
@@ -66,10 +66,15 @@ conservative choice if you want the older standalone package.
 **Picture**
 - 1080p60 by default, with a frame buffer of 0 - the lowest-latency path.
 - DLSS Super Resolution on RTX, or AMD FSR 4.1.2 / 3.1.6 on Radeon, to clean up and upscale the stream.
-- Native DLSS Frame Generation on DX12: 2x on RTX 40; higher multipliers
-  require the optional user-supplied SM86 proxy. FSR-G is available with FSR.
+- Native DLSS Frame Generation on DX12: official 2x on supported RTX GPUs.
+  RTX 50 keeps native MFG; RTX 20/30 can use a validated user-supplied
+  SM75/SM86 proxy for 3x-6x. RTX 40 is excluded unless a compatible SM89
+  runtime is explicitly supplied and accepted. FSR-G is available with FSR.
 - Optional Neural Rendering through a separately installed runtime. It is not
   bundled, and the UI reports it unavailable until the runtime is present.
+  Drop the extracted `native` folder into
+  `%APPDATA%\BetterRemotePlayNext\runtime-import` and restart; Veyla validates
+  and merges it into `nr\native` automatically.
 - Works with 30 fps games too: they stay 60 on the wire and frame generation
   keeps the motion smooth.
 
@@ -91,8 +96,8 @@ conservative choice if you want the older standalone package.
 
 ## Install
 
-1. Download **`Veyla-3.0.0-beta20-setup.exe`** and its `.sig` from
-   [Releases](../../releases/tag/v3.0.0-beta20). The stable 2.7.10 standalone
+1. Download **`Veyla-3.0.0-beta21-setup.exe`** and its `.sig` from
+   [Releases](../../releases/tag/v3.0.0-beta21). The stable 2.7.10 standalone
    build remains available from its own release for users who prefer it.
 2. Run the setup. The default per-user location is
    `%LOCALAPPDATA%\Programs\Veyla`; administrator rights are not required.
@@ -151,7 +156,7 @@ cmake --build build --config Release --parallel
 powershell -File tools\build_ui.ps1
 powershell -File tools\build_setup.ps1
 powershell -File tools\package_release.ps1 -NoZip
-powershell -File tools\build_installer.ps1 -Version 3.0.0-beta20 `
+powershell -File tools\build_installer.ps1 -Version 3.0.0-beta21 `
   -SigningKey C:\secure\veyla-release-key.b64
 # Optional release signing: add -AuthenticodeThumbprint <thumbprint>.
 # See docs/31-release-signing.md before publishing anything.
@@ -199,7 +204,7 @@ publish source or a build tree that contains them.
 - 150%/200% text scales are not exposed; the UI offers 90/100/110/125%.
 - HDR output and advanced display modes are not part of the validated beta
   path. See [`docs/KNOWN_LIMITATIONS.md`](docs/KNOWN_LIMITATIONS.md) and the
-  [beta release notes](docs/48-release-notes-3.0.0.md).
+  [beta release notes](docs/49-release-notes-3.0.0-beta21.md).
 
 ## Roadmap
 

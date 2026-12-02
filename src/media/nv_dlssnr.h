@@ -31,10 +31,11 @@ public:
         bool ui_correction = false;
         int passes = 1;             // cascade depth (Boost); the UI caps at 20, unlocked 9999
         float work_scale = 1.0f;    // 1.0 = full-res network, < 1 = Boost
-        // Inject the user-supplied DLSSG-SM86 proxy. It raises the multiplier
-        // ceiling above 2x, but replaces the official runtime. Callers that
-        // only need 2x can keep the NVIDIA-signed runtime for its numerics.
-        bool inject_fg_proxy = true;
+        // Inject the user-supplied DLSSG-SM86 proxy into the NR child. This is
+        // legacy-presenter only: the AI Worker owns its own proxy and must
+        // leave this false. Default false prevents an NR child from becoming
+        // an accidental second proxy host.
+        bool inject_fg_proxy = false;
     };
 
     NvDlssnr() = default;
@@ -65,6 +66,7 @@ public:
                  std::string& detail);
 
     bool ready() const { return ready_; }
+    bool alive() const;
     double last_ms() const { return last_ms_; }
     const std::string& status() const { return status_; }
     int width() const { return full_w_; }

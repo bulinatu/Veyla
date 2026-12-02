@@ -26,6 +26,17 @@ bool DlssgProxyLoaded();
 // unpatched 310.9 runtime and return 0xBAD0000C.
 bool DlssgProxyReady();
 
+// Variant for callers that know the feature directory. Checks the proxy's
+// per-process log beside fg\ as well as beside the executable.
+bool DlssgProxyReadyIn(const std::wstring& feature_dir);
+
+// Path of the module that was actually mapped (the original fg\winmm.dll, the
+// renamed copy, or a writable cache copy).
+const std::wstring& DlssgProxyPath();
+
+// Last loader/readiness detail, retained so the worker can report it.
+const std::string& DlssgProxyDetail();
+
 // Wait up to timeout_ms for the backend handshake and report exactly what was
 // found when it did not complete. Does not call winmm exports itself.
 bool EnsureDlssgProxyReady(const std::wstring& feature_dir, int timeout_ms,

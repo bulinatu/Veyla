@@ -42,12 +42,19 @@ struct SystemInfo {
     std::vector<DisplayInfo> displays;
     bool dlss_sr = false;
     bool nr_worker = false;
+    bool nr_runtime_valid = false;
+    std::string nr_error;
     bool dlss_fg = false;
     bool dlss_fg_multi = false;
+    bool proxy_present = false;
+    bool proxy_valid = false;
+    bool proxy_supported = false;
+    std::string proxy_error;
     bool fsr_sr = false;
     bool fsr_fg = false;
     std::wstring fsr_dir;
     std::wstring nr_dir;
+    std::wstring proxy_dir;
     // Folder that contains nvngx_dlssg.dll. Usually the NVIDIA driver's NGX
     // core directory; a packaged NeuralScreen runtime can override it.
     std::wstring dlssg_dir;

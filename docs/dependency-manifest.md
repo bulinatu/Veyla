@@ -1,4 +1,4 @@
-# Dependency manifest - Veyla 3.0.0-beta20 RC
+# Dependency manifest - Veyla 3.0.0-beta21 pre-release
 
 Status: **technical RC dependency audit complete**. The package can be built,
 installed and started from the folder; distribution still requires the AGPL
@@ -9,7 +9,7 @@ developer path, a build tree or `PATH`.
 
 | Component | Version / source | Ships? | License / notice | If unavailable |
 |---|---|---|---|---|
-| `veyla.exe` | Rust/GPUI launcher, `ui/Cargo.toml` 3.0.0-beta20 | yes | project code; GPUI Apache-2.0; Rust MIT/Apache-2.0 | app cannot start |
+| `veyla.exe` | Rust/GPUI launcher, `ui/Cargo.toml` 3.0.0-beta21 | yes | project code; GPUI Apache-2.0; Rust MIT/Apache-2.0 | app cannot start |
 | `veyla-engine.exe` | C++20 engine, CMake target `veyla-engine` | yes | project code; contains chiaki-ng AGPL-3.0-only-OpenSSL | app cannot stream |
 | `veyla-ai-worker.exe` | disposable per-session AI worker | yes | project code | in-process fallback remains |
 | `veyla-setup.exe` | GPUI unified installer from `installer/`; copied into the install folder | installed | project code; RSA-signed payload manifest and setup hash | app runs; updates/repair/uninstall unavailable until the latest setup is downloaded |
@@ -39,8 +39,8 @@ developer path, a build tree or `PATH`.
 
 | Runtime | License / reason | How to provide | Behavior without it |
 |---|---|---|---|
-| NeuralScreen worker (`nvngx.dll`, `nvngx_dlssnr.dll`, Spout DLLs) | **PolyForm Strict 1.0.0**, noncommercial and no redistribution without permission; `nvngx_dlssnr.dll` is a signature-mismatched 310.8 build | user installs the NeuralScreen package and points `BRP_NR_DIR` at it, or uses `scripts/install-nr-runtime.ps1` in a developer tree | Neural Rendering is reported unavailable; DLSS SR and DLSS-G 2x from the NVIDIA driver remain available |
-| SM86 frame-generation proxy (`fg\winmm.dll`, `dlssg_sm86\*`) | NeuralScreen/third-party, no redistribution grant | same as above | DLSS-G stays at the driver-supported 2x; no 3x-6x |
+| NeuralScreen worker (`nvngx.dll`, `nvngx_dlssnr.dll`, Spout DLLs) | **PolyForm Strict 1.0.0**, noncommercial and no redistribution without permission; `nvngx_dlssnr.dll` is a signature-mismatched 310.8 build | user installs the NeuralScreen package and either drops its native folder into `%APPDATA%\BetterRemotePlayNext\runtime-import` or uses `scripts/install-ai-runtime.ps1`; `BRP_NR_DIR` remains an advanced override | Neural Rendering is reported unavailable; DLSS SR and DLSS-G 2x from the NVIDIA driver remain available |
+| SM86 frame-generation proxy (`fg\winmm.dll`, `dlssg_sm86\*`) | NeuralScreen/third-party, no redistribution grant | same as above | DLSS-G stays at the driver-supported 2x; no 3x-6x. RTX 40 is excluded because the recovered package has no SM89 backend; RTX 20/30 are the supported candidate architectures |
 | NVIDIA VFX legacy runtime | NVIDIA proprietary; the app no longer consumes it | developer-only probes | no effect; it is not packaged |
 | TensorRT/RIFE weights | external; per-GPU engines | not part of 3.0 | RIFE is not used by the packaged app |
 

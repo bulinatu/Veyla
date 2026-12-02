@@ -32,6 +32,9 @@ public:
         int fg_multiplier = 2;
         bool frame_generation = false;
         bool neural_render = false;
+        // The proxy must be mapped by the worker itself, before NGX init. The
+        // main process no longer maps it in production.
+        bool sm86_proxy = false;
         bool use_fsr = false;
         int fsr_quality = 2;
         int fsr_variant = 0;
@@ -47,9 +50,39 @@ public:
         std::wstring ngx_dir;
         std::wstring nr_dir;
         std::wstring dlssg_dir;
+        std::wstring fg_proxy_dir;
         std::wstring fsr_dir;
         std::wstring log_dir;
         std::uint64_t session = 0;
+    };
+
+    // Worker-authoritative state from Ready. The shell must not infer any of
+    // these from DLL presence or from its own process.
+    struct Status {
+        bool worker_ready = false;
+        bool sr_active = false;
+        bool dlaa_active = false;
+        bool dlssg_active = false;
+        bool mfg_active = false;
+        bool proxy_present = false;
+        bool proxy_mapped = false;
+        bool proxy_ready = false;
+        bool proxy_error = false;
+        bool nr_runtime_present = false;
+        bool nr_runtime_valid = false;
+        bool nr_initialized = false;
+        bool nr_active = false;
+        bool nr_processing = false;
+        bool nr_error = false;
+        bool fsr_active = false;
+        bool fallback = false;
+        int requested_multiplier = 2;
+        int effective_multiplier = 2;
+        int max_multiplier = 2;
+        int generated = 0;
+        int nr_child_pid = 0;
+        int pipeline_mode = 0;
+        std::string detail;
     };
 
     struct Output {
@@ -57,6 +90,8 @@ public:
         std::int32_t set = 0;
         std::int32_t generated = 0;
         std::int32_t kind = 0;
+        bool nr_active = false;
+        bool nr_processing = false;
         HANDLE handles[aiipc::kMaxGenerated + 1] = {};
         int handle_count = 0;
         float nr_ms = 0.0f;
@@ -80,6 +115,7 @@ public:
     DWORD worker_pid() const { return process_id_; }
     std::uint64_t session() const { return config_.session; }
     const std::string& error() const { return error_; }
+    const Status& status() const { return status_; }
     const Config& config() const { return config_; }
     double last_submit_ms() const { return last_submit_ms_; }
     double startup_ms() const { return startup_ms_; }
@@ -93,6 +129,7 @@ private:
     void CloseHandles();
 
     Config config_{};
+    Status status_{};
     HANDLE process_ = nullptr;
     HANDLE job_ = nullptr;
     HANDLE pipe_ = INVALID_HANDLE_VALUE;

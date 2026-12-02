@@ -41,6 +41,7 @@ bool AiWorkerClient::Start(const Config& config, std::string& detail) {
     Stop();
     config_ = config;
     error_.clear();
+    status_ = {};
     failed_ = false;
     submitted_ = 0;
     outputs_ = 0;
@@ -141,8 +142,12 @@ bool AiWorkerClient::Start(const Config& config, std::string& detail) {
                            std::to_wstring(config_.session) + L" --ngx-dir " +
                            Quote(config_.ngx_dir) + L" --nr-dir " +
                            Quote(config_.nr_dir) + L" --dlssg-dir " +
-                           Quote(config_.dlssg_dir) + L" --fsr-dir " +
-                           Quote(config_.fsr_dir);
+                           Quote(config_.dlssg_dir) + L" --fg-proxy-dir " +
+                           Quote(config_.fg_proxy_dir) + L" --sm86-proxy " +
+                           std::to_wstring(config_.sm86_proxy ? 1 : 0) +
+                           L" --fg-multiplier " +
+                           std::to_wstring(std::clamp(config_.fg_multiplier, 2, 6)) +
+                           L" --fsr-dir " + Quote(config_.fsr_dir);
     if (!log_path.empty()) {
         command += L" --log " + Quote(log_path);
     }
@@ -249,6 +254,31 @@ bool AiWorkerClient::Start(const Config& config, std::string& detail) {
         Stop();
         return false;
     }
+    auto field = [&ready](int index) { return aiipc::ReadyField(ready, index); };
+    status_.worker_ready = field(aiipc::ready::kWorkerReady) != 0;
+    status_.sr_active = field(aiipc::ready::kSrActive) != 0;
+    status_.dlaa_active = field(aiipc::ready::kDlaaActive) != 0;
+    status_.dlssg_active = field(aiipc::ready::kDlssgActive) != 0;
+    status_.mfg_active = field(aiipc::ready::kMfgActive) != 0;
+    status_.proxy_present = field(aiipc::ready::kProxyPresent) != 0;
+    status_.proxy_mapped = field(aiipc::ready::kProxyMapped) != 0;
+    status_.proxy_ready = field(aiipc::ready::kProxyReady) != 0;
+    status_.proxy_error = field(aiipc::ready::kProxyError) != 0;
+    status_.nr_runtime_present = field(aiipc::ready::kNrRuntimePresent) != 0;
+    status_.nr_runtime_valid = field(aiipc::ready::kNrRuntimeValid) != 0;
+    status_.nr_initialized = field(aiipc::ready::kNrInitialized) != 0;
+    status_.nr_active = field(aiipc::ready::kNrActive) != 0;
+    status_.nr_processing = field(aiipc::ready::kNrProcessing) != 0;
+    status_.nr_error = field(aiipc::ready::kNrError) != 0;
+    status_.fsr_active = field(aiipc::ready::kFsr) != 0;
+    status_.fallback = field(aiipc::ready::kFallback) != 0;
+    status_.requested_multiplier = field(aiipc::ready::kRequested);
+    status_.effective_multiplier = field(aiipc::ready::kEffective);
+    status_.max_multiplier = field(aiipc::ready::kMax);
+    status_.generated = field(aiipc::ready::kGenerated);
+    status_.nr_child_pid = field(aiipc::ready::kNrChildPid);
+    status_.pipeline_mode = field(aiipc::ready::kPipelineMode);
+    status_.detail = ready.text;
     std::memcpy(duplicated_handles_, ready.handles, sizeof(duplicated_handles_));
     for (int i = 0; i < aiipc::kMaxHandles; ++i) {
         handles_[i] = reinterpret_cast<HANDLE>(duplicated_handles_[i]);
@@ -314,6 +344,7 @@ void AiWorkerClient::Stop() {
     }
     process_id_ = 0;
     active_ = false;
+    status_ = {};
     next_slot_ = 0;
     shm_bytes_ = 0;
     std::memset(duplicated_handles_, 0, sizeof(duplicated_handles_));
@@ -387,6 +418,8 @@ bool AiWorkerClient::Poll(Output& output) {
                 output.set = message.i0;
                 output.generated = std::clamp(message.i1, 0, aiipc::kMaxGenerated);
                 output.kind = message.i2;
+                output.nr_active = message.i3 != 0;
+                output.nr_processing = message.i4 != 0;
                 output.nr_ms = message.f0;
                 output.sr_ms = message.f1;
                 output.fg_ms = message.f2;

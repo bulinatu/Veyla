@@ -67,6 +67,8 @@ std::vector<std::uint8_t> MakeFrame(int width, int height, int phase) {
 int main(int argc, char** argv) {
     const bool nr = argc > 1 && std::string(argv[1]) == "--nr";
     const bool fsr = argc > 1 && std::string(argv[1]) == "--fsr";
+    const bool proxy = argc > 1 && std::string(argv[1]) == "--proxy";
+    const int multiplier = proxy ? 4 : 2;
     const std::wstring exe_dir = ExeDirectory();
     brp::media::AiWorkerClient::Config config;
     config.input_w = 1920;
@@ -77,8 +79,9 @@ int main(int argc, char** argv) {
     config.sr_out_h = 1440;
     config.preset = 11;
     config.quality = 2;
-    config.fg_multiplier = 2;
+    config.fg_multiplier = multiplier;
     config.frame_generation = !fsr;
+    config.sm86_proxy = proxy;
     config.neural_render = nr;
     config.use_fsr = fsr;
     config.fsr_quality = 1;
@@ -89,10 +92,16 @@ int main(int argc, char** argv) {
                         .wstring();
     config.worker_exe = (std::filesystem::path(exe_dir) / L"veyla-ai-worker.exe").wstring();
     config.ngx_dir = exe_dir;
+    if (!std::filesystem::exists(std::filesystem::path(exe_dir) / L"nvngx_dlss.dll")) {
+        config.ngx_dir =
+            (std::filesystem::path(exe_dir).parent_path() / L"Release").wstring();
+    }
     config.nr_dir = (std::filesystem::path(exe_dir) / ".." / ".." / "third_party" /
                      "neuralscreen" / "native")
                         .lexically_normal()
                         .wstring();
+    config.dlssg_dir = config.nr_dir;
+    config.fg_proxy_dir = config.nr_dir;
     config.log_dir = (std::filesystem::temp_directory_path() / "opencode" / "phase25")
                          .wstring();
     std::error_code ec;
@@ -112,6 +121,18 @@ int main(int argc, char** argv) {
         return 3;
     }
     std::printf("[probe] worker pid=%lu\n", client.worker_pid());
+    {
+        const auto& status = client.status();
+        std::printf(
+            "[probe] status ready=%d sr=%d fg=%d proxy_present=%d mapped=%d "
+            "ready=%d requested=%d effective=%d max=%d generated=%d nr=%d detail=%s\n",
+            status.worker_ready ? 1 : 0, status.sr_active ? 1 : 0,
+            status.dlssg_active ? 1 : 0, status.proxy_present ? 1 : 0,
+            status.proxy_mapped ? 1 : 0, status.proxy_ready ? 1 : 0,
+            status.requested_multiplier, status.effective_multiplier,
+            status.max_multiplier, status.generated, status.nr_active ? 1 : 0,
+            status.detail.c_str());
+    }
 
     bool ok = true;
     int pairs = 0;
@@ -164,6 +185,12 @@ int main(int argc, char** argv) {
         std::printf("[probe] pair frame=%llu set=%d generated=%d kind=%d handles=%d\n",
                     static_cast<unsigned long long>(output.frame_id), output.set,
                     output.generated, output.kind, output.handle_count);
+        if (proxy && output.generated < multiplier - 1) {
+            std::fprintf(stderr,
+                         "[probe] proxy requested %dx but worker returned %d generated\n",
+                         multiplier, output.generated);
+            ok = false;
+        }
         client.Consume(output.set, output.kind);
         ++pairs;
     }

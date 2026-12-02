@@ -141,7 +141,8 @@ private:
     // DLSS-G cannot present more frames than the panel can scan out. A 60 fps
     // source on a 240 Hz panel caps at 4x; 30 fps caps at 6x. Anything above
     // the cap is wasted work that only adds queueing delay.
-    int FgMultiplierCapFor(const AppSettings& settings, double content_fps = 0.0) const;
+    int FgMultiplierCapFor(const AppSettings& settings, double content_fps = 0.0,
+                           bool use_worker_status = true) const;
     int FgMultiplierCap() const;
     int EffectiveFgMultiplierFor(const AppSettings& settings,
                                  double content_fps = 0.0,
@@ -358,6 +359,7 @@ private:
     // Disposable per-session AI process. The in-process path remains the
     // fallback when the worker is unavailable or dies.
     bool StartAiWorker(int input_width, int input_height);
+    bool RestartAiWorker();
     void StopAiWorker();
     bool PollAiWorker();
     void SubmitAiWorker(const media::DecodedFrame& frame);

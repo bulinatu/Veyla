@@ -1,4 +1,4 @@
-# 21 - Release package (Veyla 3.0.0-beta20 RC)
+# 21 - Release package (Veyla 3.0.0-beta21 RC)
 
 `tools/package_release.ps1` builds the self-contained folder (and optional zip)
 from `build-perf/Release` plus `third_party/` runtimes.
@@ -8,7 +8,7 @@ cmake --build build-perf --config Release --target veyla-engine veyla-ai-worker 
 powershell -File tools\build_ui.ps1
 powershell -File tools\build_setup.ps1
 powershell -File tools\package_release.ps1 -NoZip
-powershell -File tools\build_installer.ps1 -Version 3.0.0-beta20 `
+powershell -File tools\build_installer.ps1 -Version 3.0.0-beta21 `
   -SigningKey <release-key.b64> `
   -AuthenticodeThumbprint <code-signing-thumbprint>
 ```
@@ -24,11 +24,11 @@ for certificate requirements, PFX usage, verification and key rotation.
 Outputs:
 
 - `dist/Veyla/` - the verified payload folder used to build the installer.
-- `dist/Veyla-3.0.0-beta20-setup.exe` - the supported signed installer.
-- `dist/Veyla-3.0.0-beta20-setup.exe.sig` - signed setup hash metadata.
-- `dist/Veyla-3.0.0-beta20-standalone.zip` - optional portable copy; not the
+- `dist/Veyla-3.0.0-beta21-setup.exe` - the supported signed installer.
+- `dist/Veyla-3.0.0-beta21-setup.exe.sig` - signed setup hash metadata.
+- `dist/Veyla-3.0.0-beta21-standalone.zip` - optional portable copy; not the
   supported install/update path.
-- `dist/Veyla-3.0.0-beta20-source.zip` - corresponding-source archive built
+- `dist/Veyla-3.0.0-beta21-source.zip` - corresponding-source archive built
   separately by `tools\make_source_package.ps1`; it is not embedded in the
   setup and is not uploaded by the packaging scripts.
 
@@ -46,7 +46,7 @@ pair. The archive is local until an authorized release is performed.
 | `veyla-engine.exe` | headless stream engine started by the launcher. | yes |
 | `veyla-ai-worker.exe` | disposable per-session AI worker. | yes |
 | `veyla-setup.exe` | unified installer, copied into the install folder by setup; owns install/update/repair/uninstall. | installed |
-| `version.txt` | installed version (`3.0.0-beta20`). | yes |
+| `version.txt` | installed version (`3.0.0-beta21`). | yes |
 | `README.txt` | user-facing setup, runtime and licensing summary. | yes |
 | `avcodec-63.dll`, `avformat-63.dll`, `avutil-61.dll`, `swresample-7.dll`, `swscale-10.dll` | BtbN FFmpeg 9.1 **LGPLv3** shared runtime. | yes |
 | `nvngx_dlss.dll` | signed NVIDIA DLSS SR feature runtime. | yes |
@@ -65,7 +65,13 @@ pair. The archive is local until an authorized release is performed.
   SM86 frame-generation proxy. Its PolyForm Strict license does not permit
   redistribution without permission, and the NR DLL is a signature-mismatched
   build. Neural Rendering remains supported when a user installs their own
-  runtime; DLSS-G 2x uses the signed NVIDIA driver runtime.
+  runtime; DLSS-G 2x uses the signed NVIDIA driver runtime. A user can drop the
+  extracted `native` folder into
+  `%APPDATA%\BetterRemotePlayNext\runtime-import`; the engine validates it and
+  merges it into `<install>\nr\native` without overwriting existing files.
+  `scripts/install-ai-runtime.ps1` exposes the same flow for a folder or ZIP.
+  The recovered proxy has SM75/SM86 kernels only; RTX 40 is not enabled by
+  default because the backend refuses SM89 with `0xBAD0000B`.
 - NVIDIA VFX legacy runtime (the app does not consume it).
 - probes, PDBs, import libraries, benchmark tools, local logs, settings,
   profiles, pairing data or machine-specific files.

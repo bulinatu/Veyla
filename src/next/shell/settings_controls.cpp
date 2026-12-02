@@ -405,10 +405,27 @@ float SettingsControls::FrameGeneration(float x, float y, float width) {
                        widgets_.Tokens().text_faint, 11.5f,
                        DWRITE_FONT_WEIGHT_MEDIUM);
         y += 42.0f;
-        if (!system_.dlss_fg_multi && settings_.ai.fg_multiplier > 2) {
+        if (!system_.proxy_present && settings_.ai.fg_multiplier > 2) {
             widgets_.Label(Rect(x, y, x + width, y + 36),
-                           L"SM86 proxy files are missing; 3x+ is forced and will "
-                           L"likely fail until the worker runtime is restored.",
+                           L"SM86 proxy files are missing; the worker will use "
+                           L"the official 2x runtime. Install the runtime to enable 3x-6x.",
+                           widgets_.Tokens().warning, 11.5f,
+                           DWRITE_FONT_WEIGHT_MEDIUM);
+            y += 38.0f;
+        } else if (system_.proxy_present && system_.proxy_valid &&
+                   !system_.proxy_supported && settings_.ai.fg_multiplier > 2) {
+            widgets_.Label(Rect(x, y, x + width, y + 36),
+                           L"This GPU is not covered by the SM75/SM86 proxy "
+                           L"(RTX 40 needs an SM89-capable runtime). Using official 2x.",
+                           widgets_.Tokens().warning, 11.5f,
+                           DWRITE_FONT_WEIGHT_MEDIUM);
+            y += 38.0f;
+        } else if (system_.proxy_present && !system_.proxy_valid &&
+                   settings_.ai.fg_multiplier > 2) {
+            widgets_.Label(Rect(x, y, x + width, y + 36),
+                           (L"SM86 proxy is invalid: " + Widen(system_.proxy_error) +
+                            L". The worker will use official 2x.")
+                               .c_str(),
                            widgets_.Tokens().warning, 11.5f,
                            DWRITE_FONT_WEIGHT_MEDIUM);
             y += 38.0f;

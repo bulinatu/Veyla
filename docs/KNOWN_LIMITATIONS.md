@@ -1,6 +1,31 @@
-# Known limitations - 3.0.0-beta20
+# Known limitations - 3.0.0-beta21
 
-## Release Candidate (3.0.0-beta20)
+## Pre-release (3.0.0-beta21)
+
+- **The SM75/SM86 proxy is only usable on RTX 20/30.** The recovered package
+  does not contain Ada/SM89 kernels. On this RTX 4090 test machine the proxy
+  backend refused `CreateFeature` with `0xBAD0000B`; Beta21 therefore excludes
+  RTX 40 by default and keeps the official 2x runtime. The RTX 30 proxy path
+  is implemented and gated, but no RTX 30 hardware was available for an actual
+  3x-6x output validation in this environment. Do not infer 4x/6x from the
+  selector alone.
+- **The worker is the authority.** The UI reports requested, effective,
+  maximum and generated counts from `veyla-ai-worker.exe`. A mapped proxy that
+  did not load `sm86_backend.dll` is reported as not ready and the Worker is
+  relaunched on official 2x.
+- **NeuralScreen remains user-supplied.** Its PolyForm Strict license does not
+  permit redistribution. The package contains no NR worker/DLL or proxy files;
+  `runtime-import` / `scripts/install-ai-runtime.ps1` provide the guided import.
+  NR was active in a four-frame synthetic Worker probe, not in a real stream.
+- **No real PS5 streaming validation was performed for Beta21.** The published
+  package is ready for controlled hardware validation, not a claim of a
+  completed live-session test.
+- **Authenticode signing remains pending.** No trusted code-signing certificate
+  was available; the setup is RSA-signed for the Veyla updater but not
+  Authenticode-trusted.
+- **AGPL source publication remains required** with the binaries. The source
+  archive is built and hashed before publication.
+
 
 - **Neural Rendering runtime is not bundled.** NeuralScreen's worker and
   `nvngx_dlssnr.dll` are licensed under PolyForm Strict 1.0.0 (noncommercial,

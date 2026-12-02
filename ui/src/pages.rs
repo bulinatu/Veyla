@@ -1512,7 +1512,17 @@ impl Root {
                 "Runs in-process on DX12; optical flow interpolates slow pans and fast pans repeat the real frame.",
             ));
             let multi = self.status.dlss_fg_multi;
-            let max_mult = if multi { 6 } else { 2 };
+            // The worker's negotiated ceiling wins over file-presence
+            // capabilities. A mapped proxy that did not arm reports max=2.
+            let max_mult = if self.status.dlssg_active
+                && self.status.fg_max_multiplier >= 2
+            {
+                self.status.fg_max_multiplier.clamp(2, 6)
+            } else if multi {
+                6
+            } else {
+                2
+            };
             let src_fps = self.settings.i("streaming.fps", 60).clamp(24, 240);
             let devices = self.devices();
             let display_hz = {
@@ -1628,6 +1638,48 @@ impl Root {
                 &[(0, "A"), (1, "B"), (2, "C")],
                 cx,
             ));
+            let runtime = if !self.status.proxy_present {
+                "SM86 proxy not installed; official 2x only".to_string()
+            } else if !self.status.proxy_supported {
+                "This GPU is not covered by the SM75/SM86 runtime; official 2x only"
+                    .to_string()
+            } else if !self.status.proxy_ready {
+                format!(
+                    "Proxy present but not armed: {}",
+                    if self.status.proxy_error.is_empty() {
+                        "worker did not complete the backend handshake"
+                    } else {
+                        self.status.proxy_error.as_str()
+                    }
+                )
+            } else {
+                format!(
+                    "SM86 proxy active; runtime max {}x",
+                    self.status.fg_max_multiplier.max(2)
+                )
+            };
+            fg_rows.push(widgets::kv("Runtime", runtime));
+            if self.status.dlssg_active {
+                fg_rows.push(widgets::kv(
+                    "Effective",
+                    format!(
+                        "{}x requested, {}x running, {} generated frame(s)",
+                        self.status.fg_requested_multiplier.max(2),
+                        self.status.fg_effective_multiplier.max(2),
+                        self.status.generated.max(0)
+                    ),
+                ));
+            }
+            if self.status.fallback_active {
+                fg_rows.push(widgets::kv(
+                    "Fallback",
+                    if self.status.fallback_reason.is_empty() {
+                        "Requested multiplier was not accepted".to_string()
+                    } else {
+                        self.status.fallback_reason.clone()
+                    },
+                ));
+            }
             if self.status.content_fps > 1.0 && self.status.content_fps < 45.0 {
                 let c = self.status.content_fps;
                 fg_rows.push(widgets::kv(
@@ -1664,14 +1716,26 @@ impl Root {
             .into_any_element()
     }
     pub(crate) fn page_neural(&self, cx: &mut Context<Self>) -> AnyElement {
-        let runtime_text = if self.status.nr_runtime {
-            if self.status.nr_ready {
-                format!("worker active - {:.1} ms", self.status.nr_ms)
-            } else {
-                "runtime present".to_string()
-            }
+        let runtime_text = if self.status.nr_active {
+            format!(
+                "worker active - pid {} - {:.1} ms",
+                self.status.nr_child_pid, self.status.nr_ms
+            )
+        } else if self.status.nr_runtime_valid {
+            "runtime validated; worker starts on the next stream".to_string()
+        } else if self.status.nr_runtime {
+            format!(
+                "runtime present but invalid{}",
+                if self.status.nr_error.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", self.status.nr_error)
+                }
+            )
         } else {
-            "runtime missing (nr\\native)".to_string()
+            "runtime missing - drop the NeuralScreen native folder into \
+             %APPDATA%\\BetterRemotePlayNext\\runtime-import and restart"
+                .to_string()
         };
         let neural = widgets::card_pad()
             .flex()
@@ -1699,6 +1763,21 @@ impl Root {
                     )
                     .child(widgets::chip("2D guides", theme::warning_u32())),
             )
+            .child(widgets::kv(
+                "AI worker",
+                if self.status.worker_ready {
+                    format!(
+                        "active - {}",
+                        if self.status.active_features.is_empty() {
+                            "idle".to_string()
+                        } else {
+                            self.status.active_features.clone()
+                        }
+                    )
+                } else {
+                    "not ready - safe fallback path".to_string()
+                },
+            ))
             .child(self.toggle_row(
                 "ai.neural_render",
                 "Neural rendering",

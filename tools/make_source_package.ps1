@@ -1,8 +1,8 @@
 # Builds a local corresponding-source archive for the Veyla release.
 #
 #   powershell -File tools\make_source_package.ps1 `
-#       -Version 3.0.0-beta20 `
-#       -Out dist\Veyla-3.0.0-beta20-source.zip
+#       -Version 3.0.0-beta21 `
+#       -Out dist\Veyla-3.0.0-beta21-source.zip
 #
 # The archive is never uploaded by this script. It contains the project source
 # snapshot, the pinned chiaki-ng base and its Veyla patch, the chiaki-ng

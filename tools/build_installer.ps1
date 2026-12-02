@@ -1,7 +1,7 @@
 # Builds the signed single-file Veyla installer from a packaged Veyla folder.
 #
 #   powershell -File tools\build_installer.ps1 `
-#       -Version 3.0.0-beta20 `
+#       -Version 3.0.0-beta21 `
 #       -SigningKey C:\secure\veyla-release-key.b64
 #
 # The installer is the only install/update/repair/uninstall engine. The ZIP

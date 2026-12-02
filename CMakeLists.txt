@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.25)
 project(BetterRemotePlay VERSION 3.0.0 LANGUAGES CXX)
 # The display/update string for the beta. The numeric project version stays
 # 3.0.0 so packaging and the delta keep the usual shape.
-set(BRP_APP_VERSION_STRING "3.0.0-beta20")
+set(BRP_APP_VERSION_STRING "3.0.0-beta21")
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -51,6 +51,7 @@ add_library(brp_media STATIC
     src/media/amd_fsr_fg.cpp
     src/media/nv_dlss_fg.cpp
     src/media/fg_proxy.cpp
+    src/media/ai_runtime.cpp
 src/media/ngx_state.cpp
     src/media/nv_of.cpp
     src/media/nv_vfx.cpp
@@ -70,7 +71,7 @@ target_include_directories(brp_media PRIVATE
     third_party/amd-fsr/framegeneration/include
     "${BRP_NGX_INCLUDE}")
 target_compile_definitions(brp_media PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
-target_link_libraries(brp_media PUBLIC d3d11 dxgi d3dcompiler d3d12 dwmapi)
+target_link_libraries(brp_media PUBLIC d3d11 dxgi d3dcompiler d3d12 dwmapi shell32 version)
 
 if (MSVC)
     target_compile_options(brp_media PRIVATE /W4 /permissive- /utf-8)
@@ -97,6 +98,21 @@ add_executable(ai_worker_probe tools/ai_worker_probe/main.cpp)
 target_link_libraries(ai_worker_probe PRIVATE brp_media)
 if (MSVC)
     target_compile_options(ai_worker_probe PRIVATE /W4 /permissive- /utf-8)
+endif()
+
+# Deterministic AI runtime/IPC tests. No GPU or NGX initialization.
+add_executable(ai_pipeline_tests tools/ai_pipeline_tests/main.cpp)
+target_link_libraries(ai_pipeline_tests PRIVATE brp_media)
+if (MSVC)
+    target_compile_options(ai_pipeline_tests PRIVATE /W4 /permissive- /utf-8)
+endif()
+
+add_executable(system_info_probe tools/system_info_probe/main.cpp
+    src/next/platform/system_info.cpp)
+target_include_directories(system_info_probe PRIVATE src/next src)
+target_link_libraries(system_info_probe PRIVATE brp_media)
+if (MSVC)
+    target_compile_options(system_info_probe PRIVATE /W4 /permissive- /utf-8)
 endif()
 target_compile_options(dx12_video_probe PRIVATE /Zi)
 target_link_options(dx12_video_probe PRIVATE /DEBUG)

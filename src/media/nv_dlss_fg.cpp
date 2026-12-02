@@ -124,8 +124,10 @@ bool NvDlssFg::Start(ID3D11Device* device, const std::wstring& feature_dir, int 
     width_ = width;
     height_ = height;
     official_only_ = official_only;
-    multiplier_ = official_only ? 2 : std::clamp(multiplier, 2, 6);
-    requested_multiplier_ = multiplier_;
+    requested_multiplier_ = std::clamp(multiplier, 2, 6);
+    // official_only is the safe 2x fallback. It must not silently claim the
+    // requested multiplier: callers publish requested and effective separately.
+    multiplier_ = official_only ? 2 : requested_multiplier_;
     const std::filesystem::path dir(feature_dir);
     const std::wstring core_dir = NgxCoreDirectory();
     std::filesystem::path feature = dir / L"nvngx_dlssg.dll";
@@ -153,10 +155,12 @@ bool NvDlssFg::Start(ID3D11Device* device, const std::wstring& feature_dir, int 
         ::AddDllDirectory(core_dir.c_str());
     }
     std::wstring core_path = core_dir + L"\\_nvngx.dll";
-    if (DlssgProxyLoaded() && !core_dir.empty()) {
+    if (DlssgProxyLoaded() && !official_only_ && !core_dir.empty()) {
         // The SM86 proxy is designed around the game-facing NGX loader. Load
         // it after the proxy so its load triggers the backend handshake,
-        // instead of bypassing it with _nvngx.dll.
+        // instead of bypassing it with _nvngx.dll. A failed proxy handshake
+        // takes the official _nvngx.dll path so its stale hooks cannot poison
+        // the 2x fallback.
         const std::wstring loader = core_dir + L"\\nvngx.dll";
         if (::GetFileAttributesW(loader.c_str()) != INVALID_FILE_ATTRIBUTES) {
             core_path = loader;
@@ -353,6 +357,14 @@ bool NvDlssFg::EnsureCore(std::string& detail) {
     if (!available) {
         detail = "NVIDIA DLSS-G is not available on this GPU/driver";
         return false;
+    }
+    if (official_only_) {
+        // The requested proxy was not accepted. Keep the signed NVIDIA 2x
+        // contract and report max=2, even if a stale proxy advertised more.
+        max_generated_ = 1;
+        multiplier_ = 2;
+        generated_ = 1;
+        return true;
     }
     max_generated_ = std::max(1u, max_generated);
     generated_ = std::clamp(multiplier_ - 1, 1, max_generated_);

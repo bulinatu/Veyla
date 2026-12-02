@@ -1,6 +1,6 @@
 [package]
 name = "veyla-setup"
-version = "3.0.0-beta20"
+version = "3.0.0-beta21"
 edition = "2021"
 rust-version = "1.90"
 description = "Veyla unified installer"

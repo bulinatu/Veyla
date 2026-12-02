@@ -6,6 +6,7 @@
 #include "media/nv_dlss_sr.h"
 #include "media/amd_fsr.h"
 #include "media/amd_fsr_fg.h"
+#include "media/ai_runtime.h"
 #include "media/fg_proxy.h"
 #include "media/nv_dlss_fg.h"
 #include "media/nv_dlssnr.h"
@@ -959,21 +960,29 @@ bool NextApp::Init() {
     // first thing support needs. The level is applied below, after the
     // summary, and then the Debug display list follows it.
     system_ = ProbeSystem();
-    if (system_.dlss_fg_multi && !system_.nr_dir.empty() &&
-        system_.gpu.name.find("RTX 50") == std::string::npos) {
-        // MFG on Turing/Ampere/Ada comes from the SM86 proxy, not the driver
-        // runtime. It must be mapped before DLSS SR initializes NGX; otherwise
-        // the capability parameters keep advertising a 2x ceiling.
-        std::string proxy_detail;
-        if (brp::media::LoadDlssgProxy(system_.nr_dir, proxy_detail)) {
-            LogPrintf(LogLevel::Info,
-                      "[next] DLSS-G MFG proxy loaded (SM75/SM86 kernels, up to 6x)");
-        } else {
-            system_.dlss_fg_multi = false;
-            LogPrintf(LogLevel::Warning,
-                      "[next] DLSS-G MFG proxy unavailable, staying at 2x: %s",
-                      proxy_detail.c_str());
+    // A user can drop the extracted NeuralScreen folder into runtime-import.
+    // Import is a merge, never an overwrite, and never runs for a folder that
+    // already carries the marker. This keeps the restricted runtime out of the
+    // installer while still giving users a guided, automatic install step.
+    {
+        std::string import_detail;
+        if (brp::media::runtime::AutoImportAiRuntime(system_.exe_dir, import_detail)) {
+            system_ = ProbeSystem();
+            LogPrintf(LogLevel::Info, "[ai-runtime] %s", import_detail.c_str());
+        } else if (system_.proxy_present || system_.nr_worker) {
+            LogPrintf(LogLevel::Info, "[ai-runtime] %s", import_detail.c_str());
         }
+    }
+    // The proxy is loaded by veyla-ai-worker.exe, the process that owns NGX
+    // and DLSS-G. Loading it here would create a second, unrelated proxy in
+    // the engine and make the UI report MFG for the wrong process.
+    if (system_.proxy_present && !system_.proxy_valid) {
+        LogPrintf(LogLevel::Warning, "[next] AI runtime invalid: %s",
+                  system_.proxy_error.c_str());
+    } else if (system_.proxy_present) {
+        LogPrintf(LogLevel::Info,
+                  "[next] DLSS-G MFG runtime present (worker-owned; proxy %s)",
+                  system_.proxy_valid ? "valid" : "invalid");
     }
     {
         const DisplayInfo* primary = nullptr;
@@ -1869,8 +1878,17 @@ float NextApp::ContentWidth() const {
     return logical_width_ - ContentX() - kPad;
 }
 
-int NextApp::FgMultiplierCapFor(const AppSettings& s, double content_fps) const {
-    const int max_mult = system_.dlss_fg_multi ? 6 : 2;
+int NextApp::FgMultiplierCapFor(const AppSettings& s, double content_fps,
+                                bool use_worker_status) const {
+    int max_mult = system_.dlss_fg_multi ? 6 : 2;
+    if (use_worker_status && ai_worker_active_ && ai_worker_) {
+        const auto& worker = ai_worker_->status();
+        if (worker.dlssg_active && worker.max_multiplier >= 2) {
+            // Runtime negotiation is authoritative. A proxy that mapped but
+            // did not arm reports max=2 and must not leave 4x/6x selectable.
+            max_mult = std::clamp(worker.max_multiplier, 2, 6);
+        }
+    }
     const double measured =
         content_fps > 10.0 ? content_fps
                            : static_cast<double>(s.streaming.fps);
@@ -1912,6 +1930,12 @@ int NextApp::OutputFpsNow() const {
             : std::clamp(settings_.streaming.fps, 24, 240);
     if (settings_.ai.frame_generation) {
         if (settings_.ai.fg_backend == AiBackend::DlssFg) {
+            if (ai_worker_active_ && ai_worker_) {
+                const auto& worker = ai_worker_->status();
+                if (worker.dlssg_active && worker.effective_multiplier >= 2) {
+                    return source * worker.effective_multiplier;
+                }
+            }
             return source * EffectiveFgMultiplier();
         }
         if (settings_.ai.fg_backend == AiBackend::FsrFg) {
@@ -1954,6 +1978,10 @@ void NextApp::UpdateAutoFgMultiplier() {
         LogPrintf(LogLevel::Info,
                   "[next] auto DLSS-G %dx (content %.0f fps, panel %d Hz)",
                   want, content, RefreshHz());
+        if (ai_worker_active_ && ai_worker_ && settings_.ai.fg_multiplier == 0 &&
+            ai_worker_->status().effective_multiplier != want) {
+            RestartAiWorker();
+        }
     }
 }
 
@@ -3302,6 +3330,27 @@ bool NextApp::Apply() {
         fsr_fg_failed_ = false;
         fsr_fg_reset_ = true;
     }
+    const bool worker_ai_changed =
+        previous_ai.super_resolution != settings_.ai.super_resolution ||
+        previous_ai.sr_output != settings_.ai.sr_output ||
+        previous_ai.sr_quality != settings_.ai.sr_quality ||
+        previous_ai.sr_preset != settings_.ai.sr_preset ||
+        previous_ai.sr_model != settings_.ai.sr_model ||
+        previous_ai.frame_generation != settings_.ai.frame_generation ||
+        previous_ai.fg_backend != settings_.ai.fg_backend ||
+        previous_ai.fg_multiplier != settings_.ai.fg_multiplier ||
+        previous_ai.fsr_quality != settings_.ai.fsr_quality ||
+        previous_ai.fsr_sharpness != settings_.ai.fsr_sharpness ||
+        previous_ai.neural_render != settings_.ai.neural_render ||
+        previous_ai.neural_style != settings_.ai.neural_style ||
+        previous_ai.neural_intensity != settings_.ai.neural_intensity ||
+        previous_ai.neural_tone != settings_.ai.neural_tone ||
+        previous_ai.neural_structure != settings_.ai.neural_structure ||
+        previous_ai.neural_skin != settings_.ai.neural_skin ||
+        previous_ai.neural_passes != settings_.ai.neural_passes ||
+        previous_ai.neural_scale != settings_.ai.neural_scale ||
+        previous_ai.neural_ui != settings_.ai.neural_ui ||
+        previous_ai.neural_mask != settings_.ai.neural_mask;
     if (previous_ai.neural_render != settings_.ai.neural_render ||
         previous_ai.neural_style != settings_.ai.neural_style ||
         previous_ai.neural_intensity != settings_.ai.neural_intensity ||
@@ -3326,6 +3375,13 @@ bool NextApp::Apply() {
             dlss_fg_->SetNeuralInWorker(NeuralInWorkerWanted());
             dlss_fg_->SetNeuralOptions(NeuralOptionsFrom(settings_.ai));
         }
+    }
+    if (ai_worker_active_ && worker_ai_changed) {
+        // The worker owns its NGX features and receives the multiplier only in
+        // Init. A live 2x <-> >2 change must restart it; doing this for every
+        // AI setting also makes SR/FG/NR changes take effect immediately
+        // instead of silently waiting for the next stream.
+        RestartAiWorker();
     }
     if (scope == ApplyScope::StreamRestart && streaming_ && streaming_->Connected()) {
         stream_restart_pending_ = true;
@@ -3619,17 +3675,22 @@ void NextApp::BuildOverlayView() {
         L"2x is the clean cadence; the panel caps the rest", dlss_fg));
     fg.rows.push_back(info(L"OUTPUT", std::to_wstring(output_fps) + L" fps",
                            L"source rate x multiplier"));
+    const bool worker_fg =
+        ai_worker_active_ && ai_worker_ && ai_worker_->status().dlssg_active;
+    const bool proxy_active =
+        worker_fg ? ai_worker_->status().proxy_ready : brp::media::DlssgProxyReady();
+    const int fg_effective =
+        worker_fg ? ai_worker_->status().effective_multiplier : EffectiveFgMultiplier();
     fg.rows.push_back(info(
         L"RUNTIME",
-        dlss_fg ? (EffectiveFgMultiplier() > 2
-                       ? (brp::media::DlssgProxyLoaded() ? L"SM86 proxy"
-                                                         : L"NVIDIA MFG")
+        dlss_fg ? (fg_effective > 2
+                       ? (proxy_active ? L"SM86 proxy" : L"NVIDIA MFG")
                        : L"NVIDIA official")
                 : L"none",
-        dlss_fg ? (EffectiveFgMultiplier() > 2
-                       ? (brp::media::DlssgProxyLoaded()
-                              ? L"up to 6x, SM75/SM86 kernels"
-                              : L"up to 6x, driver runtime")
+        dlss_fg ? (fg_effective > 2
+                       ? (proxy_active
+                              ? L"runtime-confirmed SM75/SM86 kernels"
+                              : L"driver runtime")
                        : L"2x, NVIDIA-signed runtime")
                 : L""));
     fg.rows.push_back(info(L"DISPLAYED",
@@ -6140,10 +6201,27 @@ bool NextApp::StartAiWorker(int input_width, int input_height) {
     config.sr_out_h = out_h;
     config.preset = preset;
     config.quality = quality;
-    config.fg_multiplier = EffectiveFgMultiplier();
+    {
+        int requested_mult = settings_.ai.fg_multiplier;
+        if (requested_mult <= 0) {
+            requested_mult = auto_fg_multiplier_;
+        }
+        const int candidate_cap =
+            FgMultiplierCapFor(settings_, stream_unique_fps_, false);
+        config.fg_multiplier = std::clamp(requested_mult, 2, candidate_cap);
+    }
     config.frame_generation = !use_fsr && settings_.ai.frame_generation &&
                               settings_.ai.fg_backend == AiBackend::DlssFg &&
                               system_.dlss_fg && !system_.dlssg_dir.empty();
+    // Only the worker that owns NvDlssFg maps the proxy. The engine never
+    // loads it in the worker path.
+    const bool rtx50 = system_.gpu.name.find("RTX 50") != std::string::npos;
+    const char* sm86_gate = std::getenv("VEYLA_AI_SM86");
+    const bool sm86_enabled = sm86_gate == nullptr || std::atoi(sm86_gate) != 0;
+    config.sm86_proxy = config.frame_generation && config.fg_multiplier > 2 &&
+                        !rtx50 && sm86_enabled && system_.proxy_supported &&
+                        !system_.proxy_dir.empty();
+    config.fg_proxy_dir = system_.proxy_dir;
     config.use_fsr = use_fsr;
     config.fsr_quality = std::clamp(settings_.ai.fsr_quality, 0, 4);
     config.fsr_variant = settings_.ai.sr_model == "fsr4"
@@ -6152,7 +6230,7 @@ bool NextApp::StartAiWorker(int input_width, int input_height) {
     config.fsr_sharpness =
         static_cast<float>(std::clamp(settings_.ai.fsr_sharpness, 0, 100)) / 100.0f;
     config.neural_render = settings_.ai.neural_render && system_.nr_worker &&
-                           !system_.nr_dir.empty();
+                           system_.nr_runtime_valid && !system_.nr_dir.empty();
     config.nr_style = std::clamp(settings_.ai.neural_style, 0, 2);
     config.nr_passes = std::max(1, settings_.ai.neural_passes);
     config.nr_intensity =
@@ -6206,14 +6284,34 @@ bool NextApp::StartAiWorker(int input_width, int input_height) {
     std::string detail;
     const double started = SecondsNow();
     if (!ai_worker_->Start(config, detail)) {
-        ai_worker_.reset();
-        ai_worker_failed_ = true;
-        LogPrintf(LogLevel::Warning,
-                  "[VEYLA_FIX][AI_WORKER_005] status=fallback session=%llu reason=start_failed "
-                  "duration_ms=%.1f detail=%s",
-                  static_cast<unsigned long long>(config.session),
-                  (SecondsNow() - started) * 1000.0, detail.c_str());
-        return false;
+        // A mapped but unarmed proxy can make NGX Init fail. Retry once with
+        // the official 2x runtime rather than losing the whole AI worker.
+        if (config.sm86_proxy) {
+            LogPrintf(LogLevel::Warning,
+                      "[VEYLA_FIX][AI_WORKER_005] status=proxy_retry session=%llu "
+                      "reason=start_failed detail=%s",
+                      static_cast<unsigned long long>(config.session),
+                      detail.c_str());
+            config.sm86_proxy = false;
+            config.fg_multiplier = 2;
+            config.fg_proxy_dir.clear();
+            ai_worker_ = std::make_unique<brp::media::AiWorkerClient>();
+            if (ai_worker_->Start(config, detail)) {
+                LogPrintf(LogLevel::Warning,
+                          "[VEYLA_FIX][AI_WORKER_005] status=official_2x session=%llu",
+                          static_cast<unsigned long long>(config.session));
+            }
+        }
+        if (!ai_worker_ || !ai_worker_->alive()) {
+            ai_worker_.reset();
+            ai_worker_failed_ = true;
+            LogPrintf(LogLevel::Warning,
+                      "[VEYLA_FIX][AI_WORKER_005] status=fallback session=%llu "
+                      "reason=start_failed duration_ms=%.1f detail=%s",
+                      static_cast<unsigned long long>(config.session),
+                      (SecondsNow() - started) * 1000.0, detail.c_str());
+            return false;
+        }
     }
     ai_worker_active_ = true;
     ai_worker_pending_ = false;
@@ -6232,13 +6330,32 @@ bool NextApp::StartAiWorker(int input_width, int input_height) {
     output_due_ = -1.0;
     LogPrintf(LogLevel::Info,
               "[VEYLA_FIX][AI_WORKER_005] status=active session=%llu pid=%lu input=%dx%d "
-              "sr=%dx%d->%dx%d fsr=%d fg=%d mult=%d nr=%d startup_ms=%.1f",
+              "sr=%dx%d->%dx%d fsr=%d fg=%d mult=%d proxy=%d nr=%d startup_ms=%.1f",
               static_cast<unsigned long long>(config.session), ai_worker_->worker_pid(),
               input_width, input_height, in_w, in_h, out_w, out_h, use_fsr ? 1 : 0,
               config.frame_generation ? 1 : 0, config.fg_multiplier,
-              config.neural_render ? 1 : 0, ai_worker_->startup_ms());
+              config.sm86_proxy ? 1 : 0, config.neural_render ? 1 : 0,
+              ai_worker_->startup_ms());
     LogGpuMemoryDetail("ai-worker-ready");
     return true;
+}
+
+bool NextApp::RestartAiWorker() {
+    if (!ai_worker_) {
+        return false;
+    }
+    const brp::media::AiWorkerClient::Config previous = ai_worker_->config();
+    const int input_w = previous.input_w;
+    const int input_h = previous.input_h;
+    LogPrintf(LogLevel::Info,
+              "[next] restarting AI worker for changed AI configuration "
+              "(fg=%d->%d, mult=%d)",
+              previous.frame_generation ? 1 : 0,
+              settings_.ai.frame_generation ? 1 : 0,
+              settings_.ai.fg_multiplier);
+    StopAiWorker();
+    ai_worker_failed_ = false;
+    return StartAiWorker(input_w, input_h);
 }
 
 void NextApp::StopAiWorker() {
@@ -6453,6 +6570,24 @@ bool NextApp::EnsureDlssSr(int input_width, int input_height) {
         dlss_sr_ = std::make_unique<brp::media::NvDlssSr>();
     }
     if (!dlss_sr_->runtime_loaded()) {
+        // The production worker maps the proxy itself. This lazy load covers
+        // the in-process fallback only; it must happen before NGX init.
+        if (!ai_worker_active_ && !brp::media::DlssgProxyLoaded() &&
+            settings_.ai.frame_generation &&
+            settings_.ai.fg_backend == AiBackend::DlssFg &&
+            EffectiveFgMultiplier() > 2 && system_.proxy_supported &&
+            !system_.proxy_dir.empty()) {
+            std::string proxy_detail;
+            if (brp::media::EnsureDlssgProxyReady(system_.proxy_dir, 2500,
+                                                  proxy_detail)) {
+                LogPrintf(LogLevel::Info,
+                          "[next] in-process DLSS-G MFG proxy ready");
+            } else {
+                LogPrintf(LogLevel::Warning,
+                          "[next] in-process DLSS-G proxy unavailable: %s",
+                          proxy_detail.c_str());
+            }
+        }
         std::filesystem::path directory(system_.exe_dir);
         if (!std::filesystem::exists(directory / "nvngx_dlss.dll")) {
             const std::filesystem::path nested =
@@ -6691,7 +6826,15 @@ bool NextApp::EnsureDlssFgDx12(int width, int height) {
     if (fg_dx12_failed_) {
         return false;
     }
-    const int multiplier = EffectiveFgMultiplier();
+    int multiplier = EffectiveFgMultiplier();
+    const bool proxy_ready = brp::media::DlssgProxyReady();
+    const bool rtx50 = system_.gpu.name.find("RTX 50") != std::string::npos;
+    // The proxy is mandatory above 2x on SM75/SM86. If it did not arm, run the
+    // official 2x path instead of asking the driver for a multiplier it will
+    // not generate.
+    if (multiplier > 2 && !rtx50 && !proxy_ready) {
+        multiplier = 2;
+    }
     if (dlss_fg_dx12_ && dlss_fg_dx12_->available() && fg_dx12_w_ == width &&
         fg_dx12_h_ == height &&
         dlss_fg_dx12_->requested_multiplier() == multiplier) {
@@ -6716,9 +6859,11 @@ bool NextApp::EnsureDlssFgDx12(int width, int height) {
     }
     dlss_fg_dx12_ = std::make_unique<brp::media::NvDlssFg>();
     std::string detail;
+    const bool official_only = !rtx50 && !proxy_ready;
     if (!dlss_fg_dx12_->Start(decode_device_, system_.dlssg_dir, width, height, multiplier,
                               detail,
-                              dlss_sr_ ? dlss_sr_->device12() : nullptr)) {
+                              dlss_sr_ ? dlss_sr_->device12() : nullptr,
+                              official_only)) {
         dlss_fg_dx12_.reset();
         fg_dx12_failed_ = true;
         LogPrintf(LogLevel::Warning, "[next] native DLSS-G: %s", detail.c_str());
@@ -7839,20 +7984,36 @@ void NextApp::PublishBridgeStatus() {
            streaming_ ? streaming_->InputResponseAvgMs() : 0.0, true);
     flag("restart_pending", stream_restart_pending_, true);
     const bool fsr_sr_active = settings_.ai.SrWantsFsr(system_.gpu.nvidia);
+    const bool worker_status = ai_worker_active_ && ai_worker_;
+    const brp::media::AiWorkerClient::Status worker =
+        worker_status ? ai_worker_->status()
+                      : brp::media::AiWorkerClient::Status{};
     number("sr_ms",
-           fsr_sr_active ? (fsr_ ? fsr_->last_ms() : 0.0)
-                         : (dlss_sr_ ? dlss_sr_->last_ms() : 0.0),
+           worker_status && worker.sr_active
+               ? static_cast<double>(ai_worker_output_.sr_ms)
+               : (fsr_sr_active ? (fsr_ ? fsr_->last_ms() : 0.0)
+                                : (dlss_sr_ ? dlss_sr_->last_ms() : 0.0)),
            true);
-    number("fg_ms", fsr_fg_dx12_ ? fsr_fg_dx12_->last_ms()
-                                  : (dlss_fg_dx12_ ? dlss_fg_dx12_->last_ms()
-                                                   : (dlss_fg_ ? dlss_fg_->process_ms() : 0.0)),
+    number("fg_ms",
+           worker_status && worker.dlssg_active
+               ? static_cast<double>(ai_worker_output_.fg_ms)
+               : (fsr_fg_dx12_ ? fsr_fg_dx12_->last_ms()
+                               : (dlss_fg_dx12_ ? dlss_fg_dx12_->last_ms()
+                                                : (dlss_fg_ ? dlss_fg_->process_ms()
+                                                            : 0.0))),
            true);
-    integer("generated",
-            fsr_fg_dx12_ ? fsr_fg_dx12_->actual_generated()
-                         : (dlss_fg_dx12_ ? dlss_fg_dx12_->actual_generated()
-                                          : (dlss_fg_ ? dlss_fg_->actual_multiplier() - 1
-                                                      : 0)),
-            true);
+    const int fg_generated_value =
+        worker_status && worker.dlssg_active
+            ? (worker.generated > 0
+                   ? worker.generated
+                   : (ai_worker_output_.generated > 0
+                          ? ai_worker_output_.generated
+                          : std::max(1, worker.effective_multiplier - 1)))
+            : (fsr_fg_dx12_ ? fsr_fg_dx12_->actual_generated()
+                            : (dlss_fg_dx12_ ? dlss_fg_dx12_->actual_generated()
+                                             : (dlss_fg_ ? dlss_fg_->actual_multiplier() - 1
+                                                         : 0)));
+    integer("generated", fg_generated_value, true);
     flag("dlss_fg_ready", system_.dlss_fg, true);
     flag("dlss_fg_multi", system_.dlss_fg_multi, true);
     flag("dlss_sr_ready", system_.dlss_sr, true);
@@ -7867,9 +8028,110 @@ void NextApp::PublishBridgeStatus() {
              : (dlss_ready_ ? "DLSS" : ""),
          true);
     text("fsr_provider", fsr_provider_, true);
+    const bool effective_worker_status = ai_worker_active_ && ai_worker_;
+    const brp::media::AiWorkerClient::Status effective_worker =
+        effective_worker_status ? ai_worker_->status()
+                                : brp::media::AiWorkerClient::Status{};
+    const int fg_requested = effective_worker_status
+                                 ? effective_worker.requested_multiplier
+                                 : EffectiveFgMultiplier();
+    const int fg_effective =
+        effective_worker_status && effective_worker.dlssg_active
+            ? effective_worker.effective_multiplier
+            : (fsr_fg_dx12_ ? 2
+                            : (dlss_fg_dx12_ ? dlss_fg_dx12_->effective_multiplier()
+                                             : (dlss_fg_ ? dlss_fg_->actual_multiplier()
+                                                         : 1)));
+    const int fg_max =
+        effective_worker_status && effective_worker.dlssg_active
+            ? effective_worker.max_multiplier
+            : (system_.dlss_fg_multi ? 6 : 2);
+    integer("fg_requested_multiplier", fg_requested, true);
+    integer("fg_effective_multiplier", fg_effective, true);
+    integer("fg_max_multiplier", fg_max, true);
+    flag("worker_ready",
+         effective_worker_status && effective_worker.worker_ready, true);
+    flag("sr_active",
+         effective_worker_status ? effective_worker.sr_active : dlss_ready_, true);
+    flag("dlaa_active",
+         effective_worker_status
+             ? effective_worker.dlaa_active
+             : (dlss_ready_ && settings_.ai.sr_quality >= 5),
+         true);
+    flag("dlssg_active",
+         effective_worker_status ? effective_worker.dlssg_active
+                                 : (dlss_fg_dx12_ != nullptr),
+         true);
+    flag("mfg_active",
+         effective_worker_status ? effective_worker.mfg_active : false, true);
+    flag("proxy_supported", system_.proxy_supported, true);
+    flag("proxy_present",
+         effective_worker_status ? effective_worker.proxy_present
+                                 : system_.proxy_present,
+         true);
+    flag("proxy_mapped",
+         effective_worker_status ? effective_worker.proxy_mapped
+                                 : brp::media::DlssgProxyLoaded(),
+         true);
+    flag("proxy_ready",
+         effective_worker_status ? effective_worker.proxy_ready
+                                 : brp::media::DlssgProxyReady(),
+         true);
+    text("proxy_error",
+         effective_worker_status && effective_worker.proxy_error
+             ? effective_worker.detail
+             : (system_.proxy_error.empty() ? std::string() : system_.proxy_error),
+         true);
+    flag("fallback_active",
+         effective_worker_status ? effective_worker.fallback
+                                 : fg_requested > fg_effective,
+         true);
+    text("fallback_reason",
+         (effective_worker_status ? effective_worker.fallback
+                                  : fg_requested > fg_effective)
+             ? "requested multiplier not accepted by the runtime"
+             : std::string(),
+         true);
+    integer("ai_pipeline_mode",
+            effective_worker_status ? effective_worker.pipeline_mode : 0, true);
+    const bool worker_has_output =
+        effective_worker_status && ai_worker_ && ai_worker_->outputs() > 0;
+    const bool nr_active_now =
+        effective_worker_status
+            ? (worker_has_output ? ai_worker_output_.nr_active
+                                 : effective_worker.nr_active)
+            : nr_ready_;
+    const bool nr_processing_now =
+        effective_worker_status
+            ? (worker_has_output ? ai_worker_output_.nr_processing
+                                 : effective_worker.nr_processing)
+            : nr_ready_;
+    const std::string active_features =
+        effective_worker_status
+            ? ((effective_worker.sr_active ? "SR " : "") +
+               std::string(effective_worker.dlssg_active ? "FG " : "") +
+               std::string(nr_active_now ? "NR" : ""))
+            : std::string(dlss_ready_ ? "SR" : "");
+    text("active_features", active_features, true);
+    text("initialization_errors",
+         effective_worker_status ? effective_worker.detail : std::string(), true);
     flag("nr_runtime", system_.nr_worker, true);
-    flag("nr_ready", nr_ready_, true);
-    number("nr_ms", nr_ms_, true);
+    flag("nr_runtime_valid", system_.nr_runtime_valid, true);
+    flag("nr_initialized",
+         effective_worker_status ? effective_worker.nr_initialized : nr_ready_, true);
+    flag("nr_active", nr_active_now, true);
+    flag("nr_processing", nr_processing_now, true);
+    integer("nr_child_pid",
+            effective_worker_status ? effective_worker.nr_child_pid : 0, true);
+    text("nr_error",
+         effective_worker_status && effective_worker.nr_error
+             ? effective_worker.detail
+             : (system_.nr_error.empty() ? std::string() : system_.nr_error),
+         true);
+    flag("nr_ready", nr_active_now, true);
+    number("nr_ms",
+           nr_active_now ? static_cast<double>(ai_worker_output_.nr_ms) : nr_ms_,
+           true);
     text("gpu", system_.gpu.name, true);
     text("driver", system_.gpu.driver, true);
     text("link", link_type_, true);
