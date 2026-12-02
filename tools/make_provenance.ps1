@@ -3,8 +3,8 @@
 #   powershell -File tools\make_provenance.ps1 -Version 3.0.0-beta21
 #
 # The report binds the final payload binaries, setup and source archive to the
-# current working-tree snapshot. It intentionally records that the snapshot is
-# uncommitted; it never claims a commit or tag exists.
+# current commit and working-tree snapshot. It records uncommitted entries
+# (normally the vendored chiaki patch state) and never claims a tag exists.
 
 param(
     [string]$Version = "",
@@ -149,7 +149,7 @@ $report = [ordered]@{
     git_head = $gitHead
     git_dirty = $gitDirty
     working_tree_entries = $dirtyEntries.Count
-    note = "Source snapshot is the current working tree. No commit, tag or push was created; this is not a committed release revision."
+    note = "Source snapshot is based on commit $gitHead with $($dirtyEntries.Count) uncommitted working-tree entries (normally the vendored chiaki patch state). No tag or push was created; the source archive includes those entries."
     chiaki = [ordered]@{
         base = $chiakiBase
         patch = "patches/chiaki-ng-veyla-beta20.patch"
@@ -211,9 +211,10 @@ patch SHA-256: $patchHash
 Source archive: Veyla-$Version-source.zip
 source archive SHA-256: $sourceHash
 
-This is an uncommitted working-tree snapshot. A committed release revision,
-tag and clean rebuild remain required for a fully reproducible published
-release.
+This snapshot is based on commit $gitHead. The working tree has
+$($dirtyEntries.Count) uncommitted entries (normally the vendored chiaki patch
+state); the source archive includes them. A clean tag and clean rebuild remain
+required for a fully reproducible published release.
 
 Binaries
 --------
