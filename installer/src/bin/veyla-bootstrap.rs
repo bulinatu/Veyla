@@ -147,6 +147,33 @@ fn offline_impl(
         0.0,
         &format!("Verifying the extracted payload in {}.", target.display()),
     );
+    let installed_version = fs::read_to_string(target.join("version.txt"))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    let components_dir = base.join("components");
+    let components_manifest = components_dir.join(format!("Veyla-Components-{installed_version}.json"));
+    if components_manifest.is_file() {
+        let opts = core::Options {
+            components_manifest: Some(components_manifest),
+            components_cache: Some(components_dir),
+            offline_components: true,
+            install_ai_runtime: false,
+            ..Default::default()
+        };
+        let report = if let Some(progress) = progress {
+            veyla_setup::dependencies::ensure_from_options(
+                &opts,
+                &target,
+                &|phase, fraction, detail| progress.set(phase.label(), fraction, detail),
+            )?
+        } else {
+            veyla_setup::dependencies::ensure_from_options(&opts, &target, &|_, _, _| {})?
+        };
+        if let Some(report) = report {
+            status(progress, "Verifying Veyla", 1.0, &report);
+        }
+    }
     let version = verify_install(&target, progress)?;
     status(
         progress,
@@ -228,6 +255,15 @@ fn online_impl(
         .and_then(Value::as_str)
         .ok_or_else(|| "The setup component has no SHA-256.".to_string())?
         .to_ascii_lowercase();
+    let components_url = manifest
+        .get("components")
+        .and_then(|value| value.get("url"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let include_ai_runtime = config
+        .get("include_ai_runtime")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     status(
         progress,
         "Release verification",
@@ -322,6 +358,14 @@ fn online_impl(
         .arg("--mode=install")
         .arg(format!("--dir={}", target.display()))
         .arg(format!("--version={version}"));
+    if let Some(url) = &components_url {
+        command.arg(format!("--components-url={url}"));
+    }
+    if include_ai_runtime {
+        command.arg("--ai-runtime");
+    } else {
+        command.arg("--no-ai-runtime");
+    }
     if headless {
         command.arg("--headless").arg("--yes");
     }

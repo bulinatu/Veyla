@@ -1,4 +1,11 @@
-# Dependency manifest - Veyla 3.0.0-beta22 pre-release
+# Dependency manifest - Veyla 3.0.0-beta23 pre-release
+
+> Beta23 update: the signed component manifest now drives automatic
+> verification and repair, and pins the official NeuralScreen 2.7.0 and
+> DLSSG-SM86 0.4.2 archives as optional runtime packs. Those packs are fetched
+> from their upstream releases, verified by SHA-256 and installed into
+> `nr\native`; they are not redistributed by Veyla. See
+> [53-beta23-dependency-manager.md](53-beta23-dependency-manager.md).
 
 Status: **technical RC dependency audit complete**. The package can be built,
 installed and started from the folder; distribution still requires the AGPL

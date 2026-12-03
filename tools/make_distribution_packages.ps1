@@ -157,20 +157,51 @@ $bootstrapJson = [ordered]@{
     channel = $Channel
     manifest_url = "$BaseUrl/Veyla-Release-Manifest.json"
     manifest_signature_url = "$BaseUrl/Veyla-Release-Manifest.json.sig"
+    include_ai_runtime = $true
 } | ConvertTo-Json -Depth 4
 [System.IO.File]::WriteAllText((Join-Path $onlineStage "bootstrap.json"), $bootstrapJson + "`n", [System.Text.UTF8Encoding]::new($false))
-
-$offlineZip = Join-Path $dist "Veyla-$Version-Offline-Full.zip"
-$onlineZip = Join-Path $dist "Veyla-$Version-Online-Installer.zip"
-Remove-Item -LiteralPath $offlineZip, $onlineZip -Force -ErrorAction SilentlyContinue
-Compress-Archive -Path (Join-Path $offlineStage "*") -DestinationPath $offlineZip -CompressionLevel Optimal
-Compress-Archive -Path (Join-Path $onlineStage "*") -DestinationPath $onlineZip -CompressionLevel Optimal
 
 if (-not $SkipComponentManifest) {
     & (Join-Path $PSScriptRoot "make_component_manifest.ps1") -Version $Version `
         -Channel $Channel -BaseUrl $BaseUrl -SigningKey $keyPath
     if ($LASTEXITCODE -ne 0) { throw "Component manifest generation failed." }
 }
+
+# Offline repair uses the same signed inventory and archives. The payload is
+# still complete; these files let the launcher repair a damaged required file
+# without internet. Optional proprietary AI runtime packs are not bundled.
+$offlineComponents = Join-Path $offlineStage "components"
+New-Item -ItemType Directory -Path $offlineComponents -Force | Out-Null
+$componentManifest = Join-Path $dist "Veyla-Components-$Version.json"
+$componentSignature = "$componentManifest.sig"
+foreach ($required in @($componentManifest, $componentSignature)) {
+    if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
+        throw "Component inventory is missing: $required"
+    }
+    Copy-Item -LiteralPath $required -Destination $offlineComponents -Force
+}
+Get-ChildItem -LiteralPath (Join-Path $dist "components") -File `
+    -Filter "Veyla-$Version-component-*.zip" |
+    Copy-Item -Destination $offlineComponents -Force
+$offlineComponentsReadme = @"
+Veyla $Version - component repair cache
+
+These archives are signed by the Veyla release key through
+Veyla-Components-$Version.json and are used by Veyla-Launcher.exe to
+repair missing or corrupted required files without internet.
+
+Optional NeuralScreen / DLSSG-SM86 AI runtimes are downloaded from their
+official upstream releases by the online installer; they are not bundled
+here because their licenses do not permit Veyla redistribution.
+"@
+[System.IO.File]::WriteAllText((Join-Path $offlineComponents "README.txt"),
+    $offlineComponentsReadme, [System.Text.UTF8Encoding]::new($false))
+
+$offlineZip = Join-Path $dist "Veyla-$Version-Offline-Full.zip"
+$onlineZip = Join-Path $dist "Veyla-$Version-Online-Installer.zip"
+Remove-Item -LiteralPath $offlineZip, $onlineZip -Force -ErrorAction SilentlyContinue
+Compress-Archive -Path (Join-Path $offlineStage "*") -DestinationPath $offlineZip -CompressionLevel Optimal
+Compress-Archive -Path (Join-Path $onlineStage "*") -DestinationPath $onlineZip -CompressionLevel Optimal
 
 if (-not $SkipReleaseManifest) {
     & (Join-Path $PSScriptRoot "make_release_manifest.ps1") -Version $Version -Channel $Channel `

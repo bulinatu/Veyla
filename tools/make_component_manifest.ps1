@@ -291,17 +291,49 @@ $manifest = [ordered]@{
         [ordered]@{
             id = 'dlssg-proxy'
             required = $false
-            reason = 'Not redistributable; supplied by the user through runtime-import or BRP_NR_DIR.'
-            source = 'user-supplied'
+            reason = 'Downloaded from the official DLSSG-SM86 release at install time; not redistributed by Veyla.'
+            source = 'https://github.com/sdli1995/dlssg_for_sm86'
         },
         [ordered]@{
             id = 'neuralscreen-nr'
             required = $false
-            reason = 'Not redistributable; NeuralScreen worker, DLL and models are user-supplied.'
-            source = 'user-supplied'
+            reason = 'Downloaded from the official NeuralScreen release at install time; not redistributed by Veyla.'
+            source = 'https://github.com/perseval-BLR/NeuralScreen'
         }
     )
-    notes = 'Signed component inventory for Beta22. Every component archive and file is size and SHA-256 checked before use.'
+    runtime_packs = @(
+        [ordered]@{
+            id = 'neuralscreen'
+            version = '2.7.0'
+            kind = 'neuralscreen'
+            description = 'NeuralScreen worker and NVIDIA DLSS Neural Rendering runtime (NR)'
+            license = 'PolyForm Strict 1.0.0 (upstream); NVIDIA runtime remains NVIDIA property. Veyla does not redistribute these files.'
+            source = 'https://github.com/perseval-BLR/NeuralScreen'
+            notes = 'Official full archive; only native/nvngx*.dll, Spout and the runtime notice are extracted.'
+            archive = [ordered]@{
+                file = 'neuralscreen-v2.7.0-full.zip'
+                url = 'https://github.com/perseval-BLR/NeuralScreen/releases/download/v2.7.0/neuralscreen-v2.7.0-full.zip'
+                size = 229280083
+                sha256 = '84b7adc1de71fc0f16ac8dd58be033bd7df91b81b752f066a1de7f63ac7d33c7'
+            }
+        },
+        [ordered]@{
+            id = 'dlssg-sm86'
+            version = '0.4.2'
+            kind = 'dlssg-sm86'
+            description = 'DLSSG-SM86 frame-generation proxy, backend, kernels and NVIDIA 310.9.16 runtime for RTX 20/30/40 MFG above 2x'
+            license = 'Project source MIT; binary kernel/runtime files are third-party and are not redistributed by Veyla.'
+            source = 'https://github.com/sdli1995/dlssg_for_sm86'
+            notes = 'Official release archive. Only version.dll, the INI, backend, kernels and runtime are extracted; XeSS/SR packs are omitted.'
+            archive = [ordered]@{
+                file = 'dlssg-release-0.4.2-x64.zip'
+                url = 'https://github.com/sdli1995/dlssg_for_sm86/releases/download/0.4.2/dlssg-release-0.4.2-x64.zip'
+                size = 89769758
+                sha256 = '492bbd0c8429af27cf74dabcd51f733c56993d0e2ccf176c503c19ef090b2133'
+            }
+        }
+    )
+    notes = 'Signed component inventory for Beta23. Every required component archive and file is size and SHA-256 checked before use. Optional AI runtime packs are fetched from their official upstream releases and can be skipped offline.'
 }
 $json = ($manifest | ConvertTo-Json -Depth 12)
 $bytes = [System.Text.UTF8Encoding]::new($false).GetBytes($json + "`n")

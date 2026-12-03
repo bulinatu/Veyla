@@ -1,5 +1,9 @@
 # 52 - Two-package distribution architecture
 
+> Beta23 adds the signed automatic dependency manager and optional AI runtime
+> packs. See [53-beta23-dependency-manager.md](53-beta23-dependency-manager.md).
+> The Beta22 artifact names and measurements below remain historical.
+
 Veyla ships two official packages. They contain the **same application
 payload**, worker binaries, runtimes and defaults. Only acquisition differs.
 

@@ -47,6 +47,7 @@ pub fn parse_options(args: impl Iterator<Item = OsString>) -> Result<Options, St
                 "repair" => Mode::Repair,
                 "uninstall" => Mode::Uninstall,
                 "maintenance" => Mode::Maintenance,
+                "dependencies" => Mode::Dependencies,
                 _ => return Err(format!("Unknown installer mode: {value}")),
             };
             explicit_mode = true;
@@ -62,6 +63,23 @@ pub fn parse_options(args: impl Iterator<Item = OsString>) -> Result<Options, St
             options.wait_pid = value.parse().map_err(|_| "Invalid --wait-pid.")?;
         } else if let Some(value) = value("--version=") {
             options.expected_version = Some(value);
+        } else if let Some(value) = value("--components-manifest=") {
+            options.components_manifest = Some(PathBuf::from(value));
+        } else if text == "--components-manifest" {
+            let value = args.next().ok_or("--components-manifest requires a file.")?;
+            options.components_manifest = Some(PathBuf::from(value));
+        } else if let Some(value) = value("--components-signature=") {
+            options.components_signature = Some(PathBuf::from(value));
+        } else if let Some(value) = value("--components-url=") {
+            options.components_url = Some(value);
+        } else if let Some(value) = value("--components-cache=") {
+            options.components_cache = Some(PathBuf::from(value));
+        } else if text == "--offline-components" {
+            options.offline_components = true;
+        } else if text == "--ai-runtime" {
+            options.install_ai_runtime = true;
+        } else if text == "--no-ai-runtime" {
+            options.install_ai_runtime = false;
         } else if text == "--allow-downgrade" {
             options.allow_downgrade = true;
         } else if text == "--headless" {
@@ -97,7 +115,7 @@ pub fn parse_options(args: impl Iterator<Item = OsString>) -> Result<Options, St
         };
     }
 
-    if matches!(options.mode, Mode::Update | Mode::Repair | Mode::Uninstall)
+    if matches!(options.mode, Mode::Update | Mode::Repair | Mode::Uninstall | Mode::Dependencies)
         && options.dir.is_none()
     {
         options.dir = self_dir
@@ -105,7 +123,7 @@ pub fn parse_options(args: impl Iterator<Item = OsString>) -> Result<Options, St
             .filter(|dir| dir.join(core::MANIFEST_FILE).exists())
             .or_else(core::existing_install_from_registry);
     }
-    if matches!(options.mode, Mode::Update | Mode::Repair | Mode::Uninstall)
+    if matches!(options.mode, Mode::Update | Mode::Repair | Mode::Uninstall | Mode::Dependencies)
         && options.dir.is_none()
     {
         return Err("This operation needs the existing Veyla installation folder.".into());
@@ -185,6 +203,7 @@ impl SetupApp {
             Mode::Uninstall => Screen::Uninstall,
             Mode::Maintenance => Screen::Maintenance,
             Mode::Install => Screen::Welcome,
+            Mode::Dependencies => Screen::Progress,
         };
         let app = Self {
             options: options.clone(),
@@ -231,7 +250,10 @@ impl SetupApp {
         if self.busy {
             return;
         }
-        if matches!(self.options.mode, Mode::Install | Mode::Update | Mode::Repair) {
+        if matches!(
+            self.options.mode,
+            Mode::Install | Mode::Update | Mode::Repair | Mode::Dependencies
+        ) {
             let target = PathBuf::from(&self.install_path);
             if let Err(error) = core::validate_install_path(&target) {
                 self.form_error = Some(error);
@@ -295,6 +317,24 @@ impl SetupApp {
                 Mode::Repair => core::repair(&options, &target, &progress),
                 Mode::Uninstall => core::uninstall(&options, &target, remove_user_data, &progress),
                 Mode::Maintenance => Err("Maintenance mode has no operation.".into()),
+                Mode::Dependencies => (|| -> Result<Outcome, String> {
+                    let report = veyla_setup::dependencies::ensure_from_options(
+                        &options, &target, &progress,
+                    )?
+                    .ok_or("No dependency manifest was supplied.")?;
+                    let version = std::fs::read_to_string(target.join("version.txt"))
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    Ok(Outcome {
+                        mode: Mode::Dependencies,
+                        version,
+                        install_dir: target.clone(),
+                        files_written: 0,
+                        files_removed: 0,
+                        warning: (!report.is_empty()).then_some(report),
+                    })
+                })(),
             };
             let mut state = task.lock().unwrap();
             state.done = true;

@@ -1,6 +1,6 @@
-# Known limitations - 3.0.0-beta22
+# Known limitations - 3.0.0-beta23
 
-## Pre-release (3.0.0-beta22)
+## Pre-release (3.0.0-beta23)
 
 - **RTX 40 needs the modern 0.4.x proxy layout.** The older winmm-only
   SM75/SM86 package has no Ada/SM89 kernels and its backend refused
@@ -18,11 +18,12 @@
   maximum and generated counts from `veyla-ai-worker.exe`. A mapped proxy that
   did not load `sm86_backend.dll` is reported as not ready and the Worker is
   relaunched on official 2x.
-- **NeuralScreen remains user-supplied.** Its PolyForm Strict license does not
-  permit redistribution. The package contains no NR worker/DLL or proxy files;
-  `runtime-import` / `scripts/install-ai-runtime.ps1` provide the guided import.
-  NR was active in a synthetic NR→SR chain probe and the Worker probe, not in a
-  real stream.
+- **NeuralScreen is downloaded, not redistributed.** The signed dependency
+  manager fetches the official NeuralScreen 2.7.0 release, verifies its pinned
+  SHA-256, and installs the NR worker/runtime into `nr\native`. Its PolyForm
+  Strict license still does not permit Veyla to bundle those files. Offline
+  provisioning needs a locally supplied pack. NR was active in the Worker probe
+  on RTX 4090; a real PS5 stream was not rerun in this Beta23 packaging pass.
 - **Real PS5 validation is partial.** Beta22 was exercised against a live PS5
   at 1920x1080 → 2560x1440 with DLSS SR + DLSS-G 4x through the 0.4.2 proxy:
   the Worker reported `requested=4 effective=4 max=6 generated=3`, the engine
@@ -54,15 +55,18 @@
   manifest for every runtime file; startup verifies sizes, while import/repair
   computes hashes. A local writer can still rewrite the manifest, so it is an
   integrity/repair aid, not a trust signature.
-- **Neural Rendering runtime is not bundled.** NeuralScreen's worker and
-  `nvngx_dlssnr.dll` are licensed under PolyForm Strict 1.0.0 (noncommercial,
-  no redistribution without permission) and the NR DLL is a signature-mismatched
-  310.8 build. The app keeps the capability when a user installs a runtime and
-  points `BRP_NR_DIR` at it; otherwise the UI reports NR as unavailable. DLSS-G
-  2x still uses the signed NVIDIA driver runtime.
-- **DLSS-G above 2x needs the optional proxy.** It is user-supplied for the
-  same reason; the package does not include it, so the multiplier stays at the
-  driver-supported 2x until a validated runtime is imported.
+- **Neural Rendering runtime is not bundled.** NeuralScreen 2.7.0 is downloaded
+  from its official upstream release by the signed dependency manager. Its
+  license is PolyForm Strict 1.0.0 and the NVIDIA NR runtime remains NVIDIA
+  property, so Veyla does not redistribute either. A local runtime-import
+  remains available for offline users. DLSS-G 2x still uses the signed NVIDIA
+  driver runtime.
+- **DLSS-G above 2x needs the optional 0.4.2 proxy.** The signed dependency
+  manager downloads the official DLSSG-SM86 0.4.2 release, verifies it and
+  installs the modern `version.dll` layout used on RTX 20/30/40. Veyla does not
+  bundle it. Without the download, the multiplier stays at the driver-supported
+  2x. RTX 20/30 execution was not available for this pass; RTX 4090 4x was
+  verified with `requested=4 effective=4 generated=3`.
 - **FSR SR worker is probe-validated, not AMD-end-to-end validated.** No AMD
   hardware was available. FSR-G remains in-process.
 - **Optical Flow is blocked on driver 32.0.16.2124** by an NVIDIA runtime

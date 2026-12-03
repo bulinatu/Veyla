@@ -77,6 +77,7 @@ fn main() {
                     veyla_setup::core::Mode::Uninstall => "uninstall",
                     veyla_setup::core::Mode::Update => "update",
                     veyla_setup::core::Mode::Install => "install",
+                    veyla_setup::core::Mode::Dependencies => "dependencies",
                 };
                 let mut command = std::process::Command::new(&temp);
                 command
@@ -94,6 +95,26 @@ fn main() {
                 }
                 if options.no_launch {
                     command.arg("--no-launch");
+                }
+                if let Some(path) = &options.components_manifest {
+                    command.arg(format!("--components-manifest={}", path.display()));
+                }
+                if let Some(path) = &options.components_signature {
+                    command.arg(format!("--components-signature={}", path.display()));
+                }
+                if let Some(url) = &options.components_url {
+                    command.arg(format!("--components-url={url}"));
+                }
+                if let Some(path) = &options.components_cache {
+                    command.arg(format!("--components-cache={}", path.display()));
+                }
+                if options.offline_components {
+                    command.arg("--offline-components");
+                }
+                if options.install_ai_runtime {
+                    command.arg("--ai-runtime");
+                } else {
+                    command.arg("--no-ai-runtime");
                 }
                 if let Err(error) = command.spawn() {
                     ui::fatal(&format!("Cannot start the installer: {error}"));

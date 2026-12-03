@@ -24,8 +24,9 @@
 > **3.0.0 beta 21 is the current published beta:** 15 complete themes, 41
 > semantic color roles, a full custom theme editor, FSR and a unified installer.
 > [Download beta 21](https://github.com/bulinatu/Veyla/releases/tag/v3.0.0-beta21).
-> A Beta22 release candidate is prepared locally and **not published** yet.
-> The latest stable build remains [2.7.10](https://github.com/bulinatu/Veyla/releases/tag/v2.7.10).
+> A Beta23 dependency-complete release candidate is prepared locally and **not
+> published** yet. The latest stable build remains
+> [2.7.10](https://github.com/bulinatu/Veyla/releases/tag/v2.7.10).
 
 ---
 
@@ -43,7 +44,7 @@ You pair once, pick a preset, and press **Connect & Play**.
 The latest beta is the active pre-release line. The stable build remains the
 conservative choice if you want the older standalone package.
 
-| Capability | **3.0.0 beta 22 RC** (local, unpublished) | **2.7.10** (latest stable) |
+| Capability | **3.0.0 beta 23 RC** (local, unpublished) | **2.7.10** (latest stable) |
 |---|---|---|
 | Distribution | Unified per-user setup: install, update, repair and uninstall | Standalone ZIP + update executable |
 | Update safety | RSA-signed setup, manifest/hash verification, rollback and active-stream guard | In-app update flow with standalone update package |
@@ -60,7 +61,7 @@ conservative choice if you want the older standalone package.
 | Corresponding source | Published source archive with SHA-256 sidecar | Source repository only |
 
 > Beta features may still have known limitations. Read the
-> [Beta22 RC release notes](docs/49-release-notes-3.0.0-beta22.md) and
+> [Beta23 RC release notes](docs/49-release-notes-3.0.0-beta23.md) and
 > [known limitations](docs/KNOWN_LIMITATIONS.md) before installing.
 
 ## What you get
@@ -159,7 +160,7 @@ cmake --build build --config Release --parallel
 powershell -File tools\build_ui.ps1
 powershell -File tools\build_setup.ps1
 powershell -File tools\package_release.ps1 -NoZip
-powershell -File tools\build_installer.ps1 -Version 3.0.0-beta22 `
+powershell -File tools\build_installer.ps1 -Version 3.0.0-beta23 `
   -SigningKey C:\secure\veyla-release-key.b64
 # Optional release signing: add -AuthenticodeThumbprint <thumbprint>.
 # See docs/31-release-signing.md before publishing anything.
@@ -208,7 +209,7 @@ publish source or a build tree that contains them.
 - 150%/200% text scales are not exposed; the UI offers 90/100/110/125%.
 - HDR output and advanced display modes are not part of the validated beta
   path. See [`docs/KNOWN_LIMITATIONS.md`](docs/KNOWN_LIMITATIONS.md) and the
-  [Beta22 RC release notes](docs/49-release-notes-3.0.0-beta22.md).
+  [Beta23 RC release notes](docs/49-release-notes-3.0.0-beta23.md).
 
 ## Roadmap
 

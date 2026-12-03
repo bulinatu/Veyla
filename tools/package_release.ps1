@@ -187,6 +187,33 @@ terms are in NVIDIA-DLSS-NOTICE.txt. chiaki-ng is AGPL-3.0-only-OpenSSL; the
 full text is in chiaki-ng-AGPL-3.0-only-OpenSSL.txt.
 "@
 Set-Content -LiteralPath (Join-Path $licenses "SOURCE-OFFER.txt") -Value $sourceOffer -Encoding UTF8
+
+$aiRuntimeNotice = @"
+Optional AI runtime packs
+
+Veyla 3.0.0-beta23 can automatically download two optional upstream runtime
+packs after installation. They are not included in Veyla binaries or source:
+
+- NeuralScreen 2.7.0 (NR worker and NVIDIA DLSS Neural Rendering runtime)
+  https://github.com/perseval-BLR/NeuralScreen
+  Archive: https://github.com/perseval-BLR/NeuralScreen/releases/download/v2.7.0/neuralscreen-v2.7.0-full.zip
+  SHA-256: 84b7adc1de71fc0f16ac8dd58be033bd7df91b81b752f066a1de7f63ac7d33c7
+  License: PolyForm Strict 1.0.0; NVIDIA runtime files remain NVIDIA property.
+
+- DLSSG-SM86 0.4.2 (frame-generation proxy for RTX 20/30/40 above 2x)
+  https://github.com/sdli1995/dlssg_for_sm86
+  Archive: https://github.com/sdli1995/dlssg_for_sm86/releases/download/0.4.2/dlssg-release-0.4.2-x64.zip
+  SHA-256: 492bbd0c8429af27cf74dabcd51f733c56993d0e2ccf176c503c19ef090b2133
+  License: project source MIT; binary kernels and NVIDIA runtime are
+  third-party materials, not relicensed by Veyla.
+
+Veyla verifies the exact archive SHA-256 before extracting anything. It does
+not redistribute either pack. Users remain responsible for complying with the
+upstream licenses and NVIDIA's terms.
+"@
+Set-Content -LiteralPath (Join-Path $licenses "AI-RUNTIME-NOTICE.txt") `
+    -Value $aiRuntimeNotice -Encoding UTF8
+
 Set-Content -LiteralPath (Join-Path $dest "version.txt") -Value $version -Encoding ASCII
 
 # --- MSVC runtime -----------------------------------------------------------
@@ -239,13 +266,14 @@ Pre-release notes
   manages its NeuralScreen child, monitors it and never injects the MFG proxy
   into that child. NR remains CPU-transport and is not performance-parity with
   Veyra's SF NR; see docs/51-veyra-parity-matrix.md.
-- Optional user runtimes can be dropped into
-  %APPDATA%\BetterRemotePlayNext\runtime-import and are merged into
-  <install>\nr\native on the next start. Existing user files are preserved.
-  The included install-ai-runtime.ps1 does the same merge from a folder or ZIP:
+- Optional AI runtimes are downloaded from their official upstream releases
+  by the signed dependency manager and merged into <install>\nr\native.
+  Existing user files are preserved. A local folder or ZIP can still be
+  imported as an offline fallback with:
     powershell -File install-ai-runtime.ps1 -Source <runtime-folder-or-zip>
 - Release packaging includes only redistributable runtimes and their notices.
-  The NeuralScreen worker/DLL and the proxy remain user-supplied.
+  NeuralScreen and DLSSG-SM86 are fetched from their official releases, not
+  bundled by Veyla.
 - Real PS5 validation is partial: 1080p -> 1440p, DLSS SR + DLSS-G 4x, about
   120 output fps from a ~30 fps source. The default GPU path ran 776 pairs with
   late p95 0.12 ms and one miss. Long soak, HDR, 4K and RTX 20/30 hardware were
@@ -705,10 +733,12 @@ Runtimes
 - chiaki-ng is linked into the engine under AGPL-3.0-only-OpenSSL
   (licenses\chiaki-ng-AGPL-3.0-only-OpenSSL.txt). The corresponding source is
   the separate source archive described in licenses\SOURCE-OFFER.txt.
-- Neural Rendering and DLSS-G above 2x are optional: they need a separately
-  installed vendor runtime that is not redistributed in this package. Without
-  it the app uses DLSS-G 2x from the NVIDIA driver when available, and reports
-  Neural Rendering as unavailable instead of faking it.
+- Neural Rendering and DLSS-G above 2x are provisioned automatically by the
+  signed dependency manager from the official NeuralScreen and DLSSG-SM86
+  releases. Veyla does not redistribute those runtimes; the exact release
+  archives and SHA-256 values are recorded in licenses\AI-RUNTIME-NOTICE.txt.
+  Without them the app uses DLSS-G 2x from the NVIDIA driver when available,
+  and reports Neural Rendering as unavailable instead of faking it.
 - The app is not affiliated with Sony Interactive Entertainment.
 
 Brand
@@ -788,7 +818,8 @@ foreach ($required in @("veyla.exe", "veyla-engine.exe", "veyla-ai-worker.exe",
                         "licenses\AMD-FSR-LICENSE.md",
                         "licenses\NVIDIA-DLSS-NOTICE.txt",
                         "licenses\chiaki-ng-AGPL-3.0-only-OpenSSL.txt",
-                        "licenses\SOURCE-OFFER.txt")) {
+                        "licenses\SOURCE-OFFER.txt",
+                        "licenses\AI-RUNTIME-NOTICE.txt")) {
     if (-not (Test-Path -LiteralPath (Join-Path $dest $required))) {
         throw "RC package is missing $required"
     }

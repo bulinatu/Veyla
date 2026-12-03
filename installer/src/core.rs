@@ -53,6 +53,7 @@ pub enum Mode {
     Repair,
     Uninstall,
     Maintenance,
+    Dependencies,
 }
 
 impl Mode {
@@ -63,6 +64,7 @@ impl Mode {
             Mode::Repair => "Repair",
             Mode::Uninstall => "Uninstall",
             Mode::Maintenance => "Maintenance",
+            Mode::Dependencies => "Dependencies",
         }
     }
 }
@@ -78,6 +80,12 @@ pub struct Options {
     pub yes: bool,
     pub from_temp: bool,
     pub no_launch: bool,
+    pub components_manifest: Option<PathBuf>,
+    pub components_signature: Option<PathBuf>,
+    pub components_url: Option<String>,
+    pub components_cache: Option<PathBuf>,
+    pub offline_components: bool,
+    pub install_ai_runtime: bool,
 }
 
 impl Default for Options {
@@ -92,6 +100,12 @@ impl Default for Options {
             yes: false,
             from_temp: false,
             no_launch: false,
+            components_manifest: None,
+            components_signature: None,
+            components_url: None,
+            components_cache: None,
+            offline_components: false,
+            install_ai_runtime: true,
         }
     }
 }
@@ -1544,6 +1558,23 @@ pub fn install_or_update(
     if let Err(error) = write_registry(target, &outcome.version, &state) {
         warnings.push(error);
     }
+    if opts.components_manifest.is_some()
+        || opts.components_url.is_some()
+        || opts.install_ai_runtime
+    {
+        let explicit = opts.components_manifest.is_some() || opts.components_url.is_some();
+        match crate::dependencies::ensure_from_options(opts, target, progress) {
+            Ok(Some(report)) => warnings.push(report),
+            Ok(None) => {}
+            Err(error) if !explicit => {
+                crate::core::log(&format!(
+                    "optional dependency provisioning skipped: {error}"
+                ));
+                warnings.push(format!("AI runtime provisioning skipped: {error}"));
+            }
+            Err(error) => return Err(error),
+        }
+    }
     progress(Phase::Done, 1.0, "Veyla is ready");
     if launch && !opts.no_launch {
         let _ = launch_app(target);
@@ -1674,6 +1705,22 @@ pub fn run_headless(opts: &Options, target: &Path, start_menu: bool, desktop: bo
         Mode::Repair => repair(opts, target, &progress),
         Mode::Uninstall => uninstall(opts, target, false, &progress),
         Mode::Maintenance => Err("Maintenance mode has no headless action.".into()),
+        Mode::Dependencies => {
+            let report = crate::dependencies::ensure_from_options(opts, target, &progress)?
+                .ok_or("No dependency manifest was supplied.")?;
+            let version = fs::read_to_string(target.join("version.txt"))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            Ok(Outcome {
+                mode: Mode::Dependencies,
+                version,
+                install_dir: target.to_path_buf(),
+                files_written: 0,
+                files_removed: 0,
+                warning: (!report.is_empty()).then_some(report),
+            })
+        }
     }
 }
 
