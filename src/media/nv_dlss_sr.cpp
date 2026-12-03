@@ -19,6 +19,23 @@ namespace {
 
 constexpr unsigned long long kAppId = 0x0876232Cull;
 
+// CompareObjectHandles is exported by kernelbase on Windows 10+, but not by
+// every SDK import library. Resolve it once; fall back to handle equality on a
+// system that cannot provide it (cache miss is always safe).
+bool SameKernelObject(HANDLE a, HANDLE b) {
+    using CompareFn = BOOL(WINAPI*)(HANDLE, HANDLE);
+    static CompareFn compare = [] {
+        HMODULE module = ::GetModuleHandleW(L"kernelbase.dll");
+        return module ? reinterpret_cast<CompareFn>(
+                            ::GetProcAddress(module, "CompareObjectHandles"))
+                      : nullptr;
+    }();
+    if (compare) {
+        return compare(a, b) != FALSE;
+    }
+    return a == b;
+}
+
 using InitFn = NVSDK_NGX_Result(NVSDK_CONV*)(unsigned long long, const wchar_t*, ID3D12Device*,
                                              NVSDK_NGX_Version);
 using GetCapFn = NVSDK_NGX_Result(NVSDK_CONV*)(NVSDK_NGX_Parameter**);
@@ -200,8 +217,13 @@ bool NvDlssSr::EnsureDevice(std::string& detail) {
         detail = "D3D12CreateDevice failed";
         return false;
     }
+    device_.As(&device1_);
     device_.As(&device5_);
     context_.As(&context4_);
+    if (!device1_ || !device5_ || !context4_) {
+        detail = "D3D11 device does not expose shared-resource/fence interfaces";
+        return false;
+    }
 
     D3D12_COMMAND_QUEUE_DESC queue_desc{};
     queue_desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -529,12 +551,13 @@ bool NvDlssSr::WaitPending(std::string& detail) {
     allocator_->Reset();
     list_->Reset(allocator_.Get(), nullptr);
     have_pending_ = false;
+    shared_input_keepalive_.Reset();
+    shared_fence_keepalive_.Reset();
     return true;
 }
 
 bool NvDlssSr::Process(const uint8_t* rgba, int width, int height, Frame& out,
                        std::string& detail, bool synchronous) {
-    auto* params = static_cast<NVSDK_NGX_Parameter*>(parameters_);
     if (!feature_ || !rgba || width != in_width_ || height != in_height_) {
         detail = "DLSS SR is not initialized for this frame size";
         return false;
@@ -558,7 +581,158 @@ bool NvDlssSr::Process(const uint8_t* rgba, int width, int height, Frame& out,
     context4_->Signal(fence11_.Get(), input_value);
     context_->Flush();
     queue_->Wait(fence12_.Get(), input_value);
+    if (!EvaluateInput(slot, out, detail, synchronous)) {
+        return false;
+    }
+    last_ms_ = NowMs() - started;
+    return true;
+}
 
+bool NvDlssSr::ProcessShared(HANDLE texture, HANDLE fence, std::uint64_t fence_value,
+                             int width, int height, Frame& out, std::string& detail,
+                             bool synchronous) {
+    if (!feature_ || !texture || !fence || width != in_width_ || height != in_height_) {
+        detail = "DLSS SR is not initialized for this shared frame size";
+        return false;
+    }
+    if (!device1_ || !device5_ || !context4_) {
+        detail = "DLSS SR shared-input interfaces are unavailable";
+        return false;
+    }
+    const double started = NowMs();
+    if (have_pending_) {
+        if (!WaitPending(detail)) {
+            return false;
+        }
+        last_output_slot_ = pending_slot_;
+        have_output_ = true;
+    }
+    const int slot = have_output_ ? (last_output_slot_ ^ 1) : 0;
+    output_slot_ = slot;
+
+    const std::uint64_t now_tick = ::GetTickCount64();
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> shared;
+    bool texture_cached = false;
+    for (auto& entry : shared_texture_cache_) {
+        if (entry.handle && SameKernelObject(entry.handle, texture)) {
+            shared = entry.texture;
+            entry.last_used = now_tick;
+            texture_cached = true;
+            break;
+        }
+    }
+    if (!texture_cached) {
+        const HRESULT texture_hr =
+            device1_->OpenSharedResource1(texture, IID_PPV_ARGS(&shared));
+        if (FAILED(texture_hr) || !shared) {
+            char text[224];
+            std::snprintf(text, sizeof(text),
+                          "DLSS SR cannot open the decoder shared texture "
+                          "(hr=0x%08lX handle=%p size=%dx%d cache=%zu)",
+                          static_cast<unsigned long>(texture_hr),
+                          reinterpret_cast<void*>(texture), width, height,
+                          shared_texture_cache_.size());
+            detail = text;
+            return false;
+        }
+        D3D11_TEXTURE2D_DESC desc{};
+        shared->GetDesc(&desc);
+        if (desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM ||
+            desc.Width != static_cast<UINT>(width) ||
+            desc.Height != static_cast<UINT>(height)) {
+            detail = "decoder shared texture format or size does not match DLSS SR";
+            return false;
+        }
+        HANDLE keep = nullptr;
+        if (::DuplicateHandle(::GetCurrentProcess(), texture, ::GetCurrentProcess(),
+                              &keep, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+            if (shared_texture_cache_.size() >= 4) {
+                auto oldest = std::min_element(
+                    shared_texture_cache_.begin(), shared_texture_cache_.end(),
+                    [](const SharedTextureEntry& a, const SharedTextureEntry& b) {
+                        return a.last_used < b.last_used;
+                    });
+                if (oldest != shared_texture_cache_.end()) {
+                    if (oldest->handle) {
+                        ::CloseHandle(oldest->handle);
+                    }
+                    shared_texture_cache_.erase(oldest);
+                }
+            }
+            shared_texture_cache_.push_back(
+                SharedTextureEntry{keep, shared, width, height, now_tick});
+        }
+    }
+    Microsoft::WRL::ComPtr<ID3D11Fence> producer;
+    bool fence_cached = false;
+    for (auto& entry : shared_fence_cache_) {
+        if (entry.handle && SameKernelObject(entry.handle, fence)) {
+            producer = entry.fence;
+            entry.last_used = now_tick;
+            fence_cached = true;
+            break;
+        }
+    }
+    if (!fence_cached) {
+        const HRESULT fence_hr =
+            device5_->OpenSharedFence(fence, IID_PPV_ARGS(&producer));
+        if (FAILED(fence_hr) || !producer) {
+            char text[224];
+            std::snprintf(text, sizeof(text),
+                          "DLSS SR cannot open the decoder shared fence "
+                          "(hr=0x%08lX handle=%p value=%llu cache=%zu)",
+                          static_cast<unsigned long>(fence_hr),
+                          reinterpret_cast<void*>(fence),
+                          static_cast<unsigned long long>(fence_value),
+                          shared_fence_cache_.size());
+            detail = text;
+            return false;
+        }
+        HANDLE keep = nullptr;
+        if (::DuplicateHandle(::GetCurrentProcess(), fence, ::GetCurrentProcess(),
+                              &keep, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+            if (shared_fence_cache_.size() >= 4) {
+                auto oldest = std::min_element(
+                    shared_fence_cache_.begin(), shared_fence_cache_.end(),
+                    [](const SharedFenceEntry& a, const SharedFenceEntry& b) {
+                        return a.last_used < b.last_used;
+                    });
+                if (oldest != shared_fence_cache_.end()) {
+                    if (oldest->handle) {
+                        ::CloseHandle(oldest->handle);
+                    }
+                    shared_fence_cache_.erase(oldest);
+                }
+            }
+            shared_fence_cache_.push_back(
+                SharedFenceEntry{keep, producer, now_tick});
+        }
+    }
+    // The decoder fence was signalled after the video-processor blit. Queue the
+    // wait on the worker's immediate context, then copy on the GPU. No CPU
+    // pixel readback or UpdateSubresource is involved.
+    context4_->Wait(producer.Get(), fence_value);
+    context_->CopyResource(input11_.Get(), shared.Get());
+    const UINT64 input_value = ++fence_value_;
+    context4_->Signal(fence11_.Get(), input_value);
+    context_->Flush();
+    queue_->Wait(fence12_.Get(), input_value);
+    // Keep both imported resources alive until the queued copy and NGX
+    // evaluation have completed. WaitPending() releases them.
+    shared_input_keepalive_ = std::move(shared);
+    shared_fence_keepalive_ = std::move(producer);
+    if (!EvaluateInput(slot, out, detail, synchronous)) {
+        shared_input_keepalive_.Reset();
+        shared_fence_keepalive_.Reset();
+        return false;
+    }
+    last_ms_ = NowMs() - started;
+    return true;
+}
+
+bool NvDlssSr::EvaluateInput(int slot, Frame& out, std::string& detail,
+                             bool synchronous) {
+    auto* params = static_cast<NVSDK_NGX_Parameter*>(parameters_);
     auto barrier = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES before,
                        D3D12_RESOURCE_STATES after) {
         D3D12_RESOURCE_BARRIER b{};
@@ -640,7 +814,6 @@ bool NvDlssSr::Process(const uint8_t* rgba, int width, int height, Frame& out,
     }
     out.texture = output11_[last_output_slot_];
     out.srv = output_srv_[last_output_slot_];
-    last_ms_ = NowMs() - started;
     status_ = "upscaling";
     return true;
 }
@@ -703,7 +876,23 @@ bool NvDlssSr::ReadbackSlot(int slot, std::vector<uint8_t>& out, std::string& de
     return true;
 }
 
+void NvDlssSr::ClearSharedCache() {
+    for (auto& entry : shared_texture_cache_) {
+        if (entry.handle) {
+            ::CloseHandle(entry.handle);
+        }
+    }
+    shared_texture_cache_.clear();
+    for (auto& entry : shared_fence_cache_) {
+        if (entry.handle) {
+            ::CloseHandle(entry.handle);
+        }
+    }
+    shared_fence_cache_.clear();
+}
+
 void NvDlssSr::Shutdown() {
+    ClearSharedCache();
     if (feature_ && api_ && api_->release) {
         if (queue_ && fence12_) {
             // Drain before releasing the feature.
@@ -743,6 +932,8 @@ void NvDlssSr::Shutdown() {
     pending_value_ = 0;
     have_pending_ = false;
     have_output_ = false;
+    shared_input_keepalive_.Reset();
+    shared_fence_keepalive_.Reset();
     motion12_.Reset();
     depth12_.Reset();
     guide_heap_.Reset();

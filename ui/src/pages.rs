@@ -1173,22 +1173,10 @@ impl Root {
             "Output",
             "Presentation and scaling",
             vec![
-                self.seg_row(
-                    "video.output",
-                    "Output resolution",
-                    "Native keeps the source untouched",
-                    &[
-                        ("Native", "native"),
-                        ("1080p", "1080p"),
-                        ("1440p", "1440p"),
-                        ("4K", "2160p"),
-                    ],
-                    cx,
-                ),
                 self.seg_int_row(
                     "video.render_target",
                     "Render target",
-                    "Internal target before presentation",
+                    "The swapchain renders at this size, then DXGI fits it to the stream window",
                     &[(0, "Window"), (1080, "1080"), (1440, "1440"), (2160, "2160")],
                     cx,
                 ),
@@ -1196,8 +1184,8 @@ impl Root {
                 self.seg_int_row(
                     "video.reflex",
                     "NVIDIA Reflex",
-                    "Parent presenter only; DLSS-G owns its own swapchain",
-                    &[(0, "Off"), (1, "On"), (2, "Boost")],
+                    "NVAPI latency markers on the active swapchain; driver sleep stays off because it breaks the waitable clock",
+                    &[(0, "Off"), (1, "Markers"), (2, "Markers + Boost")],
                     cx,
                 ),
                 self.stepper_row(
@@ -1553,31 +1541,23 @@ impl Root {
             } else {
                 30
             };
-            // Only offer multipliers whose output lands on whole vblanks.
-            // On 240 Hz with 30 fps content that is 2x (60) and 4x (120);
-            // with 60 fps content it is 2x (120) and 4x (240).
+            // Absolute deadline pacing does not require a whole-vblank
+            // divisor. Offer every multiplier whose output fits the panel;
+            // the engine's adaptive scheduler and 1 ms base lead handle the
+            // cadence. 30 fps on 144 Hz therefore offers 4x, and 30 fps on
+            // 240 Hz offers up to 6x.
             let raw_cap = if display_hz > 0 {
                 (display_hz / nominal).clamp(2, max_mult)
             } else {
                 max_mult
             };
-            let mut cap = 2;
-            if display_hz == 0 {
-                cap = raw_cap;
-            } else {
-                for m in (2..=raw_cap).rev() {
-                    if display_hz % (nominal * m) == 0 {
-                        cap = m;
-                        break;
-                    }
-                }
-            }
+            let cap = raw_cap;
             let mut multiplier_options: Vec<(i64, &'static str)> = Vec::new();
             if multi {
                 multiplier_options.push((0, "Auto"));
             }
             for m in 2..=cap {
-                if display_hz == 0 || display_hz % (nominal * m) == 0 {
+                if display_hz == 0 || nominal * m <= display_hz {
                     multiplier_options.push((
                         m,
                         match m {
@@ -1617,8 +1597,8 @@ impl Root {
                 )
             } else if display_hz > 0 {
                 format!(
-                    "Whole-vblank multipliers for {} fps on {} Hz; 2x = lowest delay.",
-                    nominal, display_hz
+                    "Multipliers up to {}x fit {} Hz here; 2x = lowest delay.",
+                    cap, display_hz
                 )
             } else {
                 "2x is the lowest delay; higher multipliers need panel headroom."
@@ -1629,6 +1609,12 @@ impl Root {
                 "Multiplier",
                 &multiplier_note,
                 &multiplier_options,
+                cx,
+            ));
+            fg_rows.push(self.toggle_row(
+                "ai.adaptive",
+                "Adaptive multiplier",
+                "Lower the requested multiplier after repeated deadline misses and recover it after stable pacing. The worker updates in place; no restart.",
                 cx,
             ));
             fg_rows.push(self.seg_int_row(
@@ -1750,7 +1736,7 @@ impl Root {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .child(widgets::dot(if self.status.nr_runtime {
+                    .child(widgets::dot(if self.status.nr_usable() {
                         theme::success_u32()
                     } else {
                         theme::warning_u32()
@@ -1778,10 +1764,11 @@ impl Root {
                     "not ready - safe fallback path".to_string()
                 },
             ))
-            .child(self.toggle_row(
+            .child(self.toggle_row_enabled(
                 "ai.neural_render",
                 "Neural rendering",
                 "Run the network on every presented frame",
+                self.status.nr_usable(),
                 cx,
             ))
             .child(self.seg_int_row(

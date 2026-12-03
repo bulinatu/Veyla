@@ -80,7 +80,8 @@ struct StreamingSettings {
 };
 
 struct VideoSettings {
-    Resolution output = Resolution::Native;
+    // The old video.output control duplicated this value and was consumed by
+    // no renderer. render_target is the single internal/presentation target.
     bool vsync = true;
     bool vrr = true;
     bool hdr = false;
@@ -89,6 +90,44 @@ struct VideoSettings {
     int reflex = 0;  // 0 off, 1 markers, 2 markers + boost
     int render_target = 0;  // 0 window, 1080/1440/2160
 };
+
+inline bool IsSupportedRenderTarget(int target) {
+    return target == 0 || target == 1080 || target == 1440 || target == 2160;
+}
+
+inline bool IsSupportedRenderTargetSize(int width, int height) {
+    return (width == 0 && height == 0) ||
+           (width == 1920 && height == 1080) ||
+           (width == 2560 && height == 1440) ||
+           (width == 3840 && height == 2160);
+}
+
+inline int RenderTargetWidth(int target) {
+    switch (target) {
+        case 1080: return 1920;
+        case 1440: return 2560;
+        case 2160: return 3840;
+        default: return 0;
+    }
+}
+
+inline int RenderTargetHeight(int target) {
+    switch (target) {
+        case 1080: return 1080;
+        case 1440: return 1440;
+        case 2160: return 2160;
+        default: return 0;
+    }
+}
+
+inline int RenderTargetForResolution(Resolution resolution) {
+    switch (resolution) {
+        case Resolution::R1080: return 1080;
+        case Resolution::R1440: return 1440;
+        case Resolution::R2160: return 2160;
+        default: return 0;
+    }
+}
 
 struct AiSettings {
     bool super_resolution = false;
@@ -244,6 +283,7 @@ struct ConsoleCandidate {
 };
 
 struct StreamSnapshot {
+    std::uint64_t session_id = 0;
     bool connected = false;
     bool streaming = false;
     bool connecting = false;

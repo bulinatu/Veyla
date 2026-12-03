@@ -142,6 +142,37 @@ impl Root {
         widgets::row(label, hint, control)
     }
 
+    pub fn toggle_enabled(
+        &self,
+        key: &'static str,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let on = enabled && self.settings.b(key, false);
+        widgets::switch_enabled(
+            key,
+            on,
+            enabled,
+            cx.listener(move |this, _: &ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
+                this.settings.flip(key);
+                this.persist();
+                cx.notify();
+            }),
+        )
+    }
+
+    pub fn toggle_row_enabled(
+        &self,
+        key: &'static str,
+        label: &'static str,
+        hint: &'static str,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let control = self.toggle_enabled(key, enabled, cx);
+        widgets::row(label, hint, control)
+    }
+
     fn pill(
         label: &'static str,
         selected: bool,

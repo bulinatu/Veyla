@@ -3,6 +3,7 @@
 #include "media/fg_proxy.h"
 
 #include <windows.h>
+#include <bcrypt.h>
 #include <winver.h>
 
 #include <algorithm>
@@ -14,6 +15,7 @@
 #include <map>
 #include <sstream>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace brp::media::runtime {
@@ -251,15 +253,50 @@ std::vector<fs::path> Candidates(const fs::path& install_dir, const std::wstring
     return out;
 }
 
-std::wstring FindProxyDir(const std::vector<fs::path>& candidates, bool* present) {
-    for (const auto& dir : candidates) {
-        DlssgProxyLayout layout;
-        if (ResolveDlssgProxyLayout(dir.wstring(), &layout)) {
-            *present = true;
-            return dir.wstring();
+std::size_t SelectProxyCandidateInternal(
+    const std::vector<ProxyCandidate>& candidates) {
+    std::size_t modern = ProxyCandidateNpos;
+    std::size_t legacy = ProxyCandidateNpos;
+    for (std::size_t index = 0; index < candidates.size(); ++index) {
+        const ProxyCandidate& candidate = candidates[index];
+        if (!candidate.layout_valid || !candidate.valid) {
+            continue;
+        }
+        if (candidate.modern && modern == ProxyCandidateNpos) {
+            modern = index;
+        } else if (!candidate.modern && legacy == ProxyCandidateNpos) {
+            legacy = index;
         }
     }
-    return {};
+    return modern != ProxyCandidateNpos ? modern : legacy;
+}
+
+std::wstring FindProxyDir(const std::vector<fs::path>& candidates, bool* present) {
+    std::vector<ProxyCandidate> discovered;
+    for (const auto& dir : candidates) {
+        DlssgProxyLayout layout;
+        if (!ResolveDlssgProxyLayout(dir.wstring(), &layout)) {
+            continue;
+        }
+        ProxyCandidate candidate;
+        candidate.layout_valid = true;
+        candidate.modern =
+            fs::path(layout.dll).filename().wstring() == L"version.dll";
+        candidate.dir = dir.wstring();
+        std::string detail;
+        candidate.valid = ValidateProxyRuntime(candidate.dir, detail);
+        discovered.push_back(std::move(candidate));
+    }
+    if (discovered.empty()) {
+        return {};
+    }
+    std::size_t selected = SelectProxyCandidateInternal(discovered);
+    if (selected == ProxyCandidateNpos) {
+        // Keep the first layout-valid tree for actionable validation errors.
+        selected = 0;
+    }
+    *present = true;
+    return discovered[selected].dir;
 }
 
 std::wstring FindNrDir(const std::vector<fs::path>& candidates, bool* present) {
@@ -311,6 +348,212 @@ bool CopyMissingFile(const fs::path& source, const fs::path& destination,
                  ec.message();
         return false;
     }
+    return true;
+}
+
+bool Sha256File(const fs::path& path, std::string& hex, std::string& detail) {
+    HANDLE file = ::CreateFileW(path.c_str(), GENERIC_READ,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        detail = "cannot open " + Narrow(path.wstring()) + " (error " +
+                 std::to_string(::GetLastError()) + ")";
+        return false;
+    }
+    BCRYPT_ALG_HANDLE alg = nullptr;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    std::vector<unsigned char> object;
+    std::vector<unsigned char> digest;
+    bool ok = false;
+    do {
+        if (!BCRYPT_SUCCESS(::BCryptOpenAlgorithmProvider(
+                &alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0))) {
+            detail = "cannot open SHA-256 provider";
+            break;
+        }
+        DWORD object_bytes = 0;
+        DWORD digest_bytes = 0;
+        DWORD written = 0;
+        if (!BCRYPT_SUCCESS(::BCryptGetProperty(
+                alg, BCRYPT_OBJECT_LENGTH,
+                reinterpret_cast<PUCHAR>(&object_bytes), sizeof(object_bytes),
+                &written, 0)) ||
+            !BCRYPT_SUCCESS(::BCryptGetProperty(
+                alg, BCRYPT_HASH_LENGTH,
+                reinterpret_cast<PUCHAR>(&digest_bytes), sizeof(digest_bytes),
+                &written, 0))) {
+            detail = "cannot query SHA-256 sizes";
+            break;
+        }
+        object.resize(object_bytes);
+        digest.resize(digest_bytes);
+        if (!BCRYPT_SUCCESS(::BCryptCreateHash(alg, &hash, object.data(),
+                                               object_bytes, nullptr, 0, 0))) {
+            detail = "cannot create SHA-256 hash";
+            break;
+        }
+        std::vector<unsigned char> buffer(1u << 20);
+        for (;;) {
+            DWORD read = 0;
+            if (!::ReadFile(file, buffer.data(),
+                            static_cast<DWORD>(buffer.size()), &read, nullptr)) {
+                detail = "cannot read " + Narrow(path.wstring()) + " (error " +
+                         std::to_string(::GetLastError()) + ")";
+                break;
+            }
+            if (read == 0) {
+                ok = true;
+                break;
+            }
+            if (!BCRYPT_SUCCESS(::BCryptHashData(hash, buffer.data(), read, 0))) {
+                detail = "cannot hash " + Narrow(path.wstring());
+                break;
+            }
+        }
+        if (!ok) {
+            break;
+        }
+        if (!BCRYPT_SUCCESS(::BCryptFinishHash(hash, digest.data(), digest_bytes, 0))) {
+            detail = "cannot finish SHA-256 hash";
+            ok = false;
+            break;
+        }
+        static const char* kHex = "0123456789abcdef";
+        hex.resize(static_cast<std::size_t>(digest_bytes) * 2u);
+        for (DWORD i = 0; i < digest_bytes; ++i) {
+            hex[static_cast<std::size_t>(i) * 2u] = kHex[digest[i] >> 4];
+            hex[static_cast<std::size_t>(i) * 2u + 1u] = kHex[digest[i] & 0x0F];
+        }
+        detail.clear();
+    } while (false);
+    if (hash) {
+        ::BCryptDestroyHash(hash);
+    }
+    if (alg) {
+        ::BCryptCloseAlgorithmProvider(alg, 0);
+    }
+    ::CloseHandle(file);
+    return ok;
+}
+
+bool WriteRuntimeManifest(const fs::path& target, std::string& detail) {
+    const fs::path manifest = target / L"veyla-runtime-manifest.txt";
+    std::error_code ec;
+    fs::create_directories(target, ec);
+    if (ec) {
+        detail = "cannot create " + Narrow(target.wstring()) + ": " + ec.message();
+        return false;
+    }
+    const fs::path temp = target / L"veyla-runtime-manifest.tmp";
+    std::ofstream out(temp, std::ios::trunc);
+    if (!out) {
+        detail = "cannot write " + Narrow(temp.wstring());
+        return false;
+    }
+    out << "VEYLA-AI-RUNTIME-MANIFEST 1\n";
+    for (fs::recursive_directory_iterator it(target, ec), end; it != end;
+         it.increment(ec)) {
+        if (ec) {
+            detail = "cannot enumerate " + Narrow(target.wstring()) + ": " +
+                     ec.message();
+            return false;
+        }
+        if (!it->is_regular_file(ec)) {
+            continue;
+        }
+        const fs::path relative = fs::relative(it->path(), target, ec);
+        if (ec) {
+            continue;
+        }
+        const std::wstring name = it->path().filename().wstring();
+        if (name == L"veyla-runtime.txt" ||
+            name == L"veyla-runtime-manifest.txt" ||
+            name == L"veyla-runtime-manifest.tmp" ||
+            name.ends_with(L".ini") || name.ends_with(L".log") ||
+            name.ends_with(L".bak") ||
+            it->path().parent_path().filename() == L"logs") {
+            continue;
+        }
+        std::string hash;
+        std::string hash_detail;
+        if (!Sha256File(it->path(), hash, hash_detail)) {
+            detail = hash_detail;
+            return false;
+        }
+        out << "file " << hash << " " << fs::file_size(it->path(), ec) << " "
+            << relative.generic_string() << "\n";
+        if (ec) {
+            detail = "cannot size " + Narrow(it->path().wstring()) + ": " +
+                     ec.message();
+            return false;
+        }
+    }
+    out.close();
+    if (!out) {
+        detail = "cannot close " + Narrow(temp.wstring());
+        return false;
+    }
+    if (!::MoveFileExW(temp.c_str(), manifest.c_str(),
+                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        detail = "cannot activate runtime manifest (error " +
+                 std::to_string(::GetLastError()) + ")";
+        return false;
+    }
+    detail.clear();
+    return true;
+}
+
+bool VerifyRuntimeManifest(const fs::path& target, std::string& detail) {
+    const fs::path manifest = target / L"veyla-runtime-manifest.txt";
+    std::ifstream in(manifest);
+    if (!in) {
+        detail = "missing runtime manifest";
+        return false;
+    }
+    std::string line;
+    if (!std::getline(in, line) ||
+        line != "VEYLA-AI-RUNTIME-MANIFEST 1") {
+        detail = "unsupported runtime manifest header";
+        return false;
+    }
+    std::size_t files = 0;
+    while (std::getline(in, line)) {
+        if (line.empty()) {
+            continue;
+        }
+        if (line.rfind("file ", 0) != 0) {
+            detail = "malformed runtime manifest line";
+            return false;
+        }
+        std::istringstream stream(line.substr(5));
+        std::string hash;
+        std::uint64_t bytes = 0;
+        std::string relative;
+        if (!(stream >> hash >> bytes)) {
+            detail = "malformed runtime manifest file entry";
+            return false;
+        }
+        std::getline(stream, relative);
+        if (!relative.empty() && relative.front() == ' ') {
+            relative.erase(relative.begin());
+        }
+        const fs::path path = target / fs::path(relative);
+        std::error_code ec;
+        if (!fs::exists(path, ec) || !fs::is_regular_file(path, ec)) {
+            detail = "runtime file missing: " + relative;
+            return false;
+        }
+        if (fs::file_size(path, ec) != bytes || ec) {
+            detail = "runtime file size changed: " + relative;
+            return false;
+        }
+        ++files;
+    }
+    if (files == 0) {
+        detail = "runtime manifest contains no files";
+        return false;
+    }
+    detail.clear();
     return true;
 }
 
@@ -389,6 +632,10 @@ bool RuntimeSourceRoot(const fs::path& source, fs::path* root, std::string& deta
 }
 
 }  // namespace
+
+std::size_t SelectProxyCandidate(const std::vector<ProxyCandidate>& candidates) {
+    return SelectProxyCandidateInternal(candidates);
+}
 
 bool ValidateAmd64Dll(const std::wstring& path, std::string& detail) {
     IMAGE_FILE_HEADER header{};
@@ -588,10 +835,19 @@ AiRuntimeStatus InspectAiRuntime(const std::wstring& install_dir,
         status.nr.version = FileVersion(fs::path(status.nr.dir) / L"nvngx_dlssnr.dll");
     }
 
+    const fs::path manifest_dir = install / L"nr" / L"native";
+    status.runtime_manifest_present =
+        fs::exists(manifest_dir / L"veyla-runtime-manifest.txt", ec);
+    if (status.runtime_manifest_present) {
+        status.runtime_manifest_ok =
+            VerifyRuntimeManifest(manifest_dir, status.runtime_manifest_detail);
+    }
     if (proxy_present && !status.proxy.valid) {
         status.detail = "proxy: " + status.proxy.error;
     } else if (nr_present && !status.nr.valid) {
         status.detail = "neural rendering: " + status.nr.error;
+    } else if (status.runtime_manifest_present && !status.runtime_manifest_ok) {
+        status.detail = "runtime integrity: " + status.runtime_manifest_detail;
     } else {
         status.detail = "AI runtimes discovered";
     }
@@ -689,6 +945,12 @@ bool ImportAiRuntime(const std::wstring& source_dir, const std::wstring& install
         marker << "proxy=" << (has_proxy ? 1 : 0) << "\n";
         marker << "neural_rendering=" << (has_nr ? 1 : 0) << "\n";
         marker << "installed=true\n";
+    }
+    std::string manifest_detail;
+    if (!WriteRuntimeManifest(target, manifest_detail)) {
+        detail = "runtime copied but integrity manifest failed: " +
+                 manifest_detail;
+        return false;
     }
     detail = "runtime installed to " + Narrow(target.wstring());
     return true;

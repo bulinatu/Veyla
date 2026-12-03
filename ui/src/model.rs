@@ -138,7 +138,6 @@ impl Settings {
             ("streaming.bitrate_kbps", Value::from(50000)),
             ("streaming.frame_buffer", Value::from(1)),
             ("streaming.hdr", Value::from(false)),
-            ("video.output", Value::from("native")),
             ("video.vsync", Value::from(true)),
             ("video.vrr", Value::from(true)),
             ("video.hdr", Value::from(false)),
@@ -595,6 +594,12 @@ pub struct UiNotice {
 }
 
 impl Status {
+    /// The engine only enables NR when the runtime is present *and* valid.
+    /// Presets and controls must use the same condition.
+    pub fn nr_usable(&self) -> bool {
+        self.nr_runtime && self.nr_runtime_valid
+    }
+
     pub fn from_json(value: &Value) -> Self {
         let g = |k: &str| value.get(k);
         let s = |k: &str| g(k).and_then(Value::as_str).unwrap_or_default().to_string();
@@ -863,6 +868,18 @@ mod tests {
         }));
         assert!((status.refresh_holds_per_s - 180.0).abs() < 0.001);
         assert_eq!(status.drops, 3);
+    }
+
+    #[test]
+    fn nr_runtime_requires_presence_and_validity() {
+        let mut status = Status::default();
+        assert!(!status.nr_usable());
+        status.nr_runtime = true;
+        assert!(!status.nr_usable());
+        status.nr_runtime_valid = true;
+        assert!(status.nr_usable());
+        status.nr_runtime = false;
+        assert!(!status.nr_usable());
     }
 
     #[test]

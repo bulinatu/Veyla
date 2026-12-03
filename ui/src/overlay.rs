@@ -761,8 +761,8 @@ impl OverlayView {
                 rows.push(self.seg_row(
                     "video.reflex",
                     "NVIDIA Reflex",
-                    "Parent presenter; DLSS-G worker not covered",
-                    &[(0, "Off"), (1, "On"), (2, "Boost")],
+                    "NVAPI markers on the active swapchain; driver sleep disabled",
+                    &[(0, "Off"), (1, "Markers"), (2, "Markers + Boost")],
                     cx,
                 ));
             }

@@ -1,0 +1,13 @@
+﻿FFmpeg runtime source
+
+The avcodec-63, avformat-63, avutil-61, swresample-7 and swscale-10 DLLs in
+this package are from the BtbN FFmpeg-Builds LGPL shared build for FFmpeg 9.1:
+
+  https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/latest
+  asset: ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip
+  build: n9.1-7-gb19b76de55 (2026-11-30), LGPLv3, shared libraries
+
+The complete corresponding source for FFmpeg 9.1 and the build scripts are
+available from https://ffmpeg.org/download.html and
+https://github.com/FFmpeg-Builds/FFmpeg-Builds. The DLLs are separate files so
+they can be replaced with a compatible build.

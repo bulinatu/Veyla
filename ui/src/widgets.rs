@@ -354,25 +354,38 @@ pub fn switch(
     on: bool,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    switch_enabled(id, on, true, on_click)
+}
+
+pub fn switch_enabled(
+    id: impl Into<SharedString>,
+    on: bool,
+    enabled: bool,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
     div()
         .id(id.into())
         .w(px(46.0))
         .h(px(26.0))
         .rounded(px(13.0))
-        .bg(if on {
+        .bg(if !enabled {
+            theme::ink_rgba(0x0A)
+        } else if on {
             theme::accent_rgba(0xFF)
         } else {
             theme::ink_rgba(0x1F)
         })
-        .cursor_pointer()
-        .hover(move |s| {
-            if on {
-                s.bg(theme::accent_hover())
-            } else {
-                s.bg(theme::ink_rgba(0x2A))
-            }
+        .when(enabled, |el| el.cursor_pointer())
+        .when(enabled, |el| {
+            el.hover(move |s| {
+                if on {
+                    s.bg(theme::accent_hover())
+                } else {
+                    s.bg(theme::ink_rgba(0x2A))
+                }
+            })
+            .on_click(on_click)
         })
-        .on_click(on_click)
         .child(
             div()
                 .w(px(20.0))
@@ -380,7 +393,9 @@ pub fn switch(
                 .mt(px(3.0))
                 .ml(px(if on { 23.0 } else { 3.0 }))
                 .rounded(px(10.0))
-                .bg(if on {
+                .bg(if !enabled {
+                    theme::disabled_text()
+                } else if on {
                     theme::accent_fg()
                 } else {
                     theme::text()

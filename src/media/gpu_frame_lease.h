@@ -50,6 +50,7 @@ public:
     }
 
     int slot() const { return slot_; }
+    int owner_refs() const { return owner_ ? static_cast<int>(owner_.use_count()) : 0; }
 
 private:
     std::shared_ptr<GpuFrameLeaseState> state_;

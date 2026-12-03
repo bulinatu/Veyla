@@ -48,6 +48,9 @@ public:
                int height, int multiplier, std::string& detail,
                ID3D12Device* shared_device12 = nullptr,
                bool official_only = false);
+    // Changes the generated-frame count on the existing feature. Used by the
+    // adaptive scheduler so a multiplier change does not restart the worker.
+    bool SetMultiplier(int multiplier, std::string& detail);
     void Stop();
 
     // Session reuse: NGX feature creation/release is the expensive, driver-

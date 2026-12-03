@@ -92,6 +92,20 @@ public:
     bool TakeFrameOrdered(media::DecodedFrame& out, int max_queue,
                           session::QueuePressureSample* pressure = nullptr);
     void DiscardQueuedFrames() { streaming_.DiscardQueuedFrames(); }
+    // Caller-drained diagnostics: no production consumer, trace export, or UI
+    // wiring exists. The caller owns the output buffer and is the sole logical
+    // consumer. Poll often enough to keep the 256-record rings from overflowing;
+    // concurrent calls are serialized by the ring, but one owner is still
+    // recommended for stable export. No allocation is performed by the drain.
+    std::size_t DrainFrameTelemetry(brp::diag::TelemetryRingId ring,
+                                    brp::diag::FrameTrace* out,
+                                    std::size_t max) {
+        return streaming_.DrainTelemetry(ring, out, max);
+    }
+    brp::diag::TelemetryRingStats FrameTelemetryStats(
+        brp::diag::TelemetryRingId ring) const {
+        return streaming_.TelemetryStats(ring);
+    }
     std::uint64_t UniqueDiscarded() const { return streaming_.UniqueDiscarded(); }
     bool WaitForFrame(int timeout_ms);
     int QueueDepth();
@@ -134,6 +148,10 @@ private:
     bool ConnectCurrentLocked(std::uint64_t operation) const;
     std::uint64_t BeginConnectLocked();
     void CancelConnectLocked();
+    std::chrono::steady_clock::time_point Now() const;
+    // A failed session is stopped before a console/profile mutation so the old
+    // transport, decoder and console reservation cannot survive the change.
+    void StopFailedSession();
 
     mutable std::mutex mutex_;
     session::Profile profile_;
@@ -147,6 +165,9 @@ private:
         start_session_;
     std::function<bool(const std::string&, session::PsnAccount&, std::string&)>
         psn_complete_;
+    // Deterministic time source for the two recovery deadlines. Production
+    // leaves it empty and uses steady_clock.
+    std::function<std::chrono::steady_clock::time_point()> now_fn_;
     std::thread connect_thread_;
     std::thread discovery_thread_;
     std::atomic<bool> connecting_{false};
@@ -194,6 +215,14 @@ private:
     std::atomic<int> session_stalls_{0};
     int stall_count_ = 0;
     std::chrono::steady_clock::time_point first_stall_{};
+    // Recovery deadlines. first_frame_started_at_ is armed when Poll first
+    // observes Connecting; transport_stall_started_at_ is armed when the
+    // packet-age watchdog sees a complete video-packet stall.
+    std::chrono::steady_clock::time_point first_frame_started_at_{};
+    std::chrono::steady_clock::time_point transport_stall_started_at_{};
+    std::chrono::steady_clock::time_point transport_stall_requested_at_{};
+    bool transport_stall_active_ = false;
+    bool transport_stall_idr_sent_ = false;
     std::string advice_;
     // Drop/stutter warnings are throttled so a bad second does not fill the log.
     std::chrono::steady_clock::time_point last_warn_{};

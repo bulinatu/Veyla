@@ -49,6 +49,31 @@ $keyPath = Resolve-UnderRoot $SigningKey
 if (-not (Test-Path -LiteralPath $package -PathType Container)) {
     throw "Package folder not found: $package"
 }
+$versionFile = Join-Path $package "version.txt"
+if (-not (Test-Path -LiteralPath $versionFile -PathType Leaf)) {
+    throw "Package is missing version.txt: $package"
+}
+if ((Get-Content -LiteralPath $versionFile -Raw).Trim() -ne $Version) {
+    throw "Package version.txt does not match requested version $Version."
+}
+$forbiddenPackage = @()
+foreach ($name in @("nr", "nvidia-vfx")) {
+    $path = Join-Path $package $name
+    if (Test-Path -LiteralPath $path) { $forbiddenPackage += $path }
+}
+foreach ($name in @("install-state.txt", "update-failed.txt", "veyla-runtime.txt")) {
+    $path = Join-Path $package $name
+    if (Test-Path -LiteralPath $path) { $forbiddenPackage += $path }
+}
+foreach ($pattern in @("*.pdb", "*.lib", "*.exp", "veyla-classic.exe",
+                       "veyla-legacy.exe", "brp.exe", "brpnext.exe")) {
+    $forbiddenPackage += Get-ChildItem -LiteralPath $package -Recurse -File `
+        -Filter $pattern -ErrorAction SilentlyContinue
+}
+if ($forbiddenPackage.Count -gt 0) {
+    throw ("Package contains forbidden/transient entries: " +
+           (($forbiddenPackage | ForEach-Object { $_.ToString() }) -join ", "))
+}
 if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) {
     throw "Setup executable not found: $setup (build the installer crate first)."
 }

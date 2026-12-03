@@ -9,11 +9,21 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <limits>
 #include <system_error>
 #include <thread>
 
 namespace brp::next {
 namespace {
+// A 2 s gap at 30/60 fps is a complete video-path stall, not a normal frame
+// gap. The first keyframe request is sent at this point; if the video path is
+// still dead after the recovery window, the session is failed and the normal
+// auto-reconnect state machine takes over.
+constexpr auto kTransportStallProbe = std::chrono::milliseconds(2000);
+constexpr auto kTransportStallFailure = std::chrono::milliseconds(5000);
+constexpr auto kFirstFrameTimeout = std::chrono::seconds(10);
+constexpr std::uint64_t kNoVideoPacket = std::numeric_limits<std::uint64_t>::max();
+
 bool IsConsoleBusyError(const std::string& error) {
     return error.find("already in use") != std::string::npos ||
            error.find("is in use") != std::string::npos;
@@ -172,6 +182,18 @@ void StreamingService::CancelConnectLocked() {
     connect_op_ = 0;
 }
 
+std::chrono::steady_clock::time_point StreamingService::Now() const {
+    return now_fn_ ? now_fn_() : std::chrono::steady_clock::now();
+}
+
+void StreamingService::StopFailedSession() {
+    if (streaming_.state() != session::StreamState::Failed) {
+        return;
+    }
+    JoinConnect();
+    streaming_.Stop();
+}
+
 Status StreamingService::Load() {
     std::string detail;
     std::error_code ec;
@@ -237,6 +259,11 @@ Status StreamingService::Connect(const ConsoleSettings& console) {
         auto_retry_ = false;
         failure_.clear();
         retry_hint_.clear();
+        first_frame_started_at_ = {};
+        transport_stall_started_at_ = {};
+        transport_stall_requested_at_ = {};
+        transport_stall_active_ = false;
+        transport_stall_idr_sent_ = false;
         profile = profile_;
         effective_host = ActiveHostLocked();
     }
@@ -273,6 +300,13 @@ Status StreamingService::Connect(const ConsoleSettings& console) {
     std::uint64_t operation = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        // The previous session is fully stopped before a new one is allowed to
+        // arm either watchdog.
+        first_frame_started_at_ = {};
+        transport_stall_started_at_ = {};
+        transport_stall_requested_at_ = {};
+        transport_stall_active_ = false;
+        transport_stall_idr_sent_ = false;
         // The connection options are part of the active profile. Publish them
         // only if persistence succeeds; the selected console host and any
         // explicit manual-host choice remain separate and authoritative.
@@ -430,6 +464,11 @@ void StreamingService::Disconnect() {
         auto_retry_ = false;
         failure_.clear();
         retry_hint_.clear();
+        first_frame_started_at_ = {};
+        transport_stall_started_at_ = {};
+        transport_stall_requested_at_ = {};
+        transport_stall_active_ = false;
+        transport_stall_idr_sent_ = false;
         stats_ = {};
     }
     if (!summary.empty()) {
@@ -467,6 +506,7 @@ StreamSnapshot StreamingService::Snapshot() const {
     std::lock_guard<std::mutex> lock(mutex_);
     StreamSnapshot snapshot;
     const session::StreamState state = streaming_.state();
+    snapshot.session_id = streaming_.session_id();
     snapshot.state = (!failure_.empty() && state == session::StreamState::Idle)
                          ? "failed"
                          : (connecting_.load() ? "connecting" : StateName(state));
@@ -655,13 +695,17 @@ void StreamingService::Poll() {
         }
     }
 
-    // Surface errors raised inside the session worker. Poll is the single
-    // writer to the UI message, so an old session cannot race a newer connect.
-    if (streaming_.state() == session::StreamState::Failed) {
-        const std::string session_message = streaming_.message();
-        if (!session_message.empty()) {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (connect_op_ != 0 && session_message != last_session_failure_) {
+    // Surface errors raised inside the session worker and run the two
+    // independent recovery deadlines. Poll is the single writer to the UI
+    // message, so an old session cannot race a newer connect.
+    bool stop_session = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const session::StreamState state = streaming_.state();
+        if (state == session::StreamState::Failed) {
+            const std::string session_message = streaming_.message();
+            if (!session_message.empty() && connect_op_ != 0 &&
+                session_message != last_session_failure_) {
                 last_session_failure_ = session_message;
                 const bool busy = IsConsoleBusyError(session_message);
                 SetFailureLocked(session_message,
@@ -670,8 +714,93 @@ void StreamingService::Poll() {
                     LogWarning("stream: console busy during session start");
                 }
             }
+            stop_session = true;
+        } else if (state == session::StreamState::Connecting) {
+            // First-frame deadline is armed on the first Poll observation of
+            // Connecting, not from an uninitialised decoder timestamp.
+            if (first_frame_started_at_ ==
+                std::chrono::steady_clock::time_point{}) {
+                first_frame_started_at_ = Now();
+            }
+            if (streaming_.frame_count() == 0 &&
+                Now() - first_frame_started_at_ >= kFirstFrameTimeout) {
+                SetFailureLocked(
+                    "No video frame received. Reconnecting to the console.",
+                    "first_frame_timeout", true);
+                stop_session = true;
+            }
+        } else if (state == session::StreamState::Streaming) {
+            first_frame_started_at_ = {};
+            const std::uint64_t age = streaming_.LastVideoPacketAgeMs();
+            const auto now = Now();
+            if (age != kNoVideoPacket &&
+                age >= static_cast<std::uint64_t>(
+                           kTransportStallProbe.count())) {
+                if (!transport_stall_active_) {
+                    transport_stall_active_ = true;
+                    transport_stall_started_at_ = now;
+                    transport_stall_idr_sent_ = false;
+                    SetMessageLocked(
+                        "Video transport stalled; requesting keyframe...",
+                        "progress");
+                }
+                if (!transport_stall_idr_sent_ &&
+                    streaming_.RequestRecoveryIdr(
+                        brp::diag::FrameReason::Watchdog)) {
+                    transport_stall_idr_sent_ = true;
+                    transport_stall_requested_at_ = now;
+                }
+                const auto recovery_started =
+                    transport_stall_idr_sent_
+                        ? transport_stall_requested_at_
+                        : transport_stall_started_at_;
+                if (now - recovery_started >= kTransportStallFailure) {
+                    SetFailureLocked(
+                        "Video transport lost. Reconnecting to the console.",
+                        "transport_lost", true);
+                    stop_session = true;
+                }
+            } else {
+                if (transport_stall_active_) {
+                    SetMessageLocked("Video transport recovered", "success");
+                }
+                transport_stall_started_at_ = {};
+                transport_stall_requested_at_ = {};
+                transport_stall_active_ = false;
+                transport_stall_idr_sent_ = false;
+            }
+        } else {
+            first_frame_started_at_ = {};
+            transport_stall_started_at_ = {};
+            transport_stall_requested_at_ = {};
+            transport_stall_active_ = false;
+            transport_stall_idr_sent_ = false;
+        }
+
+        if (stop_session) {
+            // Invalidate the connect operation before joining it. A late
+            // progress/result from this attempt must not overwrite the failure.
+            CancelConnectLocked();
+            first_frame_started_at_ = {};
+            transport_stall_started_at_ = {};
+            transport_stall_requested_at_ = {};
+            transport_stall_active_ = false;
+            transport_stall_idr_sent_ = false;
         }
     }
+
+    if (stop_session) {
+        // Stop outside mutex_. Stop() joins the decode thread and chiaki
+        // transport; Poll runs on the shell thread, not on a chiaki callback.
+        if (connecting_.load()) {
+            JoinConnect();
+        }
+        streaming_.Stop();
+    }
+
+    // Deferred verbose tracing: TraceFrame never performs I/O under
+    // frame_mutex_. This call is outside every frame/queue critical section.
+    streaming_.FlushVerboseTelemetry();
 
     const auto now = std::chrono::steady_clock::now();
     if (streaming_.state() == session::StreamState::Streaming &&
@@ -848,6 +977,9 @@ Status StreamingService::SetConsole(const ConsoleCandidate& candidate) {
     if (candidate.address.empty()) {
         return Status::Error("console address is empty");
     }
+    // A terminal failure may be observed by the UI before Poll gets another
+    // turn. Do not let a console change inherit the old transport/decoder.
+    StopFailedSession();
     std::lock_guard<std::mutex> lock(mutex_);
     if (SessionBlocksConsoleChangeLocked()) {
         return Status::Error("disconnect before selecting another console");
@@ -905,6 +1037,7 @@ Status StreamingService::SetManualHost(std::string host) {
     if (host.empty()) {
         return Status::Error("console address is empty");
     }
+    StopFailedSession();
     std::lock_guard<std::mutex> lock(mutex_);
     if (!profile_committed_ || !profile_.has_console()) {
         return Status::Error("set the console address first");
@@ -934,6 +1067,7 @@ Status StreamingService::SetManualHost(std::string host) {
 }
 
 Status StreamingService::ClearManualHost() {
+    StopFailedSession();
     std::lock_guard<std::mutex> lock(mutex_);
     if (!profile_committed_ || !profile_.has_console()) {
         return Status::Error("set the console address first");

@@ -3,10 +3,13 @@
 
 #include "app/app_host.h"
 #include "app/navigation.h"
+#include "app/runtime_settings.h"
 #include "config/flat_json.h"
 #include "config/profiles.h"
 #include "config/settings.h"
 #include "core/models.h"
+#include "core/ai_selection.h"
+#include "core/fg_ownership.h"
 #include "diagnostics/metrics.h"
 #include "../../diagnostics/frame_diag.h"
 #include "../../media/ai_worker_ipc.h"
@@ -194,6 +197,123 @@ void TestSettings() {
     Expect(Near(restored.overlay.opacity, 1.0, 1e-6), "opacity clamps to 1.0");
 }
 
+void TestVideoSettings() {
+    std::cout << "Video settings\n";
+    using namespace brp::next;
+
+    const VideoSettings defaults;
+    Expect(defaults.render_target == 0, "render target defaults to the window");
+    Expect(defaults.sharpening == 10, "sharpening default is 10%");
+    Expect(defaults.reflex == 0, "Reflex defaults to off");
+
+    Expect(IsSupportedRenderTarget(0) && IsSupportedRenderTarget(1080) &&
+               IsSupportedRenderTarget(1440) && IsSupportedRenderTarget(2160),
+           "the four render targets are supported");
+    Expect(!IsSupportedRenderTarget(720) && !IsSupportedRenderTarget(-1) &&
+               !IsSupportedRenderTarget(123),
+           "unsupported render targets are rejected");
+    Expect(RenderTargetWidth(0) == 0 && RenderTargetHeight(0) == 0,
+           "window target has no fixed pixel size");
+    Expect(RenderTargetWidth(1080) == 1920 && RenderTargetHeight(1080) == 1080,
+           "1080 target maps to 1920x1080");
+    Expect(RenderTargetWidth(1440) == 2560 && RenderTargetHeight(1440) == 1440,
+           "1440 target maps to 2560x1440");
+    Expect(RenderTargetWidth(2160) == 3840 && RenderTargetHeight(2160) == 2160,
+           "2160 target maps to 3840x2160");
+    Expect(IsSupportedRenderTargetSize(0, 0) &&
+               IsSupportedRenderTargetSize(1920, 1080) &&
+               IsSupportedRenderTargetSize(2560, 1440) &&
+               IsSupportedRenderTargetSize(3840, 2160),
+           "supported target sizes are explicit");
+    Expect(!IsSupportedRenderTargetSize(1280, 720) &&
+               !IsSupportedRenderTargetSize(1920, 1440),
+           "mismatched or unsupported target sizes are rejected");
+    Expect(RenderTargetForResolution(Resolution::R1440) == 1440 &&
+               RenderTargetForResolution(Resolution::Native) == 0,
+           "legacy resolution maps to the same target ladder");
+
+    AppSettings settings;
+    settings.video.render_target = 1440;
+    settings.video.sharpening = 37;
+    settings.video.reflex = 2;
+    FlatMap flat = SettingsToFlat(settings);
+    Expect(flat.find("video.render_target") != flat.end(),
+           "render target is persisted");
+    Expect(flat.find("video.sharpening") != flat.end(),
+           "sharpening is persisted");
+    Expect(flat.find("video.reflex") != flat.end(), "Reflex mode is persisted");
+    Expect(flat.find("video.output") == flat.end(),
+           "the retired video.output key is not written");
+
+    AppSettings restored;
+    SettingsFromFlat(flat, restored);
+    Expect(restored.video.render_target == 1440,
+           "render target round-trips");
+    Expect(restored.video.sharpening == 37, "sharpening round-trips");
+    Expect(restored.video.reflex == 2, "Reflex mode round-trips");
+
+    flat["video.render_target"] = FlatValue{"2", false};
+    SettingsFromFlat(flat, restored);
+    Expect(restored.video.render_target == 1440,
+           "legacy render target index 2 maps to 1440p");
+    flat["video.render_target"] = FlatValue{"720", false};
+    SettingsFromFlat(flat, restored);
+    Expect(restored.video.render_target == 0,
+           "an unsupported persisted target falls back to the window");
+    flat["video.sharpening"] = FlatValue{"900", false};
+    flat["video.reflex"] = FlatValue{"9", false};
+    SettingsFromFlat(flat, restored);
+    Expect(restored.video.sharpening == 100, "sharpening clamps to 100");
+    Expect(restored.video.reflex == 2, "Reflex clamps to the highest mode");
+    flat["video.sharpening"] = FlatValue{"-5", false};
+    flat["video.reflex"] = FlatValue{"-1", false};
+    SettingsFromFlat(flat, restored);
+    Expect(restored.video.sharpening == 0, "sharpening clamps to 0");
+    Expect(restored.video.reflex == 0, "Reflex clamps to off");
+
+    // The old output key is deliberately ignored: it had no renderer
+    // consumer, and keeping it as an alias would silently change the AI
+    // GPU-input decision at 2160p.
+    flat["video.render_target"] = FlatValue{"0", false};
+    flat["video.output"] = FlatValue{"2160p", false};
+    SettingsFromFlat(flat, restored);
+    Expect(restored.video.render_target == 0,
+           "the retired output key cannot change the render target");
+    Expect(restored.streaming.input == Resolution::Native,
+           "video settings do not change the stream input resolution");
+    Expect(!restored.ai.super_resolution,
+           "video settings do not enable or disable SR");
+    Expect(!restored.ai.frame_generation,
+           "video settings do not enable or disable frame generation");
+
+    AppSettings before;
+    AppSettings after = before;
+    after.video.sharpening = 50;
+    Expect(ClassifySettingsChange(before, after) == ApplyScope::PipelineReconfiguration,
+           "sharpening is a live pipeline reconfiguration");
+    after = before;
+    after.video.render_target = 1440;
+    Expect(ClassifySettingsChange(before, after) == ApplyScope::PipelineReconfiguration,
+           "render target is a live pipeline reconfiguration");
+    after = before;
+    after.video.reflex = 1;
+    Expect(ClassifySettingsChange(before, after) == ApplyScope::PipelineReconfiguration,
+           "Reflex mode is a live pipeline reconfiguration");
+    Expect(ClassifySettingsChange(before, before) == ApplyScope::Immediate,
+           "an unchanged video configuration is immediate");
+
+    AppSettings invalid = before;
+    invalid.video.render_target = 123;
+    std::vector<std::string> warnings;
+    std::vector<std::string> errors;
+    invalid.Validate(warnings, errors);
+    Expect(!errors.empty(), "an unsupported render target is rejected");
+    invalid.video.render_target = 1440;
+    errors.clear();
+    invalid.Validate(warnings, errors);
+    Expect(errors.empty(), "a supported render target validates");
+}
+
 void TestSettingsStore(const std::filesystem::path& root) {
     std::cout << "SettingsStore\n";
     const auto path = root / "settings.json";
@@ -203,6 +323,9 @@ void TestSettingsStore(const std::filesystem::path& root) {
     Expect(store.Load(settings, warnings).ok(), "missing file loads defaults");
     settings.console.address = "192.168.1.21";
     settings.streaming.fps = 60;
+    settings.video.render_target = 1440;
+    settings.video.sharpening = 37;
+    settings.video.reflex = 2;
     Expect(store.Save(settings).ok(), "save succeeds");
 
     brp::next::AppSettings loaded;
@@ -210,6 +333,11 @@ void TestSettingsStore(const std::filesystem::path& root) {
     Expect(store.Load(loaded, warnings).ok(), "load succeeds");
     Expect(loaded.console.address == "192.168.1.21", "address persists");
     Expect(loaded.streaming.fps == 60, "fps persists");
+    Expect(loaded.video.render_target == 1440,
+           "render target survives a save/reload");
+    Expect(loaded.video.sharpening == 37,
+           "sharpening survives a save/reload");
+    Expect(loaded.video.reflex == 2, "Reflex mode survives a save/reload");
 
     {
         std::ofstream broken(path, std::ios::trunc);
@@ -971,6 +1099,129 @@ void TestGpuFrameLeases() {
            "every acquired lease has a matching release");
 }
 
+void TestAiSelection() {
+    std::cout << "AI selection\n";
+    using namespace brp::next;
+
+    AiSettings ai;
+    ai.super_resolution = true;
+    ai.frame_generation = true;
+    ai.fg_backend = AiBackend::DlssFg;
+
+    Expect(GpuInputBackendEligible(ai, true, true, true, 0, false),
+           "Auto resolves to DLSS and is GPU-input eligible on NVIDIA");
+    ai.sr_model = "dlss";
+    Expect(GpuInputBackendEligible(ai, true, true, true, 0, false),
+           "explicit DLSS is GPU-input eligible on NVIDIA");
+    ai.sr_model = "auto";
+    Expect(!GpuInputBackendEligible(ai, false, true, true, 0, false),
+           "Auto on non-NVIDIA does not force GPU input");
+    ai.sr_model = "fsr4";
+    Expect(!GpuInputBackendEligible(ai, true, true, true, 0, false),
+           "FSR does not select the DLSS GPU-input path");
+    ai.sr_model = "auto";
+    ai.neural_render = true;
+    Expect(!GpuInputBackendEligible(ai, true, true, true, 0, false),
+           "NR keeps the CPU transport");
+    ai.neural_render = false;
+    Expect(!GpuInputBackendEligible(ai, true, true, true, 2160, false),
+           "4K render target keeps the CPU transport");
+    Expect(!GpuInputBackendEligible(ai, true, true, true, 0, true),
+           "BRP_AI_GPU_INPUT=0 forces CPU fallback");
+    Expect(!GpuInputBackendEligible(ai, true, false, true, 0, false),
+           "missing DLSS SR runtime forces CPU fallback");
+    Expect(!GpuInputBackendEligible(ai, true, true, false, 0, false),
+           "missing DLSS-G runtime forces CPU fallback");
+
+    Expect(GpuInputGeometryEligible(1920, 1080, 1920, 1080, 2560, 1440),
+           "native SR input and 1440p output satisfy the GPU-input geometry");
+    Expect(!GpuInputGeometryEligible(1280, 720, 1920, 1080, 2560, 1440),
+           "downscaled SR input cannot use the decoder texture directly");
+    Expect(!GpuInputGeometryEligible(1920, 1080, 1920, 1080, 3840, 2160),
+           "4K output cannot use the 1440p GPU-input contract");
+    Expect(!GpuInputGeometryEligible(0, 0, 1920, 1080, 2560, 1440),
+           "invalid geometry is rejected");
+
+    Expect(AiNeedsCpuPixels(ai, false), "CPU fallback requests CPU pixels");
+    Expect(!AiNeedsCpuPixels(ai, true), "GPU input avoids the CPU pixel copy");
+
+    Expect(!NrRuntimeUsable(false, false), "missing NR runtime is not usable");
+    Expect(!NrRuntimeUsable(true, false), "present-but-invalid NR runtime is not usable");
+    Expect(NrRuntimeUsable(true, true), "valid NR runtime is usable");
+
+    AiSettings before;
+    before.fg_multiplier = 2;
+    AiSettings after = before;
+    after.fg_multiplier = 4;
+    Expect(!AiWorkerRestartRequired(before, after),
+           "multiplier-only change does not restart the worker");
+    after = before;
+    after.sr_quality = 3;
+    Expect(AiWorkerRestartRequired(before, after),
+           "SR quality change still restarts the worker");
+    after = before;
+    after.neural_render = true;
+    Expect(AiWorkerRestartRequired(before, after),
+           "NR change still restarts the worker");
+    after = before;
+    after.fg_multiplier = 4;
+    after.fg_backend = AiBackend::FsrFg;
+    Expect(AiWorkerRestartRequired(before, after),
+           "multiplier plus backend change still restarts the worker");
+}
+
+void TestFgOwnership() {
+    std::cout << "FG output ownership\n";
+    using brp::next::FgOwnershipLedger;
+    const int fg = static_cast<int>(brp::media::aiipc::PairKind::FrameGeneration);
+    const int sr = static_cast<int>(brp::media::aiipc::PairKind::SuperResolution);
+
+    FgOwnershipLedger ledger;
+    ledger.Acquire(0, fg);
+    ledger.Acquire(0, fg);  // duplicate acquisition is idempotent
+    ledger.Acquire(1, fg);
+    Expect(ledger.size() == 2, "a repeated set acquisition is not double-counted");
+    Expect(ledger.Owned(0, fg) && ledger.Owned(1, fg),
+           "pending worker sets are tracked");
+
+    const auto released = ledger.ReleaseAll();
+    Expect(released.size() == 2, "reset releases every owned worker set");
+    Expect(ledger.size() == 0 && !ledger.Owned(0, fg) && !ledger.Owned(1, fg),
+           "reset leaves no owned worker sets");
+    Expect(ledger.ReleaseAll().empty(), "a second reset cannot double-consume");
+
+    ledger.Acquire(2, fg);
+    Expect(ledger.Release(2, fg), "a specific set can be released once");
+    Expect(!ledger.Release(2, fg), "a second release of the same set is rejected");
+
+    // A live multiplier transition can reset more than once. Each acquisition
+    // must be returned exactly once, and the same slot must be reusable after
+    // the worker acknowledges it.
+    for (int i = 0; i < 3; ++i) {
+        ledger.Acquire(0, fg);
+        const auto transition = ledger.ReleaseAll();
+        Expect(transition.size() == 1, "consecutive transitions release one set");
+        Expect(ledger.size() == 0, "consecutive transitions leave no leak");
+    }
+    ledger.Acquire(0, fg);
+    Expect(ledger.Owned(0, fg), "a released output slot is reusable");
+
+    // The FG and SR rings use different handle tables; the same numeric set
+    // id must remain distinguishable.
+    ledger.Acquire(0, fg);
+    ledger.Acquire(0, sr);
+    const auto both = ledger.ReleaseAll();
+    Expect(both.size() == 2, "FG and SR ownership are tracked independently");
+
+    // A reset with an in-flight output and pending frames must release the
+    // union once; this mirrors the engine's delayed-fence reset ordering.
+    ledger.Acquire(1, fg);
+    ledger.Acquire(1, fg);
+    const auto in_flight = ledger.ReleaseAll();
+    Expect(in_flight.size() == 1, "in-flight and pending ownership are one set");
+    Expect(ledger.size() == 0, "delayed reset leaves no unavailable output slot");
+}
+
 void TestUpdateStreamGuard() {
     using brp::next::UpdateInstallBlockedByActiveStream;
     Expect(!UpdateInstallBlockedByActiveStream(false, false, false),
@@ -994,6 +1245,7 @@ int main() {
     std::cout << "Veyla foundation tests\n";
     TestFlatJson();
     TestSettings();
+    TestVideoSettings();
     TestSettingsStore(root);
     TestLegacyImport(root);
     TestProfiles(root);
@@ -1007,6 +1259,8 @@ int main() {
     TestAiWorkerIpc();
     TestGpuFrameLeases();
     TestFgPacerTiming();
+    TestAiSelection();
+    TestFgOwnership();
     TestUpdateStreamGuard();
 
     std::error_code ec;

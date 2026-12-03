@@ -17,6 +17,13 @@ constexpr UINT kMaxBuffers = 3;
 // ring; the entries are D3D12 resource wrappers, not extra texture copies.
 constexpr std::size_t kMaxSharedSources = 32;
 
+bool SupportedRenderTargetSize(int width, int height) {
+    return (width == 0 && height == 0) ||
+           (width == 1920 && height == 1080) ||
+           (width == 2560 && height == 1440) ||
+           (width == 3840 && height == 2160);
+}
+
 std::wstring AdapterName(IDXGIAdapter* adapter) {
     if (!adapter) {
         return L"default adapter";
@@ -54,8 +61,10 @@ Dx12Video::~Dx12Video() {
 bool Dx12Video::Init(HWND hwnd, int width, int height, ID3D11Device* decode_device,
                      std::string& detail) {
     hwnd_ = hwnd;
-    width_ = std::max(1, width);
-    height_ = std::max(1, height);
+    window_width_ = std::max(1, width);
+    window_height_ = std::max(1, height);
+    width_ = window_width_;
+    height_ = window_height_;
     shared_sources_.reserve(kMaxSharedSources);
     shared_fences_.reserve(8);
     pending_leases_.reserve(32);
@@ -236,6 +245,14 @@ bool Dx12Video::CreatePipeline(std::string& detail) {
     parameter.DescriptorTable.pDescriptorRanges = &range;
     parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
+    // x = sharpening strength, y/z = source texel size.
+    D3D12_ROOT_PARAMETER1 constants{};
+    constants.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    constants.Constants.ShaderRegister = 0;
+    constants.Constants.RegisterSpace = 0;
+    constants.Constants.Num32BitValues = 4;
+    constants.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
     D3D12_STATIC_SAMPLER_DESC sampler{};
     sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
     sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
@@ -253,8 +270,9 @@ bool Dx12Video::CreatePipeline(std::string& detail) {
 
     D3D12_VERSIONED_ROOT_SIGNATURE_DESC desc{};
     desc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
-    desc.Desc_1_1.NumParameters = 1;
-    desc.Desc_1_1.pParameters = &parameter;
+    D3D12_ROOT_PARAMETER1 parameters[] = {parameter, constants};
+    desc.Desc_1_1.NumParameters = 2;
+    desc.Desc_1_1.pParameters = parameters;
     desc.Desc_1_1.NumStaticSamplers = 1;
     desc.Desc_1_1.pStaticSamplers = &sampler;
     desc.Desc_1_1.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
@@ -453,7 +471,8 @@ bool Dx12Video::BeginFrame(bool clear) {
     return true;
 }
 
-void Dx12Video::DrawFullscreen(ID3D12Resource* source, int width, int height) {
+void Dx12Video::DrawFullscreen(ID3D12Resource* source, int width, int height,
+                               float sharpen) {
     if (!source || width <= 0 || height <= 0) {
         return;
     }
@@ -482,6 +501,10 @@ void Dx12Video::DrawFullscreen(ID3D12Resource* source, int width, int height) {
     list_->SetDescriptorHeaps(1, heaps);
     list_->SetGraphicsRootDescriptorTable(
         0, srv_heap_->GetGPUDescriptorHandleForHeapStart());
+    const float params[4] = {std::clamp(sharpen, 0.0f, 1.0f),
+                             1.0f / static_cast<float>(width),
+                             1.0f / static_cast<float>(height), 0.0f};
+    list_->SetGraphicsRoot32BitConstants(1, 4, params, 0);
     list_->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     list_->DrawInstanced(3, 1, 0, 0);
 }
@@ -615,7 +638,8 @@ bool Dx12Video::DrawCpu(const std::uint8_t* rgba, int width, int height, bool pq
                        static_cast<LONG>(viewport.TopLeftY + vh)};
     list_->RSSetScissorRects(1, &scissor);
 
-    DrawFullscreen(source_.Get(), width, height);
+    DrawFullscreen(source_.Get(), width, height,
+                   static_cast<float>(sharpen_percent_) / 100.0f);
     return EndFrame();
 }
 
@@ -767,7 +791,8 @@ bool Dx12Video::DrawShared(HANDLE shared, int width, int height, bool pq,
                        static_cast<LONG>(viewport.TopLeftY + vh)};
     list_->RSSetScissorRects(1, &scissor);
 
-    DrawFullscreen(shared_resource_.Get(), width, height);
+    DrawFullscreen(shared_resource_.Get(), width, height,
+                   static_cast<float>(sharpen_percent_) / 100.0f);
 
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
@@ -811,7 +836,8 @@ bool Dx12Video::DrawTexture(ID3D12Resource* texture, int width, int height) {
                        static_cast<LONG>(viewport.TopLeftX + vw),
                        static_cast<LONG>(viewport.TopLeftY + vh)};
     list_->RSSetScissorRects(1, &scissor);
-    DrawFullscreen(texture, width, height);
+    DrawFullscreen(texture, width, height,
+                   static_cast<float>(sharpen_percent_) / 100.0f);
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
     list_->ResourceBarrier(1, &barrier);
@@ -1054,15 +1080,19 @@ bool Dx12Video::WaitForFrame(DWORD timeout_ms) {
 }
 
 bool Dx12Video::Resize(int width, int height) {
+    window_width_ = std::max(1, width);
+    window_height_ = std::max(1, height);
     if (!swapchain_) {
         return false;
     }
     if (brp::diag::FrameDiagEnabled()) {
         diag_.resize_calls++;
     }
-    width = std::max(1, width);
-    height = std::max(1, height);
-    if (width == width_ && height == height_) {
+    const int desired_w =
+        render_target_w_ > 0 ? render_target_w_ : window_width_;
+    const int desired_h =
+        render_target_h_ > 0 ? render_target_h_ : window_height_;
+    if (desired_w == width_ && desired_h == height_) {
         return true;
     }
     WaitGpu();
@@ -1070,17 +1100,18 @@ bool Dx12Video::Resize(int width, int height) {
         buffer.Reset();
     }
     rtv_heap_.Reset();
-    width_ = width;
-    height_ = height;
-    HRESULT hr = swapchain_->ResizeBuffers(0, static_cast<UINT>(width),
-                                           static_cast<UINT>(height), DXGI_FORMAT_UNKNOWN,
-                                           swapchain_flags_);
+    HRESULT hr = swapchain_->ResizeBuffers(
+        0, static_cast<UINT>(desired_w), static_cast<UINT>(desired_h),
+        DXGI_FORMAT_UNKNOWN, swapchain_flags_);
     if (FAILED(hr)) {
         // Some drivers reject the waitable flag in ResizeBuffers even though
         // the swapchain was created with it. Retry without changing formats.
-        const UINT flags = swapchain_flags_ & ~DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-        hr = swapchain_->ResizeBuffers(0, static_cast<UINT>(width),
-                                       static_cast<UINT>(height), DXGI_FORMAT_UNKNOWN, flags);
+        const UINT flags =
+            swapchain_flags_ &
+            ~DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        hr = swapchain_->ResizeBuffers(0, static_cast<UINT>(desired_w),
+                                       static_cast<UINT>(desired_h),
+                                       DXGI_FORMAT_UNKNOWN, flags);
     }
     if (FAILED(hr)) {
         status_ = "ResizeBuffers failed";
@@ -1089,12 +1120,34 @@ bool Dx12Video::Resize(int width, int height) {
         }
         return false;
     }
+    width_ = desired_w;
+    height_ = desired_h;
     std::string detail;
     const bool ok = CreateRtvHeap(detail);
     if (!ok && brp::diag::FrameDiagEnabled()) {
         diag_.resize_fail++;
     }
     return ok;
+}
+
+bool Dx12Video::SetRenderTarget(int width, int height) {
+    if (!SupportedRenderTargetSize(width, height)) {
+        status_ = "unsupported render target size";
+        return false;
+    }
+    const int desired_w = width > 0 ? width : window_width_;
+    const int desired_h = height > 0 ? height : window_height_;
+    if (width == render_target_w_ && height == render_target_h_ &&
+        desired_w == width_ && desired_h == height_) {
+        return true;
+    }
+    render_target_w_ = width;
+    render_target_h_ = height;
+    return Resize(window_width_, window_height_);
+}
+
+void Dx12Video::SetSharpening(int percent) {
+    sharpen_percent_ = std::clamp(percent, 0, 100);
 }
 
 }  // namespace brp

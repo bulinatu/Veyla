@@ -1,0 +1,28 @@
+﻿Source and third-party notices
+
+The Veyla source tree used to build this package is the corresponding source
+for the application and for the AGPL-licensed chiaki-ng components. Build the
+local archive for this version with:
+
+    powershell -File tools\make_source_package.ps1 -Version 3.0.0-beta22
+
+It produces Veyla-3.0.0-beta22-source.zip and a .sha256 sidecar. Before public
+distribution, publish that archive (or a compliant written offer) with the
+binaries and keep this notice with them. The project's configured repository
+reference is https://github.com/bulinatu/Veyla.
+
+The archive contains the Veyla working-tree snapshot, the pinned chiaki-ng
+base, the Veyla chiaki patch, the initialized chiaki third-party sources,
+build scripts and notices. The exact chiaki base, patch SHA256 and dependency
+pins are recorded in docs/build-reproducibility.md and the archive's
+build-info.json. No Sony code, console keys, game content or pairing
+credentials are included.
+
+The launcher and installer use GPUI (Apache-2.0) by Zed Industries and Rust
+(MIT/Apache-2.0). The installer also uses ring (ISC/Apache-2.0), zip (MIT),
+winreg (MIT) and windows-sys (MIT/Apache-2.0).
+Fonts are Noto Sans and Noto Sans Display under the SIL Open Font License; the
+full text is in FONTS-OFL.txt. FFmpeg is LGPLv3; see FFmpeg-LGPLv3.txt and
+FFmpeg-SOURCE.txt. AMD FidelityFX terms are in AMD-FSR-LICENSE.md. NVIDIA DLSS
+terms are in NVIDIA-DLSS-NOTICE.txt. chiaki-ng is AGPL-3.0-only-OpenSSL; the
+full text is in chiaki-ng-AGPL-3.0-only-OpenSSL.txt.

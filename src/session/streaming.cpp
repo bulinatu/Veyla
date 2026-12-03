@@ -15,6 +15,7 @@ extern "C" {
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #ifdef _WIN32
@@ -153,8 +154,15 @@ bool Streaming::Start(const Profile& profile, int width, int height, int bitrate
         lib_ready = true;
     }
 
-    chiaki_log_init(&log_, CHIAKI_LOG_ERROR | CHIAKI_LOG_WARNING | CHIAKI_LOG_INFO, &LogCallback,
-                    this);
+    // Every session gets a fresh callback token. The token is kept alive until
+    // chiaki_session_join() returns, so callbacks already in flight during
+    // Stop() can still be rejected by generation and cannot touch a later
+    // session on the same Streaming object.
+    const std::uint64_t callback_generation = ++callback_generation_;
+    callback_context_ =
+        std::make_unique<CallbackContext>(CallbackContext{this, callback_generation});
+    chiaki_log_init(&log_, CHIAKI_LOG_ERROR | CHIAKI_LOG_WARNING | CHIAKI_LOG_INFO,
+                    &LogCallback, this);
     chiaki_thread_set_affinity_cb(&BoostChiakiThread, nullptr);
 
     if (audio_) {
@@ -244,12 +252,15 @@ bool Streaming::Start(const Profile& profile, int width, int height, int bitrate
         return false;
     }
 
-    chiaki_session_set_video_sample_cb(&session_, &Streaming::VideoCallback, this);
-    chiaki_session_set_event_cb(&session_, &Streaming::EventCallback, this);
+    void* callback_user = callback_context_.get();
+    chiaki_session_set_video_sample_cb(&session_, &Streaming::VideoCallback,
+                                       callback_user);
+    chiaki_session_set_event_cb(&session_, &Streaming::EventCallback,
+                                callback_user);
 
     if (opus_ctx_) {
         ChiakiAudioSink sink{};
-        sink.user = this;
+        sink.user = callback_user;
         sink.header_cb = &Streaming::AudioHeaderCallback;
         sink.frame_cb = &Streaming::AudioFrameCallback;
         chiaki_session_set_audio_sink(&session_, &sink);
@@ -260,7 +271,7 @@ bool Streaming::Start(const Profile& profile, int width, int height, int bitrate
     // CHIAKI_EVENT_RUMBLE is a PS4-era path).
     {
         ChiakiAudioSink haptics{};
-        haptics.user = this;
+        haptics.user = callback_user;
         haptics.header_cb = nullptr;
         haptics.frame_cb = &Streaming::HapticsFrameCallback;
         chiaki_session_set_haptics_sink(&session_, &haptics);
@@ -283,6 +294,7 @@ bool Streaming::Start(const Profile& profile, int width, int height, int bitrate
         return false;
     }
 
+    BeginSessionTelemetry();
     initialised_ = true;
     started_ = std::chrono::steady_clock::now();
     stats_started_ = started_;
@@ -336,10 +348,9 @@ bool Streaming::Start(const Profile& profile, int width, int height, int bitrate
     stats_encode_wait_count_.store(0);
     stats_encode_wait_max_us_.store(0);
     last_video_packet_ms_.store(0);
-    idr_pending_.store(false);
-    last_decoded_output_ms_ = 0;
-    last_idr_request_ms_ = 0;
-    idr_interval_ms_ = 500;
+    last_decoded_output_ms_.store(0);
+    last_idr_request_ms_.store(0);
+    idr_interval_ms_.store(500);
     have_last_decoded_ = false;
     {
         std::lock_guard<std::mutex> lock(frame_mutex_);
@@ -371,6 +382,9 @@ void Streaming::Stop() {
     {
         std::lock_guard<std::mutex> lock(video_mutex_);
         video_run_ = false;
+        dispositions_.teardown_encoded.fetch_add(
+            static_cast<std::uint64_t>(video_queue_.size()),
+            std::memory_order_relaxed);
         video_queue_.clear();
         encoded_pool_.Clear();
     }
@@ -378,9 +392,12 @@ void Streaming::Stop() {
     if (decode_thread_.joinable()) {
         decode_thread_.join();
     }
+    // No producer is active now. Clear a pending IDR request so it cannot
+    // survive into the next session with a stale reason.
+    ResetIdrState();
     // A stopped or failed session must not leave decoded frames for the next
     // Watch/Connect to consume. This is a diagnostic discard, not a drop.
-    DiscardQueuedFrames();
+    DiscardQueuedFrames(true);
     frame_cv_.notify_all();
 
     std::lock_guard<std::mutex> api(api_mutex_);
@@ -412,6 +429,9 @@ void Streaming::Stop() {
         chiaki_session_fini(&session_);
         initialised_ = false;
     }
+    // No chiaki callback can be in flight after the join. The token is released
+    // only after that point so a late callback cannot dereference freed memory.
+    callback_context_.reset();
     decoder_.Close();
 
     if (swr_) {
@@ -452,11 +472,17 @@ void Streaming::Stop() {
 
 bool Streaming::VideoCallback(uint8_t* buf, size_t size, int32_t frames_lost, bool recovered,
                               void* user) {
-    Streaming* self = static_cast<Streaming*>(user);
-    if (recovered) {
-        self->stats_recovered_frames_.fetch_add(1, std::memory_order_relaxed);
+    auto* context = static_cast<CallbackContext*>(user);
+    if (!context || !context->owner ||
+        context->generation !=
+            context->owner->callback_generation_.load(std::memory_order_acquire)) {
+        return true;
     }
-    self->OnVideo(buf, size, frames_lost);
+    if (recovered) {
+        context->owner->stats_recovered_frames_.fetch_add(
+            1, std::memory_order_relaxed);
+    }
+    context->owner->OnVideo(buf, size, frames_lost, recovered);
     return true;
 }
 
@@ -464,6 +490,10 @@ void Streaming::OnChiakiLog(const char* message) {
     if (!message) {
         return;
     }
+    // Preserve the historical diagnostic counters keyed off libchiaki logs;
+    // the structured VIDEO_FEC_FAILURE event is logged separately and does not
+    // double-count them. The per-frame recovery flag is authoritative for AI
+    // history resets.
     if (std::strstr(message, "FEC failed")) {
         stats_fec_failures_.fetch_add(1, std::memory_order_relaxed);
     }
@@ -472,7 +502,8 @@ void Streaming::OnChiakiLog(const char* message) {
     }
 }
 
-void Streaming::OnVideo(uint8_t* buf, size_t size, int32_t frames_lost) {
+void Streaming::OnVideo(uint8_t* buf, size_t size, int32_t frames_lost,
+                        bool recovered) {
     stats_lost_.fetch_add(frames_lost > 0 ? frames_lost : 0);
     stats_bytes_.fetch_add(static_cast<long long>(size));
     if (!buf || size == 0) {
@@ -505,6 +536,8 @@ void Streaming::OnVideo(uint8_t* buf, size_t size, int32_t frames_lost) {
         unit.bytes = encoded_pool_.Take();
         unit.bytes.assign(buf, buf + size);
         unit.enqueued_at = std::chrono::steady_clock::now();
+        unit.frames_lost = frames_lost > 0 ? frames_lost : 0;
+        unit.recovered = recovered;
         video_queue_.push_back(std::move(unit));
         const int depth = static_cast<int>(video_queue_.size());
         video_queue_depth_.store(depth, std::memory_order_relaxed);
@@ -515,7 +548,7 @@ void Streaming::OnVideo(uint8_t* buf, size_t size, int32_t frames_lost) {
         }
     }
     if (overflow) {
-        idr_pending_.store(true, std::memory_order_relaxed);
+        QueueIdrRequest(brp::diag::FrameReason::QueueOverflow);
     }
     video_cv_.notify_one();
 }
@@ -528,30 +561,9 @@ void Streaming::DecodeThreadMain() {
     HANDLE mmcss = ::AvSetMmThreadCharacteristicsW(L"Games", &mmcss_index);
     ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     // IDR requests are network traffic and can block. They are raised by the
-    // RTP thread (queue overflow) or by the watchdog below, but sent here.
-    auto service_idr = [&](std::uint64_t now_ms) {
-        if (!idr_pending_.load(std::memory_order_relaxed) ||
-            now_ms - last_idr_request_ms_ < idr_interval_ms_) {
-            return;
-        }
-        // Back off while the console has not produced a frame since the last
-        // request. A broken reference sometimes takes a moment to repair;
-        // asking every 500 ms only floods the RTP path with IDR traffic.
-        if (last_idr_request_ms_ != 0 &&
-            last_decoded_output_ms_ <= last_idr_request_ms_) {
-            idr_interval_ms_ = std::min<std::uint32_t>(4000, idr_interval_ms_ * 2);
-        } else {
-            idr_interval_ms_ = 500;
-        }
-        idr_pending_.store(false, std::memory_order_relaxed);
-        last_idr_request_ms_ = now_ms;
-        if (!session_live_.load()) {
-            return;
-        }
-        chiaki_session_request_idr(&session_);
-        idr_requests_.fetch_add(1);
-        stats_idr_requests_.fetch_add(1);
-    };
+    // RTP thread (queue overflow) or by the watchdog below, but sent here
+    // through the single counted RequestIdr path.
+
     for (;;) {
         EncodedUnit unit;
         {
@@ -585,25 +597,55 @@ void Streaming::DecodeThreadMain() {
                 }
             }
         }
-        service_idr(dequeue_ms);
+        ServiceIdr(dequeue_ms);
 
         const auto decode_start = std::chrono::steady_clock::now();
+        const std::uint64_t qpc_decode_start = brp::diag::QpcNow();
         const bool fed = decoder_.Feed(unit.bytes.data(), unit.bytes.size());
         {
             std::lock_guard<std::mutex> lock(video_mutex_);
             encoded_pool_.Give(std::move(unit.bytes));
         }
         if (!fed) {
-            if (session_live_.load()) {
-                chiaki_session_request_idr(&session_);
-            }
+            // Backoff may reject this attempt. Keep the request pending with
+            // its original reason so the next ServiceIdr tick sends it through
+            // the common counted path instead of losing it.
+            decoder_.clear_keyframe_request();
+            QueueIdrRequest(brp::diag::FrameReason::FeedFailure);
+            ServiceIdr(::GetTickCount64());
             continue;
         }
 
         media::DecodedFrame frame;
         int decoded = 0;
         int unique = 0;
+        bool unit_metadata_attached = false;
         while (decoder_.Receive(frame)) {
+            if (!unit_metadata_attached) {
+                frame.frames_lost = unit.frames_lost;
+                frame.recovered = unit.recovered;
+                frame.discontinuity = unit.frames_lost > 0 || unit.recovered;
+                unit_metadata_attached = true;
+            }
+            static int last_trc = -2;
+            static int last_primaries = -2;
+            static int last_space = -2;
+            static int last_depth = -1;
+            if (frame.color_trc != last_trc ||
+                frame.color_primaries != last_primaries ||
+                frame.colorspace != last_space || frame.bit_depth != last_depth) {
+                last_trc = frame.color_trc;
+                last_primaries = frame.color_primaries;
+                last_space = frame.colorspace;
+                last_depth = frame.bit_depth;
+                std::fprintf(stderr,
+                             "[decode] color: depth=%d trc=%d primaries=%d "
+                             "space=%d range=%d pq=%d hdr_unknown=%d\n",
+                             frame.bit_depth, frame.color_trc,
+                             frame.color_primaries, frame.colorspace,
+                             frame.color_range, frame.pq ? 1 : 0,
+                             frame.hdr_unknown ? 1 : 0);
+            }
             const auto arrived = std::chrono::steady_clock::now();
             if (have_last_decoded_) {
                 const double dt_ms = std::chrono::duration<double, std::milli>(
@@ -622,9 +664,11 @@ void Streaming::DecodeThreadMain() {
             }
             last_decoded_at_ = arrived;
             have_last_decoded_ = true;
-            frame.id = ++decoded_frame_id_;
+            frame.session_id = session_epoch_.load(std::memory_order_relaxed);
+            frame.id = NextSourceId();
             frame.decoded_ms =
                 std::chrono::duration<double, std::milli>(arrived.time_since_epoch()).count();
+            frame.qpc_decode_start = qpc_decode_start;
             frame.source_ms =
                 unit.enqueued_at.time_since_epoch().count() != 0
                     ? std::chrono::duration<double, std::milli>(
@@ -652,17 +696,44 @@ void Streaming::DecodeThreadMain() {
             }
             {
                 std::lock_guard<std::mutex> lock(frame_mutex_);
+                frame.qpc_enqueued = brp::diag::QpcNow();
                 frames_.push_back(std::move(frame));
+                dispositions_.queued.fetch_add(1, std::memory_order_relaxed);
+                TraceFrame(decode_trace_, frames_.back(),
+                           brp::diag::FrameStage::Queue,
+                           brp::diag::FrameDisposition::Queued,
+                           brp::diag::FrameReason::None,
+                           static_cast<std::uint32_t>(frames_.size()));
                 // 8 is the hard decoded-queue capacity. Measure after the trim:
                 // the previous code recorded the ninth push before dropping it,
                 // which read like a 9-frame buffer when the real cap is 8.
                 while (frames_.size() > 8) {
-                    if (frames_.front().duplicate || frames_.front().near_duplicate) {
-                        NoteDuplicateDrop(1);
+                    const media::DecodedFrame& dropped = frames_.front();
+                    if (dropped.duplicate || dropped.near_duplicate) {
+                        const bool near_only =
+                            !dropped.duplicate && dropped.near_duplicate;
+                        NoteDuplicateDrop(1, near_only);
+                        TraceFrame(decode_trace_, dropped,
+                                   brp::diag::FrameStage::Queue,
+                                   near_only
+                                       ? brp::diag::FrameDisposition::
+                                             NearDuplicateTrimmed
+                                       : brp::diag::FrameDisposition::
+                                             DuplicateTrimmed,
+                                   brp::diag::FrameReason::DecoderOverflow,
+                                   static_cast<std::uint32_t>(frames_.size()));
                     } else {
-                        NoteUniqueDrop(frames_.front());
+                        const bool fresh = NoteUniqueDrop(dropped);
                         buffer_drops_.fetch_add(1);
                         unique_drop_total_.fetch_add(1);
+                        TraceFrame(
+                            decode_trace_, dropped,
+                            brp::diag::FrameStage::Queue,
+                            fresh
+                                ? brp::diag::FrameDisposition::FreshUniqueDropped
+                                : brp::diag::FrameDisposition::StaleUniqueDropped,
+                            brp::diag::FrameReason::DecoderOverflow,
+                            static_cast<std::uint32_t>(frames_.size()));
                     }
                     frames_.pop_front();
                 }
@@ -692,24 +763,39 @@ void Streaming::DecodeThreadMain() {
             ++decoded;
         }
 
+        // Decoder receive/send failures set need_keyframe_. Funnel that into
+        // the same counted IDR path as a feed failure instead of leaving the
+        // request latched and invisible.
+        if (decoder_.need_keyframe()) {
+            decoder_.clear_keyframe_request();
+            QueueIdrRequest(brp::diag::FrameReason::FeedFailure);
+        }
+
         const std::uint64_t decoded_now = ::GetTickCount64();
         if (decoded > 0) {
-            last_decoded_output_ms_ = decoded_now;
-        } else if (last_decoded_output_ms_ != 0 && session_live_.load()) {
-            // Packets are arriving but the decoder has produced nothing for a
-            // while: usually a broken reference after a dropped unit or a lost
-            // FEC block. Ask for a fresh IDR instead of waiting for the console
-            // to notice, but never storm it during a genuine network outage
-            // (no packets at all) and never more than once per 1.5 s.
-            const std::uint64_t last_packet =
-                last_video_packet_ms_.load(std::memory_order_relaxed);
-            if (decoded_now - last_decoded_output_ms_ > 400 && last_packet != 0 &&
-                decoded_now - last_packet < 250 &&
-                decoded_now - last_idr_request_ms_ > 1500) {
-                idr_pending_.store(true, std::memory_order_relaxed);
+            last_decoded_output_ms_.store(decoded_now, std::memory_order_relaxed);
+        } else {
+            const std::uint64_t last_decoded =
+                last_decoded_output_ms_.load(std::memory_order_relaxed);
+            if (last_decoded != 0 && session_live_.load()) {
+                // Packets are arriving but the decoder has produced nothing for
+                // a while: usually a broken reference after a dropped unit or a
+                // lost FEC block. Ask for a fresh IDR instead of waiting for the
+                // console to notice, but never storm it during a genuine
+                // network outage (no packets at all) and never more than once
+                // per 1.5 s.
+                const std::uint64_t last_packet =
+                    last_video_packet_ms_.load(std::memory_order_relaxed);
+                const std::uint64_t last_idr =
+                    last_idr_request_ms_.load(std::memory_order_relaxed);
+                if (decoded_now - last_decoded > 400 && last_packet != 0 &&
+                    decoded_now - last_packet < 250 &&
+                    decoded_now - last_idr > 1500) {
+                    QueueIdrRequest(brp::diag::FrameReason::Watchdog);
+                }
             }
         }
-        service_idr(::GetTickCount64());
+        ServiceIdr(::GetTickCount64());
 
         const long long decode_us = std::chrono::duration_cast<std::chrono::microseconds>(
                                         std::chrono::steady_clock::now() - decode_start)
@@ -725,11 +811,7 @@ void Streaming::DecodeThreadMain() {
             stats_frames_.fetch_add(decoded);
             stats_unique_frames_.fetch_add(unique);
             unique_received_total_.fetch_add(static_cast<std::uint64_t>(unique));
-            if (state_.load() != StreamState::Streaming) {
-                state_.store(StreamState::Streaming);
-                std::lock_guard<std::mutex> lock(mutex_);
-                message_ = "Streaming 1080p60";
-            }
+            TryEnterStreaming();
         }
     }
     if (mmcss) {
@@ -738,7 +820,20 @@ void Streaming::DecodeThreadMain() {
 }
 
 void Streaming::EventCallback(ChiakiEvent* event, void* user) {
-    static_cast<Streaming*>(user)->OnEvent(event);
+    auto* context = static_cast<CallbackContext*>(user);
+    if (!context || !context->owner ||
+        context->generation !=
+            context->owner->callback_generation_.load(std::memory_order_acquire)) {
+        return;
+    }
+    // An event arriving after Stop() completed must not revive an idle object.
+    // Early events during Start() are still delivered while state is Connecting.
+    if (!context->owner->session_live_.load(std::memory_order_acquire) &&
+        context->owner->state_.load(std::memory_order_acquire) ==
+            StreamState::Idle) {
+        return;
+    }
+    context->owner->OnEvent(event);
 }
 
 void Streaming::OnEvent(ChiakiEvent* event) {
@@ -843,6 +938,23 @@ void Streaming::OnEvent(ChiakiEvent* event) {
                                              tracker_.accel_z, false);
             break;
         }
+        case CHIAKI_EVENT_VIDEO_FEC_FAILURE: {
+            // Structured diagnostic: carries the wire frame index and whether
+            // chiaki requested an IDR. Counter semantics stay with the legacy
+            // log matcher so existing stream diagnostics do not double-count.
+            static std::atomic<std::uint64_t> last_log_ms{0};
+            const std::uint64_t now_ms = ::GetTickCount64();
+            std::uint64_t previous = last_log_ms.load(std::memory_order_relaxed);
+            if (now_ms - previous >= 1000 &&
+                last_log_ms.compare_exchange_strong(previous, now_ms,
+                                                    std::memory_order_relaxed)) {
+                std::fprintf(stderr,
+                             "[stream] video FEC failure frame=%d idr_requested=%d\n",
+                             event->video_fec_failure.frame_index,
+                             event->video_fec_failure.idr_request_sent ? 1 : 0);
+            }
+            break;
+        }
         default:
             break;
     }
@@ -854,20 +966,35 @@ PadConsoleFeedback Streaming::feedback() const {
 }
 
 void Streaming::AudioHeaderCallback(ChiakiAudioHeader* header, void* user) {
-    (void)user;
-    if (header) {
-        std::fprintf(stderr, "[stream] audio header: %u ch, %u Hz\n",
-                     static_cast<unsigned>(header->channels),
-                     static_cast<unsigned>(header->rate));
+    auto* context = static_cast<CallbackContext*>(user);
+    if (!header || !context || !context->owner ||
+        context->generation !=
+            context->owner->callback_generation_.load(std::memory_order_acquire)) {
+        return;
     }
+    std::fprintf(stderr, "[stream] audio header: %u ch, %u Hz\n",
+                 static_cast<unsigned>(header->channels),
+                 static_cast<unsigned>(header->rate));
 }
 
 void Streaming::AudioFrameCallback(uint8_t* buf, size_t size, void* user) {
-    static_cast<Streaming*>(user)->OnAudio(buf, size);
+    auto* context = static_cast<CallbackContext*>(user);
+    if (!context || !context->owner ||
+        context->generation !=
+            context->owner->callback_generation_.load(std::memory_order_acquire)) {
+        return;
+    }
+    context->owner->OnAudio(buf, size);
 }
 
 void Streaming::HapticsFrameCallback(uint8_t* buf, size_t size, void* user) {
-    static_cast<Streaming*>(user)->OnHaptics(buf, size);
+    auto* context = static_cast<CallbackContext*>(user);
+    if (!context || !context->owner ||
+        context->generation !=
+            context->owner->callback_generation_.load(std::memory_order_acquire)) {
+        return;
+    }
+    context->owner->OnHaptics(buf, size);
 }
 
 void Streaming::OnHaptics(uint8_t* buf, size_t size) {
@@ -997,6 +1124,37 @@ std::string Streaming::message() const {
     return message_;
 }
 
+bool Streaming::TryEnterStreaming() {
+    if (!session_live_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    StreamState expected = StreamState::Connecting;
+    if (!state_.compare_exchange_strong(expected, StreamState::Streaming,
+                                        std::memory_order_acq_rel,
+                                        std::memory_order_acquire)) {
+        // Failed/Idle must never be overwritten by decode work that was already
+        // queued when the session ended.
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    message_ = "Streaming 1080p60";
+    return true;
+}
+
+std::uint64_t Streaming::LastVideoPacketAgeMs() const {
+    const std::uint64_t last =
+        last_video_packet_ms_.load(std::memory_order_relaxed);
+    if (last == 0) {
+        return std::numeric_limits<std::uint64_t>::max();
+    }
+    const std::uint64_t now = ::GetTickCount64();
+    return now >= last ? now - last : 0;
+}
+
+bool Streaming::RequestRecoveryIdr(brp::diag::FrameReason reason) {
+    return RequestIdr(::GetTickCount64(), reason);
+}
+
 bool Streaming::WaitForFrame(int timeout_ms) {
     std::unique_lock<std::mutex> lock(frame_mutex_);
     if (!frames_.empty()) {
@@ -1016,26 +1174,59 @@ bool Streaming::TakeNewestFrame(media::DecodedFrame& out) {
         last_queue_ = 0;
         return false;
     }
+    const int entry_depth = static_cast<int>(frames_.size());
     if (frames_.size() > 1) {
         const size_t dropped = frames_.size() - 1;
         int unique = 0;
-        int duplicates = 0;
+        int exact_duplicates = 0;
+        int near_duplicates = 0;
         for (size_t i = 0; i < dropped; ++i) {
-            if (frames_[i].duplicate || frames_[i].near_duplicate) {
-                ++duplicates;
+            const auto& frame = frames_[i];
+            if (frame.duplicate || frame.near_duplicate) {
+                const bool near_only = !frame.duplicate && frame.near_duplicate;
+                if (near_only) {
+                    ++near_duplicates;
+                } else {
+                    ++exact_duplicates;
+                }
+                TraceFrame(take_trace_, frame, brp::diag::FrameStage::Take,
+                           near_only
+                               ? brp::diag::FrameDisposition::NearDuplicateTrimmed
+                               : brp::diag::FrameDisposition::DuplicateTrimmed,
+                           brp::diag::FrameReason::QueueCapacity,
+                           static_cast<std::uint32_t>(frames_.size()),
+                           static_cast<std::uint32_t>(entry_depth));
             } else {
-                NoteUniqueDrop(frames_[i]);
+                const bool fresh = NoteUniqueDrop(frame);
                 ++unique;
+                TraceFrame(take_trace_, frame, brp::diag::FrameStage::Take,
+                           fresh
+                               ? brp::diag::FrameDisposition::FreshUniqueDropped
+                               : brp::diag::FrameDisposition::StaleUniqueDropped,
+                           brp::diag::FrameReason::QueueCapacity,
+                           static_cast<std::uint32_t>(frames_.size()),
+                           static_cast<std::uint32_t>(entry_depth));
             }
         }
         frames_.erase(frames_.begin(), frames_.begin() + dropped);
         buffer_drops_.fetch_add(unique);
-        NoteDuplicateDrop(duplicates);
+        if (exact_duplicates > 0) {
+            NoteDuplicateDrop(exact_duplicates, false);
+        }
+        if (near_duplicates > 0) {
+            NoteDuplicateDrop(near_duplicates, true);
+        }
         unique_drop_total_.fetch_add(static_cast<uint64_t>(unique));
         primed_ = false;
     }
     out = std::move(frames_.front());
     frames_.pop_front();
+    dispositions_.submitted.fetch_add(1, std::memory_order_relaxed);
+    TraceFrame(take_trace_, out, brp::diag::FrameStage::Take,
+               brp::diag::FrameDisposition::Submitted,
+               brp::diag::FrameReason::None,
+               static_cast<std::uint32_t>(frames_.size()),
+               static_cast<std::uint32_t>(entry_depth));
     if (!out.duplicate) {
         unique_submitted_total_.fetch_add(1);
     }
@@ -1051,10 +1242,303 @@ void Streaming::NoteLoss() {
     // queue gives RUDP retransmits time to land instead of presenting a gap.
     buffer_target_.store(std::min(3, std::max(1, buffer_target_.load()) + 1));
     ordered_target_.store(std::min(3, ordered_target_.load() + 1));
+    // These fields are also read/written by TakeFrame/TakeFrameOrdered under
+    // frame_mutex_. StreamingService::Poll calls NoteLoss from another thread.
+    std::lock_guard<std::mutex> lock(frame_mutex_);
     last_drop_ = seconds;
     last_ordered_drop_ = seconds;
     last_recovery_ = seconds;
     last_ordered_recovery_ = seconds;
+}
+
+bool Streaming::RequestIdr(std::uint64_t now_ms,
+                           brp::diag::FrameReason reason) {
+    // The decode watchdog and the transport watchdog can request in the same
+    // session. Keep the rate gate and backoff state under the existing IDR
+    // mutex, but release it before calling the sink: a test/UI sink may enqueue
+    // another request and must not deadlock against this one.
+    {
+        std::lock_guard<std::mutex> lock(idr_mutex_);
+        const std::uint64_t last_idr =
+            last_idr_request_ms_.load(std::memory_order_relaxed);
+        const std::uint32_t interval =
+            idr_interval_ms_.load(std::memory_order_relaxed);
+        if (now_ms - last_idr < interval) {
+            return false;
+        }
+        // Back off while the console has not produced a frame since the last
+        // request. A broken reference sometimes takes a moment to repair;
+        // asking every 500 ms only floods the RTP path with IDR traffic.
+        if (last_idr != 0 &&
+            last_decoded_output_ms_.load(std::memory_order_relaxed) <= last_idr) {
+            idr_interval_ms_.store(
+                std::min<std::uint32_t>(4000, interval * 2),
+                std::memory_order_relaxed);
+        } else {
+            idr_interval_ms_.store(500, std::memory_order_relaxed);
+        }
+        last_idr_request_ms_.store(now_ms, std::memory_order_relaxed);
+        if (!session_live_.load(std::memory_order_relaxed)) {
+            return false;
+        }
+        switch (reason) {
+            case brp::diag::FrameReason::FeedFailure:
+                stats_idr_feed_failed_.fetch_add(1, std::memory_order_relaxed);
+                break;
+            case brp::diag::FrameReason::Watchdog:
+                stats_idr_watchdog_.fetch_add(1, std::memory_order_relaxed);
+                break;
+            case brp::diag::FrameReason::QueueOverflow:
+                stats_idr_queue_overflow_.fetch_add(1, std::memory_order_relaxed);
+                break;
+            default:
+                break;
+        }
+    }
+    if (idr_sink_) {
+        idr_sink_();
+    } else {
+        chiaki_session_request_idr(&session_);
+    }
+    idr_requests_.fetch_add(1);
+    stats_idr_requests_.fetch_add(1);
+    return true;
+}
+
+void Streaming::ResetIdrState() {
+    std::lock_guard<std::mutex> lock(idr_mutex_);
+    ++idr_generation_;
+    // Do not clear idr_servicing_ here. If a request is still in flight, its
+    // completion path must be the one that releases the in-flight slot; this
+    // prevents a reset from allowing a second concurrent request.
+    idr_pending_.store(false, std::memory_order_relaxed);
+    idr_pending_reason_.store(
+        static_cast<int>(brp::diag::FrameReason::None),
+        std::memory_order_relaxed);
+}
+
+void Streaming::QueueIdrRequest(brp::diag::FrameReason reason) {
+    std::lock_guard<std::mutex> lock(idr_mutex_);
+    // First pending reason wins. A request that arrives while another one is
+    // being serviced is queued only when the pending slot is empty; it will be
+    // sent on the next tick, never lost by the service clear path.
+    if (idr_pending_.load(std::memory_order_relaxed)) {
+        return;
+    }
+    idr_pending_reason_.store(static_cast<int>(reason),
+                              std::memory_order_relaxed);
+    idr_pending_.store(true, std::memory_order_relaxed);
+}
+
+void Streaming::ServiceIdr(std::uint64_t now_ms) {
+    brp::diag::FrameReason reason = brp::diag::FrameReason::None;
+    std::uint64_t generation = 0;
+    {
+        std::lock_guard<std::mutex> lock(idr_mutex_);
+        if (idr_servicing_ ||
+            !idr_pending_.load(std::memory_order_relaxed)) {
+            return;
+        }
+        reason = static_cast<brp::diag::FrameReason>(
+            idr_pending_reason_.load(std::memory_order_relaxed));
+        idr_pending_.store(false, std::memory_order_relaxed);
+        idr_pending_reason_.store(
+            static_cast<int>(brp::diag::FrameReason::None),
+            std::memory_order_relaxed);
+        idr_servicing_ = true;
+        generation = idr_generation_;
+    }
+
+    const bool sent = RequestIdr(now_ms, reason);
+
+    {
+        std::lock_guard<std::mutex> lock(idr_mutex_);
+        idr_servicing_ = false;
+        if (generation != idr_generation_) {
+            // A lifecycle reset happened while the request was in flight. Do
+            // not resurrect the old pending state; a request queued after the
+            // reset (if any) is already in the pending slot.
+            return;
+        }
+        if (!sent) {
+            if (session_live_.load(std::memory_order_relaxed)) {
+                // Backoff: preserve the original reason as first pending. A
+                // duplicate queued during service is superseded by it.
+                idr_pending_reason_.store(static_cast<int>(reason),
+                                          std::memory_order_relaxed);
+                idr_pending_.store(true, std::memory_order_relaxed);
+            } else {
+                idr_pending_.store(false, std::memory_order_relaxed);
+                idr_pending_reason_.store(
+                    static_cast<int>(brp::diag::FrameReason::None),
+                    std::memory_order_relaxed);
+            }
+        }
+        // If sent, any request queued while the request was in flight stays
+        // pending for the next ServiceIdr tick.
+    }
+}
+
+brp::diag::TraceRing* Streaming::TraceRingFor(
+    brp::diag::TelemetryRingId ring) {
+    switch (ring) {
+        case brp::diag::TelemetryRingId::Decode:
+            return &decode_trace_;
+        case brp::diag::TelemetryRingId::Take:
+            return &take_trace_;
+        case brp::diag::TelemetryRingId::Control:
+            return &control_trace_;
+        default:
+            return nullptr;
+    }
+}
+
+const brp::diag::TraceRing* Streaming::TraceRingFor(
+    brp::diag::TelemetryRingId ring) const {
+    switch (ring) {
+        case brp::diag::TelemetryRingId::Decode:
+            return &decode_trace_;
+        case brp::diag::TelemetryRingId::Take:
+            return &take_trace_;
+        case brp::diag::TelemetryRingId::Control:
+            return &control_trace_;
+        default:
+            return nullptr;
+    }
+}
+
+std::size_t Streaming::DrainTelemetry(brp::diag::TelemetryRingId ring,
+                                      brp::diag::FrameTrace* out,
+                                      std::size_t max) {
+    brp::diag::TraceRing* trace_ring = TraceRingFor(ring);
+    return trace_ring ? trace_ring->Drain(out, max) : 0;
+}
+
+brp::diag::TelemetryRingStats Streaming::TelemetryStats(
+    brp::diag::TelemetryRingId ring) const {
+    const brp::diag::TraceRing* trace_ring = TraceRingFor(ring);
+    if (!trace_ring) {
+        return {};
+    }
+    brp::diag::TelemetryRingStats stats;
+    stats.size = trace_ring->Size();
+    stats.dropped = trace_ring->Dropped();
+    return stats;
+}
+
+void Streaming::TraceFrame(brp::diag::TraceRing& ring,
+                           const media::DecodedFrame& frame,
+                           brp::diag::FrameStage stage,
+                           brp::diag::FrameDisposition disposition,
+                           brp::diag::FrameReason reason,
+                           std::uint32_t queue_depth,
+                           std::uint32_t queue_depth_at_take) {
+    if (!brp::diag::TraceEnabled()) {
+        return;
+    }
+    const std::uint64_t now_qpc = brp::diag::QpcNow();
+    brp::diag::FrameTrace trace;
+    trace.session_id = frame.session_id;
+    trace.source_id = frame.id;
+    trace.qpc = now_qpc;
+    trace.qpc_decode_start = frame.qpc_decode_start;
+    trace.qpc_receive_end = frame.qpc_receive_end;
+    trace.qpc_decode_end = frame.qpc_decode_end;
+    trace.qpc_sample_start = frame.qpc_sample_start;
+    trace.qpc_sample_end = frame.qpc_sample_end;
+    trace.qpc_enqueued = frame.qpc_enqueued;
+    trace.queue_depth = queue_depth;
+    trace.queue_depth_at_take = queue_depth_at_take;
+    // Queue residence starts at insertion, not at decoder completion. Queue
+    // insertion events themselves have zero residence.
+    if ((stage == brp::diag::FrameStage::Take ||
+         stage == brp::diag::FrameStage::Discard) &&
+        frame.qpc_enqueued != 0 && now_qpc >= frame.qpc_enqueued) {
+        trace.queue_wait_us = static_cast<std::uint32_t>(std::min<double>(
+            4294967295.0,
+            brp::diag::QpcDeltaUs(frame.qpc_enqueued, now_qpc)));
+    }
+    trace.transport_seq = frame.transport_seq;
+    trace.sample_zero = frame.sample_zero;
+    trace.sample_changed = frame.sample_changed;
+    trace.stage = static_cast<std::uint8_t>(stage);
+    trace.disposition = static_cast<std::uint8_t>(disposition);
+    trace.reason = static_cast<std::uint8_t>(reason);
+    trace.sample_source = static_cast<std::uint8_t>(frame.sample_source);
+    trace.duplicate_class = static_cast<std::uint8_t>(frame.duplicate_class);
+    trace.flags = frame.telemetry_flags;
+    ring.Push(trace);
+
+    // Never do console/file I/O while the caller may hold frame_mutex_. Copy
+    // the latest trace into a single deferred slot; FlushVerboseTelemetry runs
+    // outside the lock and applies the one-line-per-second rate limit.
+    if (brp::diag::TraceVerbose()) {
+        std::unique_lock<std::mutex> lock(verbose_mutex_, std::try_to_lock);
+        if (lock.owns_lock()) {
+            verbose_trace_ = trace;
+            verbose_pending_.store(true, std::memory_order_release);
+        }
+    }
+}
+
+void Streaming::FlushVerboseTelemetry() {
+    if (!brp::diag::TraceVerbose()) {
+        verbose_pending_.store(false, std::memory_order_relaxed);
+        return;
+    }
+    if (!verbose_pending_.exchange(false, std::memory_order_acq_rel)) {
+        return;
+    }
+    brp::diag::FrameTrace trace;
+    {
+        std::lock_guard<std::mutex> lock(verbose_mutex_);
+        trace = verbose_trace_;
+    }
+    const std::uint64_t now_qpc = brp::diag::QpcNow();
+    const std::uint64_t last =
+        last_trace_verbose_qpc_.load(std::memory_order_relaxed);
+    if (last != 0 &&
+        now_qpc - last <
+            static_cast<std::uint64_t>(brp::diag::QpcFrequency())) {
+        return;
+    }
+    last_trace_verbose_qpc_.store(now_qpc, std::memory_order_relaxed);
+    std::fprintf(
+        stderr,
+        "[frame-trace] session=%llu source=%llu stage=%u disp=%u "
+        "reason=%u depth=%u/%u sample=%u zero=%d changed=%d\n",
+        static_cast<unsigned long long>(trace.session_id),
+        static_cast<unsigned long long>(trace.source_id),
+        static_cast<unsigned>(trace.stage),
+        static_cast<unsigned>(trace.disposition),
+        static_cast<unsigned>(trace.reason), trace.queue_depth,
+        trace.queue_depth_at_take, static_cast<unsigned>(trace.sample_source),
+        trace.sample_zero, trace.sample_changed);
+}
+
+void Streaming::BeginSessionTelemetry() {
+    ++session_epoch_;
+    dispositions_.Reset();
+    // Do not reset the trace rings here. Records from the previous session
+    // carry their session_id and remain drainable across a restart; resetting
+    // them would silently lose telemetry that a consumer has not read yet.
+    // A deferred verbose record is also left for the next flush.
+    last_trace_verbose_qpc_.store(0, std::memory_order_relaxed);
+    stats_queue3_events_.store(0);
+    stats_queue3_trims_.store(0);
+    stats_queue3_fresh_drops_.store(0);
+    stats_queue3_stale_drops_.store(0);
+    stats_queue3_duplicate_drops_.store(0);
+    queue_pressure_peak_.store(0);
+    queue_pressure_seq_.store(0);
+    stats_duplicate_exact_drops_.store(0);
+    stats_near_duplicate_drops_.store(0);
+    duplicate_exact_drops_total_.store(0);
+    near_duplicate_drops_total_.store(0);
+    stats_idr_feed_failed_.store(0);
+    stats_idr_watchdog_.store(0);
+    stats_idr_queue_overflow_.store(0);
+    ResetIdrState();
 }
 
 bool Streaming::TakeFrameNow(media::DecodedFrame& out) {
@@ -1063,8 +1547,15 @@ bool Streaming::TakeFrameNow(media::DecodedFrame& out) {
         last_queue_ = 0;
         return false;
     }
+    const int entry_depth = static_cast<int>(frames_.size());
     out = std::move(frames_.front());
     frames_.pop_front();
+    dispositions_.submitted.fetch_add(1, std::memory_order_relaxed);
+    TraceFrame(take_trace_, out, brp::diag::FrameStage::Take,
+               brp::diag::FrameDisposition::Submitted,
+               brp::diag::FrameReason::None,
+               static_cast<std::uint32_t>(frames_.size()),
+               static_cast<std::uint32_t>(entry_depth));
     if (!out.duplicate) {
         unique_submitted_total_.fetch_add(1);
     }
@@ -1072,12 +1563,33 @@ bool Streaming::TakeFrameNow(media::DecodedFrame& out) {
     return true;
 }
 
-void Streaming::DiscardQueuedFrames() {
+void Streaming::DiscardQueuedFrames(bool teardown) {
     std::lock_guard<std::mutex> lock(frame_mutex_);
     for (const auto& frame : frames_) {
         if (!frame.duplicate) {
+            // Near-duplicate is a trim-layer classification, not a loss of
+            // source identity. Keep the existing unique-discard semantics.
             unique_discarded_total_.fetch_add(1);
         }
+        if (teardown) {
+            if (frame.duplicate) {
+                dispositions_.teardown_decoded_duplicate.fetch_add(
+                    1, std::memory_order_relaxed);
+            } else if (frame.near_duplicate) {
+                dispositions_.teardown_decoded_near.fetch_add(
+                    1, std::memory_order_relaxed);
+            } else {
+                dispositions_.teardown_decoded_unique.fetch_add(
+                    1, std::memory_order_relaxed);
+            }
+        }
+        dispositions_.discarded.fetch_add(1, std::memory_order_relaxed);
+        TraceFrame(control_trace_, frame, brp::diag::FrameStage::Discard,
+                   teardown ? brp::diag::FrameDisposition::DiscardedAtTeardown
+                            : brp::diag::FrameDisposition::Discarded,
+                   teardown ? brp::diag::FrameReason::Teardown
+                            : brp::diag::FrameReason::None,
+                   static_cast<std::uint32_t>(frames_.size()));
     }
     frames_.clear();
     last_queue_ = 0;
@@ -1085,25 +1597,48 @@ void Streaming::DiscardQueuedFrames() {
     ordered_emergency_ = 0;
 }
 
-void Streaming::NoteUniqueDrop(const media::DecodedFrame& frame) {
+bool Streaming::NoteUniqueDrop(const media::DecodedFrame& frame) {
     const double now_ms =
         std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now().time_since_epoch())
             .count();
     const double age_ms = now_ms - frame.decoded_ms;
-    if (IsFreshUniqueDrop(age_ms, measured_content_fps_.load(std::memory_order_relaxed))) {
+    const bool fresh =
+        IsFreshUniqueDrop(age_ms, measured_content_fps_.load(std::memory_order_relaxed));
+    if (fresh) {
         stats_fresh_unique_drops_.fetch_add(1);
+        dispositions_.fresh_unique_dropped.fetch_add(1,
+                                                     std::memory_order_relaxed);
     } else {
         stats_stale_unique_drops_.fetch_add(1);
+        dispositions_.stale_unique_dropped.fetch_add(1,
+                                                     std::memory_order_relaxed);
     }
-    if (age_ms < 0.0 || age_ms > 2000.0) {
-        return;
+    if (age_ms >= 0.0 && age_ms <= 2000.0) {
+        const long long age_us =
+            static_cast<long long>(std::llround(age_ms * 1000.0));
+        long long previous = stats_max_dropped_age_us_.load();
+        while (age_us > previous &&
+               !stats_max_dropped_age_us_.compare_exchange_weak(previous,
+                                                                age_us)) {
+        }
     }
-    const long long age_us =
-        static_cast<long long>(std::llround(age_ms * 1000.0));
-    long long previous = stats_max_dropped_age_us_.load();
-    while (age_us > previous &&
-           !stats_max_dropped_age_us_.compare_exchange_weak(previous, age_us)) {
+    return fresh;
+}
+
+void Streaming::NoteDuplicateDrop(int count, bool near_only) {
+    duplicate_drops_total_.fetch_add(count);
+    stats_duplicate_drops_.fetch_add(count);
+    if (near_only) {
+        near_duplicate_drops_total_.fetch_add(count);
+        stats_near_duplicate_drops_.fetch_add(count);
+        dispositions_.near_duplicate_trimmed.fetch_add(
+            static_cast<std::uint64_t>(count), std::memory_order_relaxed);
+    } else {
+        duplicate_exact_drops_total_.fetch_add(count);
+        stats_duplicate_exact_drops_.fetch_add(count);
+        dispositions_.duplicate_trimmed.fetch_add(
+            static_cast<std::uint64_t>(count), std::memory_order_relaxed);
     }
 }
 
@@ -1153,8 +1688,15 @@ bool Streaming::TakeFrameOrdered(media::DecodedFrame& out, int max_queue,
         if (repeat < 0) {
             break;
         }
+        const media::DecodedFrame& dropped =
+            frames_[static_cast<std::size_t>(repeat)];
+        NoteDuplicateDrop(1, false);
+        TraceFrame(take_trace_, dropped, brp::diag::FrameStage::Take,
+                   brp::diag::FrameDisposition::DuplicateTrimmed,
+                   brp::diag::FrameReason::QueueCapacity,
+                   static_cast<std::uint32_t>(frames_.size()),
+                   static_cast<std::uint32_t>(entry_depth));
         frames_.erase(frames_.begin() + repeat);
-        NoteDuplicateDrop(1);
         if (sampled) {
             sample.dropped_duplicate = true;
             sample.dropped_total++;
@@ -1198,8 +1740,19 @@ bool Streaming::TakeFrameOrdered(media::DecodedFrame& out, int max_queue,
                 return frame.duplicate || frame.near_duplicate;
             });
         if (repeat >= 0) {
+            const media::DecodedFrame& dropped =
+                frames_[static_cast<std::size_t>(repeat)];
+            const bool near_only = !dropped.duplicate && dropped.near_duplicate;
+            NoteDuplicateDrop(1, near_only);
+            TraceFrame(take_trace_, dropped, brp::diag::FrameStage::Take,
+                       near_only
+                           ? brp::diag::FrameDisposition::NearDuplicateTrimmed
+                           : brp::diag::FrameDisposition::DuplicateTrimmed,
+                       sampled ? brp::diag::FrameReason::QueuePressure
+                               : brp::diag::FrameReason::QueueCapacity,
+                       static_cast<std::uint32_t>(frames_.size()),
+                       static_cast<std::uint32_t>(entry_depth));
             frames_.erase(frames_.begin() + repeat);
-            NoteDuplicateDrop(1);
             if (sampled) {
                 sample.dropped_duplicate = true;
                 sample.dropped_total++;
@@ -1227,14 +1780,15 @@ bool Streaming::TakeFrameOrdered(media::DecodedFrame& out, int max_queue,
             }
             continue;
         }
-        const double now_ms =
-            std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now().time_since_epoch())
-                .count();
-        const bool fresh = IsFreshUniqueDrop(
-            FrameAgeMs(frames_.front().decoded_ms, now_ms),
-            measured_content_fps_.load(std::memory_order_relaxed));
-        NoteUniqueDrop(frames_.front());
+        const media::DecodedFrame& dropped = frames_.front();
+        const bool fresh = NoteUniqueDrop(dropped);
+        TraceFrame(take_trace_, dropped, brp::diag::FrameStage::Take,
+                   fresh ? brp::diag::FrameDisposition::FreshUniqueDropped
+                         : brp::diag::FrameDisposition::StaleUniqueDropped,
+                   sampled ? brp::diag::FrameReason::QueuePressure
+                           : brp::diag::FrameReason::QueueCapacity,
+                   static_cast<std::uint32_t>(frames_.size()),
+                   static_cast<std::uint32_t>(entry_depth));
         frames_.pop_front();
         buffer_drops_.fetch_add(1);
         unique_drop_total_.fetch_add(1);
@@ -1254,6 +1808,11 @@ bool Streaming::TakeFrameOrdered(media::DecodedFrame& out, int max_queue,
     }
     out = std::move(frames_.front());
     frames_.pop_front();
+    dispositions_.submitted.fetch_add(1, std::memory_order_relaxed);
+    TraceFrame(take_trace_, out, brp::diag::FrameStage::Take,
+               brp::diag::FrameDisposition::Submitted,
+               brp::diag::FrameReason::None,
+               static_cast<std::uint32_t>(frames_.size()), entry_depth);
     if (!out.duplicate) {
         unique_submitted_total_.fetch_add(1);
     }
@@ -1305,7 +1864,6 @@ bool Streaming::TakeFrame(media::DecodedFrame& out, int buffer, bool paced,
             std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now().time_since_epoch())
                 .count();
-        sample.seq = queue_pressure_seq_.fetch_add(1) + 1;
         sample.depth = entry_depth;
         sample.configured_buffer = max_buffer;
         sample.oldest_age_ms = FrameAgeMs(frames_.front().decoded_ms, now_ms);
@@ -1325,8 +1883,15 @@ bool Streaming::TakeFrame(media::DecodedFrame& out, int buffer, bool paced,
     // per second. The previous unique frame was already shown, so this is
     // visually free.
     while (frames_.size() > 1 && frames_.front().duplicate) {
+        const media::DecodedFrame& dropped = frames_.front();
+        NoteDuplicateDrop(1, false);
+        TraceFrame(take_trace_, dropped, brp::diag::FrameStage::Take,
+                   brp::diag::FrameDisposition::DuplicateTrimmed,
+                   sampled ? brp::diag::FrameReason::QueuePressure
+                           : brp::diag::FrameReason::QueueCapacity,
+                   static_cast<std::uint32_t>(frames_.size()),
+                   static_cast<std::uint32_t>(entry_depth));
         frames_.pop_front();
-        NoteDuplicateDrop(1);
         if (sampled) {
             sample.dropped_duplicate = true;
             sample.dropped_total++;
@@ -1341,21 +1906,33 @@ bool Streaming::TakeFrame(media::DecodedFrame& out, int buffer, bool paced,
         // the oldest frame and keep at most one spare. Emitting the oldest
         // preserves order; any deeper queue is latency without benefit.
         while (frames_.size() > 2) {
-            const bool fresh = IsFreshUniqueDrop(
-                FrameAgeMs(frames_.front().decoded_ms,
-                           std::chrono::duration<double, std::milli>(
-                               std::chrono::steady_clock::now().time_since_epoch())
-                               .count()),
-                measured_content_fps_.load(std::memory_order_relaxed));
-            if (frames_.front().duplicate || frames_.front().near_duplicate) {
-                NoteDuplicateDrop(1);
+            const media::DecodedFrame& dropped = frames_.front();
+            if (dropped.duplicate || dropped.near_duplicate) {
+                const bool near_only = !dropped.duplicate && dropped.near_duplicate;
+                NoteDuplicateDrop(1, near_only);
+                TraceFrame(take_trace_, dropped, brp::diag::FrameStage::Take,
+                           near_only
+                               ? brp::diag::FrameDisposition::NearDuplicateTrimmed
+                               : brp::diag::FrameDisposition::DuplicateTrimmed,
+                           sampled ? brp::diag::FrameReason::QueuePressure
+                                   : brp::diag::FrameReason::QueueCapacity,
+                           static_cast<std::uint32_t>(frames_.size()),
+                           static_cast<std::uint32_t>(entry_depth));
                 if (sampled) {
                     sample.dropped_duplicate = true;
                     sample.dropped_total++;
                     stats_queue3_duplicate_drops_.fetch_add(1);
                 }
             } else {
-                NoteUniqueDrop(frames_.front());
+                const bool fresh = NoteUniqueDrop(dropped);
+                TraceFrame(take_trace_, dropped, brp::diag::FrameStage::Take,
+                           fresh
+                               ? brp::diag::FrameDisposition::FreshUniqueDropped
+                               : brp::diag::FrameDisposition::StaleUniqueDropped,
+                           sampled ? brp::diag::FrameReason::QueuePressure
+                                   : brp::diag::FrameReason::QueueCapacity,
+                           static_cast<std::uint32_t>(frames_.size()),
+                           static_cast<std::uint32_t>(entry_depth));
                 buffer_drops_.fetch_add(1);
                 unique_drop_total_.fetch_add(1);
                 if (sampled) {
@@ -1377,11 +1954,17 @@ bool Streaming::TakeFrame(media::DecodedFrame& out, int buffer, bool paced,
         }
         out = std::move(frames_.front());
         frames_.pop_front();
+        dispositions_.submitted.fetch_add(1, std::memory_order_relaxed);
+        TraceFrame(take_trace_, out, brp::diag::FrameStage::Take,
+                   brp::diag::FrameDisposition::Submitted,
+                   brp::diag::FrameReason::None,
+                   static_cast<std::uint32_t>(frames_.size()), entry_depth);
         if (!out.duplicate) {
             unique_submitted_total_.fetch_add(1);
         }
         last_queue_ = static_cast<int>(frames_.size());
         if (sampled) {
+            sample.seq = queue_pressure_seq_.fetch_add(1) + 1;
             sample.allowed = 2;
             sample.remaining_depth = last_queue_;
             *pressure = sample;
@@ -1438,8 +2021,18 @@ bool Streaming::TakeFrame(media::DecodedFrame& out, int buffer, bool paced,
                 return frame.duplicate || frame.near_duplicate;
             });
         if (duplicate != frames_.end()) {
+            const media::DecodedFrame& dropped = *duplicate;
+            const bool near_only = !dropped.duplicate && dropped.near_duplicate;
+            NoteDuplicateDrop(1, near_only);
+            TraceFrame(take_trace_, dropped, brp::diag::FrameStage::Take,
+                       near_only
+                           ? brp::diag::FrameDisposition::NearDuplicateTrimmed
+                           : brp::diag::FrameDisposition::DuplicateTrimmed,
+                       sampled ? brp::diag::FrameReason::QueuePressure
+                               : brp::diag::FrameReason::QueueCapacity,
+                       static_cast<std::uint32_t>(frames_.size()),
+                       static_cast<std::uint32_t>(entry_depth));
             frames_.erase(duplicate);
-            NoteDuplicateDrop(1);
             if (sampled) {
                 sample.dropped_duplicate = true;
                 sample.dropped_total++;
@@ -1458,14 +2051,16 @@ bool Streaming::TakeFrame(media::DecodedFrame& out, int buffer, bool paced,
             }
             last_recovery_ = seconds;
             last_drop_ = seconds;
-            const double now_ms =
-                std::chrono::duration<double, std::milli>(
-                    std::chrono::steady_clock::now().time_since_epoch())
-                    .count();
-            const bool fresh = IsFreshUniqueDrop(
-                FrameAgeMs(frames_.front().decoded_ms, now_ms),
-                measured_content_fps_.load(std::memory_order_relaxed));
-            NoteUniqueDrop(frames_.front());
+            const media::DecodedFrame& dropped = frames_.front();
+            const bool fresh = NoteUniqueDrop(dropped);
+            TraceFrame(take_trace_, dropped, brp::diag::FrameStage::Take,
+                       fresh
+                           ? brp::diag::FrameDisposition::FreshUniqueDropped
+                           : brp::diag::FrameDisposition::StaleUniqueDropped,
+                       sampled ? brp::diag::FrameReason::QueuePressure
+                               : brp::diag::FrameReason::QueueCapacity,
+                       static_cast<std::uint32_t>(frames_.size()),
+                       static_cast<std::uint32_t>(entry_depth));
             frames_.pop_front();
             buffer_drops_.fetch_add(1);
             unique_drop_total_.fetch_add(1);
@@ -1486,11 +2081,17 @@ bool Streaming::TakeFrame(media::DecodedFrame& out, int buffer, bool paced,
 
     out = std::move(frames_.front());
     frames_.pop_front();
+    dispositions_.submitted.fetch_add(1, std::memory_order_relaxed);
+    TraceFrame(take_trace_, out, brp::diag::FrameStage::Take,
+               brp::diag::FrameDisposition::Submitted,
+               brp::diag::FrameReason::None,
+               static_cast<std::uint32_t>(frames_.size()), entry_depth);
     if (!out.duplicate) {
         unique_submitted_total_.fetch_add(1);
     }
     last_queue_ = static_cast<int>(frames_.size());
     if (sampled) {
+        sample.seq = queue_pressure_seq_.fetch_add(1) + 1;
         sample.allowed = wanted;
         sample.remaining_depth = last_queue_;
         *pressure = sample;
@@ -1505,6 +2106,7 @@ bool Streaming::TakeFrame(media::DecodedFrame& out, int buffer, bool paced,
 
 Streaming::StreamStats Streaming::ConsumeStats() {
     StreamStats stats;
+    stats.session_id = session_epoch_.load(std::memory_order_relaxed);
     const auto now = std::chrono::steady_clock::now();
     stats.elapsed = std::chrono::duration<double>(now - stats_started_).count();
     stats_started_ = now;
@@ -1534,10 +2136,15 @@ Streaming::StreamStats Streaming::ConsumeStats() {
                                         : buffer_target_.load();
     stats.buffer_drops = buffer_drops_.exchange(0);
     stats.duplicate_drops = stats_duplicate_drops_.exchange(0);
+    stats.duplicate_exact_drops = stats_duplicate_exact_drops_.exchange(0);
+    stats.near_duplicate_drops = stats_near_duplicate_drops_.exchange(0);
     stats.encoded_drops = stats_video_queue_drops_.exchange(0);
     stats.encoded_queue = video_queue_depth_.load(std::memory_order_relaxed);
     stats.encoded_peak = video_queue_peak_.exchange(0);
     stats.idr_requests = stats_idr_requests_.exchange(0);
+    stats.idr_feed_failed = stats_idr_feed_failed_.exchange(0);
+    stats.idr_watchdog = stats_idr_watchdog_.exchange(0);
+    stats.idr_queue_overflow = stats_idr_queue_overflow_.exchange(0);
     stats.stale_unique_drops = stats_stale_unique_drops_.exchange(0);
     stats.fresh_unique_drops = stats_fresh_unique_drops_.exchange(0);
     stats.fec_failures = stats_fec_failures_.exchange(0);
@@ -1561,6 +2168,7 @@ Streaming::StreamStats Streaming::ConsumeStats() {
     {
         std::lock_guard<std::mutex> lock(frame_mutex_);
         stats.queue = last_queue_;
+        stats.queue_live = static_cast<int>(frames_.size());
     }
     return stats;
 }

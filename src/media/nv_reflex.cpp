@@ -66,7 +66,7 @@ bool NvReflex::Load(std::string& detail) {
     return true;
 }
 
-bool NvReflex::SetMode(ID3D11Device* device, int mode, std::string& detail) {
+bool NvReflex::SetMode(IUnknown* device, int mode, std::string& detail) {
     mode_ = mode;
     if (mode <= 0) {
         status_ = "Reflex off";
@@ -96,7 +96,7 @@ bool NvReflex::SetMode(ID3D11Device* device, int mode, std::string& detail) {
     return false;
 }
 
-bool NvReflex::EnableMarkers(ID3D11Device* device, bool boost, std::string& detail) {
+bool NvReflex::EnableMarkers(IUnknown* device, bool boost, std::string& detail) {
     if (!device) {
         detail = "no D3D device";
         return false;
@@ -127,7 +127,7 @@ bool NvReflex::EnableMarkers(ID3D11Device* device, bool boost, std::string& deta
     return true;
 }
 
-void NvReflex::Mark(ID3D11Device* device, unsigned marker_type) {
+void NvReflex::Mark(IUnknown* device, unsigned marker_type) {
     if (mode_ <= 0 || !device || !set_latency_marker_) {
         return;
     }
@@ -138,32 +138,32 @@ void NvReflex::Mark(ID3D11Device* device, unsigned marker_type) {
     set_latency_marker_(device, &params);
 }
 
-void NvReflex::BeginFrame(ID3D11Device* device) {
+void NvReflex::BeginFrame(IUnknown* device) {
     ++frame_id_;
     Mark(device, kSimulationStart);
 }
 
-void NvReflex::EndSimulation(ID3D11Device* device) {
+void NvReflex::EndSimulation(IUnknown* device) {
     Mark(device, kSimulationEnd);
 }
 
-void NvReflex::RenderSubmitStart(ID3D11Device* device) {
+void NvReflex::RenderSubmitStart(IUnknown* device) {
     Mark(device, kRenderSubmitStart);
 }
 
-void NvReflex::RenderSubmitEnd(ID3D11Device* device) {
+void NvReflex::RenderSubmitEnd(IUnknown* device) {
     Mark(device, kRenderSubmitEnd);
 }
 
-void NvReflex::PresentStart(ID3D11Device* device) {
+void NvReflex::PresentStart(IUnknown* device) {
     Mark(device, kPresentStart);
 }
 
-void NvReflex::PresentEnd(ID3D11Device* device) {
+void NvReflex::PresentEnd(IUnknown* device) {
     Mark(device, kPresentEnd);
 }
 
-void NvReflex::Sleep(ID3D11Device* device) {
+void NvReflex::Sleep(IUnknown* device) {
     if (mode_ > 0 && device && sleep_ && set_latency_marker_) {
         sleep_(device);
     }

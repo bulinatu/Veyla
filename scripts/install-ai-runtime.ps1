@@ -163,6 +163,22 @@ foreach ($target in $targets) {
         "neural_rendering=$([int]$hasNr)"
         "installed=true"
     ) | Set-Content -LiteralPath (Join-Path $target "veyla-runtime.txt") -Encoding UTF8
+    # Same size/SHA-256 receipt format as ImportAiRuntime. INI/log/marker files
+    # are intentionally excluded because users may edit or rotate them.
+    $manifest = New-Object System.Collections.Generic.List[string]
+    $manifest.Add("VEYLA-AI-RUNTIME-MANIFEST 1")
+    Get-ChildItem -LiteralPath $target -Recurse -File | ForEach-Object {
+        $relative = $_.FullName.Substring($target.Length).TrimStart('\', '/')
+        if ($_.Name -in @("veyla-runtime.txt", "veyla-runtime-manifest.txt") -or
+            $_.Extension -in @(".ini", ".log", ".bak") -or
+            $_.DirectoryName -match '\\logs$') {
+            return
+        }
+        $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+        $manifest.Add("file $hash $($_.Length) $($relative.Replace('\', '/'))")
+    }
+    $manifest | Set-Content -LiteralPath (Join-Path $target "veyla-runtime-manifest.txt") `
+        -Encoding ASCII
     Write-Host "AI runtime installed to $target"
 }
 

@@ -9,17 +9,32 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstdio>
+#include <cstring>
 #include <deque>
+#include <thread>
 
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc < 2) {
-        std::printf("usage: decode_probe <file> [--gpu-only]\n");
+        std::printf(
+            "usage: decode_probe <file> [--gpu-only] [--release] [--realtime]\n");
         return 2;
     }
-    const bool gpu_only = argc > 2 && std::string(argv[2]) == "--gpu-only";
-    const bool release_frames =
-        argc > 2 && std::string(argv[2]) == "--release";
+    bool gpu_only = false;
+    bool release_frames = false;
+    bool realtime = false;
+    for (int i = 2; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--gpu-only") == 0) {
+            gpu_only = true;
+        } else if (std::strcmp(argv[i], "--release") == 0) {
+            release_frames = true;
+        } else if (std::strcmp(argv[i], "--realtime") == 0) {
+            realtime = true;
+        } else {
+            std::printf("unknown option: %s\n", argv[i]);
+            return 2;
+        }
+    }
 
     Microsoft::WRL::ComPtr<ID3D11Device> device;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context;
@@ -62,6 +77,8 @@ int main(int argc, char** argv) {
     std::deque<brp::media::DecodedFrame> held;
     unsigned long long hash = 1469598103934665603ull;
     const auto start = std::chrono::steady_clock::now();
+    auto next_frame_at = start;
+    constexpr auto kFramePeriod = std::chrono::microseconds(16667);
     while (decoder.Next(frame, error)) {
         ++frames;
         if (frame.duplicate) {
@@ -78,13 +95,19 @@ int main(int argc, char** argv) {
         }
         if (gpu_only) {
             if (frame.gpu_lease) {
-                if (held.size() >= 2) {
-                    premature_reuse = true;
-                }
                 ++leased;
-                held.push_back(std::move(frame));
-            } else if (held.size() >= 2) {
-                // Both slots are leased: this frame must have used the CPU
+                if (release_frames) {
+                    // Release the lease immediately so every frame exercises
+                    // the GPU-only path instead of the pressure fallback.
+                    frame = brp::media::DecodedFrame{};
+                } else {
+                    if (held.size() >= 3) {
+                        premature_reuse = true;
+                    }
+                    held.push_back(std::move(frame));
+                }
+            } else if (!release_frames && held.size() >= 3) {
+                // All ring slots are leased: this frame must have used the CPU
                 // fallback. Release one consumer so the next frame can lease.
                 ++lease_pressure_fallbacks;
                 held.pop_front();
@@ -94,6 +117,10 @@ int main(int argc, char** argv) {
             // next decode exercises the pool hit path rather than reusing the
             // caller's vector in place.
             frame = brp::media::DecodedFrame{};
+        }
+        if (realtime) {
+            next_frame_at += kFramePeriod;
+            std::this_thread::sleep_until(next_frame_at);
         }
     }
     const auto pool_stats = decoder.cpu_pool_stats();
@@ -116,7 +143,8 @@ int main(int argc, char** argv) {
             decoder.Close();
             held.clear();
         }
-        if (leased == 0 || lease_pressure_fallbacks == 0 || premature_reuse) {
+        if (!release_frames &&
+            (leased == 0 || lease_pressure_fallbacks == 0 || premature_reuse)) {
             std::printf("gpu-only lease test FAILED\n");
             return 3;
         }
@@ -132,7 +160,7 @@ int main(int argc, char** argv) {
     if (frames > 0) {
         std::printf("total     %.1f ms   (%.2f ms/frame, %.0f fps)\n", ms, ms / frames,
                     1000.0 * frames / ms);
-        std::printf("last      %dx%d rgba\n", frame.width, frame.height);
+        std::printf("last      %dx%d rgba\n", decoder.width(), decoder.height());
     }
     return frames > 0 ? 0 : 3;
 }

@@ -44,6 +44,7 @@ struct DecodeProbe {
     double resize = 0.0;
     double scale = 0.0;
     double vp = 0.0;
+    double sample = 0.0;
 
     static double Ms(std::chrono::steady_clock::time_point from,
                      std::chrono::steady_clock::time_point to) {
@@ -59,129 +60,24 @@ struct DecodeProbe {
         }
         const double n = static_cast<double>(frames);
         std::fprintf(stderr,
-                     "[decode-probe] recv %.2f transfer %.2f resize %.2f scale %.2f vp %.2f ms\n",
-                     receive / n, transfer / n, resize / n, scale / n, vp / n);
+                     "[decode-probe] recv %.2f transfer %.2f resize %.2f scale %.2f vp %.2f sample %.3f ms\n",
+                     receive / n, transfer / n, resize / n, scale / n, vp / n,
+                     sample / n);
         frames = 0;
-        receive = transfer = resize = scale = vp = 0.0;
+        receive = transfer = resize = scale = vp = sample = 0.0;
     }
 };
 
 DecodeProbe g_decode_probe;
 
-// Cheap content signature: 64 rows x 64 columns of RGB. This is enough to
-// recognise a repeated console frame (a 30 fps game streamed at 60 fps), and
-// it costs a few microseconds instead of reading 8 MB.
-constexpr int kSampleSide = 64;
-constexpr int kSampleCount = kSampleSide * kSampleSide;
-
-void SampleFrameGray(const std::uint8_t* rgba, int width, int height,
-                     std::vector<std::uint8_t>& out) {
-    out.resize(kSampleCount);
-    if (!rgba || width <= 0 || height <= 0) {
-        std::fill(out.begin(), out.end(), 0);
-        return;
-    }
-    // Ignore the outer 10%: HUD elements live there and many games animate the
-    // HUD at 60 fps while the world renders at 30. The centre is what the
-    // generator has to interpolate.
-    const int margin_x = width / 10;
-    const int margin_y = height / 10;
-    const int span_x = (std::max)(1, width - 2 * margin_x);
-    const int span_y = (std::max)(1, height - 2 * margin_y);
-    for (int y = 0; y < kSampleSide; ++y) {
-        const int sy = margin_y + y * span_y / kSampleSide;
-        const std::uint8_t* row =
-            rgba + static_cast<std::size_t>(sy) * width * 4;
-        for (int x = 0; x < kSampleSide; ++x) {
-            const int sx = margin_x + x * span_x / kSampleSide;
-            const std::uint8_t* p = row + static_cast<std::size_t>(sx) * 4;
-            out[static_cast<std::size_t>(y) * kSampleSide + x] =
-                static_cast<std::uint8_t>((77 * p[0] + 150 * p[1] + 29 * p[2]) >> 8);
-        }
-    }
-}
-
-long long SadMilli(const std::vector<std::uint8_t>& a,
-                   const std::vector<std::uint8_t>& b, int dx, int dy) {
-    int x0 = (std::max)(0, dx);
-    int x1 = (std::min)(kSampleSide, kSampleSide + dx);
-    int y0 = (std::max)(0, dy);
-    int y1 = (std::min)(kSampleSide, kSampleSide + dy);
-    if (x1 <= x0 || y1 <= y0) {
-        return 1LL << 60;
-    }
-    long long sum = 0;
-    int count = 0;
-    for (int y = y0; y < y1; ++y) {
-        const int py = y - dy;
-        for (int x = x0; x < x1; ++x) {
-            const int px = x - dx;
-            sum += std::abs(static_cast<int>(
-                                a[static_cast<std::size_t>(y) * kSampleSide + x]) -
-                            static_cast<int>(
-                                b[static_cast<std::size_t>(py) * kSampleSide + px]));
-            ++count;
-        }
-    }
-    return count > 0 ? (sum * 1000) / count : (1LL << 60);
-}
-
-int ChangedSamples(const std::vector<std::uint8_t>& a,
-                   const std::vector<std::uint8_t>& b) {
-    int changed = 0;
-    for (int i = 0; i < kSampleCount; ++i) {
-        if (std::abs(static_cast<int>(a[static_cast<std::size_t>(i)]) -
-                     static_cast<int>(b[static_cast<std::size_t>(i)])) > 3) {
-            ++changed;
-        }
-    }
-    return changed;
-}
-
-// A 30 fps game inside a 60 fps stream repeats every second frame. Encoding
-// noise changes a few levels, so an exact hash sees 60 unique frames and the
-// pacer builds 120 fps pairs out of duplicated content. Compare a 64x64 grey
-// signature instead: identical content differs only in scattered samples,
-// while even a one-pixel pan is explained by a non-zero shift.
-bool SameContent(const std::vector<std::uint8_t>& current,
-                 const std::vector<std::uint8_t>& previous,
-                 long long& zero_out) {
-    zero_out = 0;
-    if (current.size() != kSampleCount || previous.size() != kSampleCount) {
-        return false;
-    }
-    const long long zero = SadMilli(current, previous, 0, 0);
-    zero_out = zero;
-    if (zero >= 450) {
-        return false;
-    }
-    long long best = zero;
-    int best_dx = 0;
-    int best_dy = 0;
-    for (int dy = -2; dy <= 2; ++dy) {
-        for (int dx = -2; dx <= 2; ++dx) {
-            if (dx == 0 && dy == 0) {
-                continue;
-            }
-            const long long score = SadMilli(current, previous, dx, dy);
-            if (score < best) {
-                best = score;
-                best_dx = dx;
-                best_dy = dy;
-            }
-        }
-    }
-    const bool shift_explains =
-        (best_dx != 0 || best_dy != 0) && best * 2 < zero;
-    const int changed = ChangedSamples(current, previous);
-    if (std::getenv("VEYLA_DUP_DEBUG") != nullptr) {
-        std::fprintf(stderr, "dup zero=%lld best=%lld shift=%d,%d changed=%d\n",
-                     zero, best, best_dx, best_dy, changed);
-    }
-    if (shift_explains) {
-        return false;
-    }
-    return changed * 50 < kSampleCount;
+// Diagnostic A/B switch for the GPU content sampler. Dedup is on by default;
+// BRP_GPU_DEDUP=0 reproduces the pre-Step-03 behavior (all GPU frames unique).
+bool GpuDedupEnabled() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("BRP_GPU_DEDUP");
+        return value == nullptr || std::strcmp(value, "0") != 0;
+    }();
+    return enabled;
 }
 
 }  // namespace
@@ -193,7 +89,7 @@ bool SameContent(const std::vector<std::uint8_t>& current,
 // without a CPU sleep; the ring itself stays alive through the lease owner.
 class GpuFrameRing : public std::enable_shared_from_this<GpuFrameRing> {
 public:
-    static constexpr int kSlots = 2;
+    static constexpr int kSlots = 3;
 
     static std::shared_ptr<GpuFrameRing> Create(ID3D11Device* device,
                                                 ID3D11DeviceContext* context,
@@ -315,34 +211,92 @@ Decoder::~Decoder() {
     Close();
 }
 
+bool Decoder::ClassifySampleFrom(const std::vector<std::uint8_t>& sample,
+                                 int source, bool& near_duplicate,
+                                 DecodedFrame* out) {
+    if (source != sample_source_) {
+        content_classifier_.Reset();
+        sample_source_ = source;
+    }
+    const bool duplicate = content_classifier_.Classify(
+        sample, MonotonicMs(), near_duplicate, source == kSampleGpuLuma);
+    if (out) {
+        const bool sample_valid = sample.size() == kSampleCount;
+        out->sample_source =
+            sample_valid
+                ? brp::diag::SampleSourceForClassifier(source)
+                : brp::diag::FrameSampleSource::Unavailable;
+        out->sample_zero = content_classifier_.LastZero();
+        out->sample_changed = content_classifier_.LastChanged();
+        out->duplicate_class =
+            brp::diag::DuplicateClassFor(duplicate, near_duplicate);
+        if (sample_valid) {
+            out->telemetry_flags &= static_cast<std::uint8_t>(
+                ~brp::diag::kTelemetrySampleUnavailable);
+        }
+        if (sample_valid &&
+            brp::diag::ClassifierEvidenceAvailable(out->sample_zero,
+                                                   out->sample_changed)) {
+            out->telemetry_flags &= static_cast<std::uint8_t>(
+                ~brp::diag::kTelemetryClassifierEvidenceUnavailable);
+        }
+    }
+    return duplicate;
+}
+
 bool Decoder::ClassifySample(const std::vector<std::uint8_t>& sample,
-                             bool& near_duplicate) {
-    near_duplicate = false;
-    if (!have_sample_) {
-        last_distinct_zero_ = 0;
-        last_was_duplicate_ = false;
+                             bool& near_duplicate, DecodedFrame* out) {
+    return ClassifySampleFrom(sample, kSampleCpu, near_duplicate, out);
+}
+
+void Decoder::ReleaseGpuLumaDevice() {
+    if (gpu_luma_device3_) {
+        static_cast<ID3D11Device3*>(gpu_luma_device3_)->Release();
+        gpu_luma_device3_ = nullptr;
+    }
+}
+
+bool Decoder::SampleGpuLuma(void* device_ptr, void* texture_ptr, int slice,
+                            int width, int height,
+                            std::vector<std::uint8_t>& out) {
+    auto* device = static_cast<ID3D11Device*>(device_ptr);
+    auto* texture = static_cast<ID3D11Texture2D*>(texture_ptr);
+    auto* context = static_cast<ID3D11DeviceContext*>(vp_immediate_);
+    if (!device || !texture || !context || slice < 0) {
         return false;
     }
-    long long zero = 0;
-    const bool similar = SameContent(sample, last_sample_, zero);
-    near_duplicate = similar;
-    bool duplicate = false;
-    if (near_duplicate && !last_was_duplicate_) {
-        // The repeat must be clearly closer than the last distinct pair. A
-        // slow 60 fps pan has every frame at roughly the same small distance;
-        // a 30 fps repeat is near-identical after a frame that moved.
-        duplicate = last_distinct_zero_ >= 450 ||
-                    zero * 3 < last_distinct_zero_ * 2;
+    if (!gpu_luma_device3_) {
+        ID3D11Device3* device3 = nullptr;
+        if (FAILED(device->QueryInterface(IID_PPV_ARGS(&device3))) || !device3) {
+            return false;
+        }
+        gpu_luma_device3_ = device3;
     }
-    if (!duplicate) {
-        last_distinct_zero_ = zero;
+    D3D11_SHADER_RESOURCE_VIEW_DESC1 sd{};
+    sd.Format = DXGI_FORMAT_R8_UNORM;
+    sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+    sd.Texture2DArray.MostDetailedMip = 0;
+    sd.Texture2DArray.MipLevels = 1;
+    sd.Texture2DArray.FirstArraySlice = static_cast<UINT>(slice);
+    sd.Texture2DArray.ArraySize = 1;
+    sd.Texture2DArray.PlaneSlice = 0;
+    ID3D11ShaderResourceView1* srv = nullptr;
+    const HRESULT hr = static_cast<ID3D11Device3*>(gpu_luma_device3_)
+                           ->CreateShaderResourceView1(texture, &sd, &srv);
+    if (FAILED(hr) || !srv) {
+        return false;
     }
-    last_was_duplicate_ = duplicate;
-    return duplicate;
+    const bool ok = gpu_sampler_.Sample(device, context, srv, width, height, out,
+                                        true);
+    srv->Release();
+    return ok;
 }
 
 void Decoder::Close() {
     ReleaseVideoProcessor();
+    gpu_sampler_.Release();
+    content_classifier_.Reset();
+    retired_gpu_rings_.clear();
     if (parser_) {
         av_parser_close(Parser(parser_));
         parser_ = nullptr;
@@ -377,8 +331,7 @@ void Decoder::Close() {
     // latch is session-scoped; leaving it set after Close() made every later
     // reconnect stay on swscale after one transient VP failure.
     ResetVideoProcessorAttempt(vp_failed_, vp_logged_);
-    last_sample_.clear();
-    have_sample_ = false;
+    content_classifier_.Reset();
     pending_frames_.clear();
     // Outstanding DecodedFrames keep the pool state alive through their
     // shared_ptr, but Give() sees the shutdown and frees instead of retaining
@@ -387,8 +340,6 @@ void Decoder::Close() {
         cpu_pool_->Shutdown();
         cpu_pool_.reset();
     }
-    last_distinct_zero_ = 0;
-    last_was_duplicate_ = false;
 }
 
 bool Decoder::InitCodec(const void* codec_ptr, const void* params_ptr, std::string& error) {
@@ -732,7 +683,25 @@ bool Decoder::Drain(DecodedFrame& out) {
                 DecodeProbe::Ms(receive_started, std::chrono::steady_clock::now());
         }
         if (received == 0) {
+            out.qpc_receive_end = brp::diag::QpcNow();
             const bool ok = Convert(Frm(frame_), out);
+            if (ok) {
+                out.qpc_decode_end = brp::diag::QpcNow();
+            }
+            static const bool decode_meta =
+                std::getenv("VEYLA_DECODE_META") != nullptr;
+            if (decode_meta) {
+                const AVFrame* meta = Frm(frame_);
+                std::fprintf(
+                    stderr,
+                    "[decode-meta] n=%d pts=%lld pkt_dts=%lld repeat=%d flags=0x%x "
+                    "duration=%lld buf0=%d dup=%d near=%d\n",
+                    frame_count_, static_cast<long long>(meta->pts),
+                    static_cast<long long>(meta->pkt_dts), meta->repeat_pict,
+                    meta->flags, static_cast<long long>(meta->duration),
+                    meta->buf[0] ? static_cast<int>(meta->buf[0]->size) : 0,
+                    out.duplicate ? 1 : 0, out.near_duplicate ? 1 : 0);
+            }
             g_decode_probe.Report();
             av_frame_unref(Frm(frame_));
             return ok;
@@ -746,8 +715,22 @@ bool Decoder::Drain(DecodedFrame& out) {
 }
 
 void Decoder::ReleaseVideoProcessor() {
+    content_classifier_.Reset();
+    sample_source_ = kSampleNone;
+    ReleaseGpuLumaDevice();
+    luma_sample_logged_ = false;
+    luma_fallback_logged_ = false;
     // Outstanding frame leases keep the ring (and its shared handles/fence)
     // alive; this only drops the decoder's own reference.
+    if (gpu_ring_) {
+        retired_gpu_rings_.push_back(std::move(gpu_ring_));
+        // Keep a bounded history. A frame in the delivery path also holds a
+        // lease owner, so this is a safety net, not the primary lifetime rule.
+        constexpr std::size_t kMaxRetiredRings = 3;
+        if (retired_gpu_rings_.size() > kMaxRetiredRings) {
+            retired_gpu_rings_.erase(retired_gpu_rings_.begin());
+        }
+    }
     gpu_ring_.reset();
     gpu_ring_failed_ = false;
     gpu_lease_pressure_logged_ = false;
@@ -1035,6 +1018,47 @@ bool Decoder::ConvertWithVideoProcessor(const void* frame_ptr, DecodedFrame& out
         }
     }
 
+    // Sample the NV12 luma plane before the colour conversion. The 4 KB
+    // readback waits for the already queued decode and the tiny compute
+    // dispatch, not for the full-frame RGB blit. If the SRV cannot be created,
+    // the GPU-only branch falls back to sampling the RGBA output.
+    bool luma_sampled = false;
+    bool luma_duplicate = false;
+    bool luma_near = false;
+    out.sample_source = brp::diag::FrameSampleSource::Unavailable;
+    out.sample_zero = brp::diag::kTelemetryUnavailable;
+    out.sample_changed = brp::diag::kTelemetryUnavailable;
+    out.duplicate_class = brp::diag::DuplicateClass::Unknown;
+    out.telemetry_flags |= static_cast<std::uint8_t>(
+        brp::diag::kTelemetrySampleUnavailable |
+        brp::diag::kTelemetryClassifierEvidenceUnavailable);
+    if (gpu_only && GpuDedupEnabled() && td.Format == DXGI_FORMAT_NV12) {
+        const auto sample_started = std::chrono::steady_clock::now();
+        out.qpc_sample_start = brp::diag::QpcNow();
+        luma_sampled = SampleGpuLuma(
+            dev->device, texture,
+            static_cast<int>(reinterpret_cast<uintptr_t>(frame->data[1])),
+            out_w, out_h, sample_scratch_);
+        out.qpc_sample_end = brp::diag::QpcNow();
+        if (g_decode_probe.enabled) {
+            g_decode_probe.sample += DecodeProbe::Ms(
+                sample_started, std::chrono::steady_clock::now());
+        }
+        if (luma_sampled) {
+            if (!luma_sample_logged_) {
+                luma_sample_logged_ = true;
+                std::fprintf(stderr, "[decode] GPU luma dedup active\n");
+            }
+            luma_duplicate = ClassifySampleFrom(
+                sample_scratch_, kSampleGpuLuma, luma_near, &out);
+        } else if (!luma_fallback_logged_) {
+            luma_fallback_logged_ = true;
+            std::fprintf(stderr,
+                         "[decode] GPU luma sample unavailable; using RGBA "
+                         "fallback\n");
+        }
+    }
+
     RECT source_rect{0, 0, out_w, out_h};
     RECT dest_rect{0, 0, out_w, out_h};
     video_context->VideoProcessorSetStreamFrameFormat(
@@ -1095,10 +1119,34 @@ bool Decoder::ConvertWithVideoProcessor(const void* frame_ptr, DecodedFrame& out
             out.content_hash = 0;
             out.duplicate = false;
             out.near_duplicate = false;
-            have_sample_ = false;
-            last_sample_.clear();
-            last_distinct_zero_ = 0;
-            last_was_duplicate_ = false;
+            if (luma_sampled) {
+                out.duplicate = luma_duplicate;
+                out.near_duplicate = luma_near;
+            } else {
+                auto* immediate =
+                    static_cast<ID3D11DeviceContext*>(vp_immediate_);
+                const auto sample_started = std::chrono::steady_clock::now();
+                out.qpc_sample_start = brp::diag::QpcNow();
+                const bool sampled =
+                    GpuDedupEnabled() &&
+                    gpu_sampler_.Sample(dev->device, immediate,
+                                        gpu_ring_->srv(gpu_slot), out_w, out_h,
+                                        sample_scratch_);
+                out.qpc_sample_end = brp::diag::QpcNow();
+                if (g_decode_probe.enabled) {
+                    g_decode_probe.sample += DecodeProbe::Ms(
+                        sample_started, std::chrono::steady_clock::now());
+                }
+                if (sampled) {
+                    out.duplicate = ClassifySampleFrom(
+                        sample_scratch_, kSampleGpuRgba, out.near_duplicate,
+                        &out);
+                } else {
+                    // Without a reliable sample the frame must stay unique; a
+                    // stale classifier state could otherwise drop it.
+                    content_classifier_.Reset();
+                }
+            }
             out.gpu_view = gpu_ring_->srv(gpu_slot);
             out.gpu_shared = gpu_ring_->shared_handle(gpu_slot);
             out.gpu_fence = gpu_ring_->fence_handle();
@@ -1135,11 +1183,11 @@ bool Decoder::ConvertWithVideoProcessor(const void* frame_ptr, DecodedFrame& out
                     src + static_cast<size_t>(mapped.RowPitch) * static_cast<size_t>(y), row);
     }
     immediate->Unmap(stage, 0);
+    out.qpc_sample_start = brp::diag::QpcNow();
     SampleFrameGray(out.rgba.data(), out_w, out_h, sample_scratch_);
     out.content_hash = 0;
-    out.duplicate = ClassifySample(sample_scratch_, out.near_duplicate);
-    std::swap(last_sample_, sample_scratch_);
-    have_sample_ = true;
+    out.duplicate = ClassifySample(sample_scratch_, out.near_duplicate, &out);
+    out.qpc_sample_end = brp::diag::QpcNow();
     out.width = out_w;
     out.height = out_h;
     out.pq = false;
@@ -1157,15 +1205,72 @@ bool Decoder::Convert(const void* frame_ptr, DecodedFrame& out) {
     out.gpu_fence = nullptr;
     out.gpu_fence_value = 0;
     out.gpu_lease.reset();
+    // Sampling evidence starts unavailable and is filled by whichever
+    // classifier path actually runs for this frame.
+    out.sample_source = brp::diag::FrameSampleSource::Unavailable;
+    out.sample_zero = brp::diag::kTelemetryUnavailable;
+    out.sample_changed = brp::diag::kTelemetryUnavailable;
+    out.duplicate_class = brp::diag::DuplicateClass::Unknown;
+    out.telemetry_flags |= static_cast<std::uint8_t>(
+        brp::diag::kTelemetrySampleUnavailable |
+        brp::diag::kTelemetryClassifierEvidenceUnavailable);
     auto* frame = static_cast<AVFrame*>(const_cast<void*>(frame_ptr));
     AVFrame* source = frame;
 
     if (const char* vp_env = std::getenv("BRP_DECODE_VP")) {
         vp_enabled_ = std::strcmp(vp_env, "0") != 0;
     }
+    // The video processor is an 8-bit SDR path. Only use it when the frame is
+    // positively known to be 8-bit NV12 SDR. A P010 frame with missing VUI,
+    // HLG/PQ, or BT.2020 must take the swscale path instead of being silently
+    // converted to RGBA8.
+    AVHWFramesContext* hw_frames =
+        frame->hw_frames_ctx
+            ? reinterpret_cast<AVHWFramesContext*>(frame->hw_frames_ctx->data)
+            : nullptr;
+    const bool vp_sdr_format = hw_frames && hw_frames->sw_format == AV_PIX_FMT_NV12;
+    const bool vp_sdr_trc = frame->color_trc == AVCOL_TRC_BT709 ||
+                            frame->color_trc == AVCOL_TRC_SMPTE170M ||
+                            frame->color_trc == AVCOL_TRC_UNSPECIFIED;
+    const bool vp_sdr_space = frame->colorspace == AVCOL_SPC_BT709 ||
+                              frame->colorspace == AVCOL_SPC_SMPTE170M ||
+                              frame->colorspace == AVCOL_SPC_UNSPECIFIED;
+    const bool vp_sdr_primaries = frame->color_primaries != AVCOL_PRI_BT2020;
+    out.color_primaries = static_cast<int>(frame->color_primaries);
+    out.color_trc = static_cast<int>(frame->color_trc);
+    out.colorspace = static_cast<int>(frame->colorspace);
+    out.color_range = static_cast<int>(frame->color_range);
+    out.bit_depth =
+        hw_frames && (hw_frames->sw_format == AV_PIX_FMT_P010 ||
+                      hw_frames->sw_format == AV_PIX_FMT_YUV420P10)
+            ? 10
+            : 8;
+    const bool hdr_transfer = frame->color_trc == AVCOL_TRC_SMPTE2084 ||
+                              frame->color_trc == AVCOL_TRC_ARIB_STD_B67;
+    const bool complete_hdr10 = frame->color_trc == AVCOL_TRC_SMPTE2084 &&
+                                (frame->colorspace == AVCOL_SPC_BT2020_NCL ||
+                                 frame->colorspace == AVCOL_SPC_BT2020_CL) &&
+                                frame->color_primaries == AVCOL_PRI_BT2020;
+    out.hdr_unknown = hdr_transfer && !complete_hdr10;
+    static bool vp_skip_logged = false;
+    if (!vp_sdr_format || !vp_sdr_trc || !vp_sdr_space || !vp_sdr_primaries) {
+        if (!vp_skip_logged) {
+            vp_skip_logged = true;
+            std::fprintf(stderr,
+                         "[decode] video-processor SDR gate: format=%s trc=%d "
+                         "space=%d primaries=%d -> swscale\n",
+                         hw_frames && hw_frames->sw_format != AV_PIX_FMT_NONE &&
+                                 av_get_pix_fmt_name(hw_frames->sw_format)
+                             ? av_get_pix_fmt_name(hw_frames->sw_format)
+                             : "unknown",
+                         static_cast<int>(frame->color_trc),
+                         static_cast<int>(frame->colorspace),
+                         static_cast<int>(frame->color_primaries));
+        }
+    }
     if (vp_enabled_ && !vp_failed_ && frame->hw_frames_ctx &&
-        frame->format == AV_PIX_FMT_D3D11 && frame->color_trc != AVCOL_TRC_SMPTE2084 &&
-        frame->colorspace != AVCOL_SPC_BT2020_NCL && frame->colorspace != AVCOL_SPC_BT2020_CL) {
+        frame->format == AV_PIX_FMT_D3D11 && vp_sdr_format && vp_sdr_trc &&
+        vp_sdr_space && vp_sdr_primaries) {
         const auto vp_started = std::chrono::steady_clock::now();
         if (ConvertWithVideoProcessor(frame, out)) {
             if (g_decode_probe.enabled) {
@@ -1198,7 +1303,10 @@ bool Decoder::Convert(const void* frame_ptr, DecodedFrame& out) {
 
     out.width = source->width;
     out.height = source->height;
-    out.pq = source->color_trc == AVCOL_TRC_SMPTE2084;
+    out.pq = source->color_trc == AVCOL_TRC_SMPTE2084 &&
+             (source->colorspace == AVCOL_SPC_BT2020_NCL ||
+              source->colorspace == AVCOL_SPC_BT2020_CL) &&
+             source->color_primaries == AVCOL_PRI_BT2020;
     const std::size_t output_bytes =
         static_cast<size_t>(source->width) * source->height * 4;
     EnsureCpuFrame(out, output_bytes);
@@ -1262,11 +1370,11 @@ bool Decoder::Convert(const void* frame_ptr, DecodedFrame& out) {
     sws_scale(Sws(scaler_), source->data, source->linesize, 0, source->height, dst, dst_linesize);
     out.gpu_view = nullptr;
     out.gpu_shared = nullptr;
+    out.qpc_sample_start = brp::diag::QpcNow();
     SampleFrameGray(out.rgba.data(), out.width, out.height, sample_scratch_);
     out.content_hash = 0;
-    out.duplicate = ClassifySample(sample_scratch_, out.near_duplicate);
-    std::swap(last_sample_, sample_scratch_);
-    have_sample_ = true;
+    out.duplicate = ClassifySample(sample_scratch_, out.near_duplicate, &out);
+    out.qpc_sample_end = brp::diag::QpcNow();
     width_ = out.width;
     height_ = out.height;
     ++frame_count_;

@@ -4,8 +4,11 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -16,6 +19,7 @@
 #include <chiaki/session.h>
 
 #include "audio/audio_engine.h"
+#include "diagnostics/frame_telemetry.h"
 #include "media/decoder.h"
 #include "platform/gamepad.h"
 #include "session/adaptive.h"
@@ -75,9 +79,30 @@ public:
     bool TakeFrameNow(media::DecodedFrame& out);
     // Drop pre-watch frames without changing drop/duplicate counters or the
     // adaptive policy. Used when the Watch view starts: those frames were
-    // never shown and must not pollute steady-state diagnostics.
-    void DiscardQueuedFrames();
+    // never shown and must not pollute steady-state diagnostics. `teardown`
+    // records the queue-clearing breakdown separately.
+    void DiscardQueuedFrames(bool teardown = false);
     std::uint64_t UniqueDiscarded() const { return unique_discarded_total_.load(); }
+    std::uint64_t session_id() const { return session_epoch_.load(); }
+    // Cumulative source-frame dispositions for the current session. These are
+    // deliberately separate from the interval counters in StreamStats.
+    brp::diag::SourceDispositionSnapshot SourceDispositions() const {
+        return brp::diag::SnapshotDispositions(dispositions_,
+                                               session_epoch_.load());
+    }
+    // Caller-drained diagnostics contract: no production consumer/export/UI
+    // integration is installed. The caller owns the output buffer and is the
+    // sole logical consumer; poll often enough that a ring does not overflow
+    // (256 records per ring). The ring serializes concurrent Drain calls; one
+    // owner is still recommended for stable export. Returns the number of
+    // records copied; never allocates.
+    std::size_t DrainTelemetry(brp::diag::TelemetryRingId ring,
+                               brp::diag::FrameTrace* out, std::size_t max);
+    brp::diag::TelemetryRingStats TelemetryStats(
+        brp::diag::TelemetryRingId ring) const;
+    // Prints at most one deferred verbose trace per second. Must be called
+    // outside frame_mutex_ (StreamingService::Poll does this).
+    void FlushVerboseTelemetry();
     // Blocks until a decoded frame is queued or the timeout expires. Used by
     // the frame generator so it wakes on a frame instead of polling.
     bool WaitForFrame(int timeout_ms);
@@ -98,15 +123,23 @@ public:
     int video_queue_drops() const { return video_queue_drops_.load(); }
 
     struct StreamStats {
+        std::uint64_t session_id = 0;
         int frames = 0;
         int lost = 0;
         double decode_ms_avg = 0.0;
         double decode_ms_max = 0.0;
         double kbps = 0.0;
+        // queue = depth at the last take; queue_live = current queue depth.
         int queue = 0;
+        int queue_live = 0;
         int buffer = 0;
         int buffer_drops = 0;
         int duplicate_drops = 0;
+        // Sub-counts of duplicate_drops. A frame classified as a full
+        // duplicate is counted in duplicate_exact_drops; a near-duplicate that
+        // was trimmed only for visual similarity is counted separately.
+        int duplicate_exact_drops = 0;
+        int near_duplicate_drops = 0;
         // Compressed access units dropped because the decode thread fell
         // behind a burst. These are not RTP loss: the console delivered them,
         // the client ran out of encoded queue and had to ask for an IDR.
@@ -114,6 +147,9 @@ public:
         int encoded_queue = 0;
         int encoded_peak = 0;
         int idr_requests = 0;
+        int idr_feed_failed = 0;
+        int idr_watchdog = 0;
+        int idr_queue_overflow = 0;
         // Decoded-queue drops split by age. A stale frame is deliberately
         // discarded after a burst; a fresh unique frame is a real pacing miss.
         int stale_unique_drops = 0;
@@ -154,6 +190,13 @@ public:
     int frame_count() const;
     int audio_frames() const { return audio_frames_.load(); }
     double fps() const;
+    // Monotonic age of the last received video packet. Returns the maximum
+    // uint64 value when no packet has arrived for this session.
+    std::uint64_t LastVideoPacketAgeMs() const;
+    // Sends one keyframe request through the existing counted IDR path. The
+    // caller decides when a recovery episode begins; RequestIdr still applies
+    // its normal rate gate and session-live check.
+    bool RequestRecoveryIdr(brp::diag::FrameReason reason);
     std::string decoder_name() const { return decoder_.backend_name(); }
     media::CpuFramePoolStats CpuPoolStats() const { return decoder_.cpu_pool_stats(); }
 
@@ -194,6 +237,18 @@ public:
 private:
     friend struct StreamingTestPeer;
 
+    // Per-session callback token. chiaki callbacks receive this pointer instead
+    // of raw `this`, so an event from a stopped session cannot mutate the
+    // replacement session that reuses the Streaming object.
+    struct CallbackContext {
+        Streaming* owner = nullptr;
+        std::uint64_t generation = 0;
+    };
+
+    // Only Connecting may become Streaming, and only while the session is
+    // live. In particular, queued decode work must never overwrite Failed.
+    bool TryEnterStreaming();
+
     static bool VideoCallback(uint8_t* buf, size_t size, int32_t frames_lost, bool recovered,
                               void* user);
     static void EventCallback(ChiakiEvent* event, void* user);
@@ -201,15 +256,36 @@ private:
     static void AudioFrameCallback(uint8_t* buf, size_t size, void* user);
     static void HapticsFrameCallback(uint8_t* buf, size_t size, void* user);
 
-    void OnVideo(uint8_t* buf, size_t size, int32_t frames_lost);
+    void OnVideo(uint8_t* buf, size_t size, int32_t frames_lost, bool recovered);
     void OnEvent(ChiakiEvent* event);
     void OnAudio(uint8_t* buf, size_t size);
     void OnHaptics(uint8_t* buf, size_t size);
-    void NoteUniqueDrop(const media::DecodedFrame& frame);
-    void NoteDuplicateDrop(int count = 1) {
-        duplicate_drops_total_.fetch_add(count);
-        stats_duplicate_drops_.fetch_add(count);
-    }
+    // Returns whether the dropped unique frame was classified fresh.
+    bool NoteUniqueDrop(const media::DecodedFrame& frame);
+    void NoteDuplicateDrop(int count = 1, bool near_only = false);
+    // One counted IDR path. The rate gate and backoff always advance, but the
+    // request (and its reason counter) is only recorded while session_live_ is
+    // true. Returns true when a request was actually issued.
+    bool RequestIdr(std::uint64_t now_ms, brp::diag::FrameReason reason);
+    // First pending reason wins; duplicate requests do not replace it.
+    void QueueIdrRequest(brp::diag::FrameReason reason);
+    void ServiceIdr(std::uint64_t now_ms);
+    // Lifecycle-only clear. Coordinates with an in-flight ServiceIdr via a
+    // generation counter so a reset cannot resurrect a stale request.
+    void ResetIdrState();
+    brp::diag::TraceRing* TraceRingFor(brp::diag::TelemetryRingId ring);
+    const brp::diag::TraceRing* TraceRingFor(
+        brp::diag::TelemetryRingId ring) const;
+    // Monotonic source identity. Session id plus this value is unique across
+    // reconnects; do not reset it in Start().
+    std::uint64_t NextSourceId() { return ++decoded_frame_id_; }
+    void TraceFrame(brp::diag::TraceRing& ring,
+                    const media::DecodedFrame& frame,
+                    brp::diag::FrameStage stage,
+                    brp::diag::FrameDisposition disposition,
+                    brp::diag::FrameReason reason, std::uint32_t queue_depth,
+                    std::uint32_t queue_depth_at_take = 0);
+    void BeginSessionTelemetry();
 
     // Compressed access units are copied off chiaki's receive thread and
     // decoded here. Hardware-to-system transfer plus swscale costs several
@@ -247,6 +323,10 @@ private:
         // High-resolution enqueue time. GetTickCount64's ~10-16 ms granularity
         // made the encwait average/max look like timer noise.
         std::chrono::steady_clock::time_point enqueued_at{};
+        // Chiaki's per-access-unit recovery provenance. The first decoded frame
+        // produced from this unit carries these fields into the AI/pacing path.
+        int32_t frames_lost = 0;
+        bool recovered = false;
     };
     std::thread decode_thread_;
     std::mutex video_mutex_;
@@ -265,12 +345,19 @@ private:
     std::atomic<int> measured_content_fps_{60};
     bool video_run_ = false;
     std::atomic<bool> session_live_{false};
+    std::atomic<std::uint64_t> callback_generation_{0};
+    std::unique_ptr<CallbackContext> callback_context_;
     std::atomic<int> video_queue_drops_{0};
     std::atomic<int> stats_video_queue_drops_{0};
     std::atomic<int> video_queue_depth_{0};
     std::atomic<int> video_queue_peak_{0};
     std::atomic<int> idr_requests_{0};
     std::atomic<int> stats_idr_requests_{0};
+    std::atomic<int> stats_idr_feed_failed_{0};
+    std::atomic<int> stats_idr_watchdog_{0};
+    std::atomic<int> stats_idr_queue_overflow_{0};
+    std::atomic<int> idr_pending_reason_{
+        static_cast<int>(brp::diag::FrameReason::None)};
     std::atomic<int> stats_stale_unique_drops_{0};
     std::atomic<int> stats_fresh_unique_drops_{0};
     std::atomic<int> stats_fec_failures_{0};
@@ -289,13 +376,23 @@ private:
     std::atomic<int> stats_encode_wait_count_{0};
     std::atomic<long long> stats_encode_wait_max_us_{0};
     std::atomic<std::uint64_t> last_video_packet_ms_{0};
+    // IDR state is coordinated under idr_mutex_. The atomics are kept for
+    // lock-free diagnostics/test reads, but every transition takes the mutex.
+    std::mutex idr_mutex_;
+    bool idr_servicing_ = false;
+    std::uint64_t idr_generation_ = 0;
     std::atomic<bool> idr_pending_{false};
-    // Decode-thread only: last time a frame actually came out of the decoder.
-    std::uint64_t last_decoded_output_ms_ = 0;
-    std::uint64_t last_idr_request_ms_ = 0;
-    // Decode-thread only. Doubles while the console has not answered an IDR
-    // request yet, resets on the next decoded frame.
-    std::uint32_t idr_interval_ms_ = 500;
+    // Test seam: when set, replaces the chiaki request so the counted IDR
+    // policy can be verified without a live session. Never set in production.
+    std::function<void()> idr_sink_;
+    // Written by the decode thread; also read by the transport recovery path
+    // through RequestIdr, so keep these lock-free-safe without relying on the
+    // decode thread taking idr_mutex_.
+    std::atomic<std::uint64_t> last_decoded_output_ms_{0};
+    std::atomic<std::uint64_t> last_idr_request_ms_{0};
+    // Doubles while the console has not answered an IDR request yet, resets
+    // on the next decoded frame.
+    std::atomic<std::uint32_t> idr_interval_ms_{500};
 
     // adaptive jitter buffer
     std::atomic<int> buffer_target_{1};
@@ -308,6 +405,10 @@ private:
     std::atomic<int> buffer_drops_{0};
     std::atomic<int> duplicate_drops_total_{0};
     std::atomic<int> stats_duplicate_drops_{0};
+    std::atomic<int> duplicate_exact_drops_total_{0};
+    std::atomic<int> near_duplicate_drops_total_{0};
+    std::atomic<int> stats_duplicate_exact_drops_{0};
+    std::atomic<int> stats_near_duplicate_drops_{0};
     std::atomic<int> stats_unique_frames_{0};
     std::atomic<std::uint64_t> unique_drop_total_{0};
     std::atomic<std::uint64_t> unique_received_total_{0};
@@ -317,6 +418,23 @@ private:
     // Decode thread only: previous unique frame's decoder-completion time.
     double last_unique_decoded_ms_ = -1.0;
     std::uint64_t decoded_frame_id_ = 0;
+    std::atomic<std::uint64_t> session_epoch_{0};
+    brp::diag::SourceDispositionCounters dispositions_;
+    // Bounded rings: decode, presentation/take, and control/teardown.
+    // Producer ownership: decode_trace_ is pushed only by the single decode
+    // thread. take_trace_ and control_trace_ are pushed only by callers holding
+    // frame_mutex_ (the presenter/take path and the lifecycle discard path), so
+    // there is at most one logical producer at a time. Drains are serialized by
+    // TraceRing::consumer_mutex_; one diagnostics owner is still recommended.
+    brp::diag::TraceRing decode_trace_;
+    brp::diag::TraceRing take_trace_;
+    brp::diag::TraceRing control_trace_;
+    // Verbose diagnostics are copied here without I/O while frame_mutex_ is
+    // held; FlushVerboseTelemetry prints the latest record outside the lock.
+    std::mutex verbose_mutex_;
+    brp::diag::FrameTrace verbose_trace_;
+    std::atomic<bool> verbose_pending_{false};
+    std::atomic<std::uint64_t> last_trace_verbose_qpc_{0};
     bool primed_ = false;
     int last_queue_ = 0;
     double last_drought_ = -100.0;

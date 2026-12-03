@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <string>
 #include <vector>
 
@@ -28,6 +29,22 @@ struct NrStatus {
     std::string error;
 };
 
+// One discovered proxy tree. Selection is capability-first, not directory
+// order: a fully valid modern version.dll tree wins over a legacy winmm tree,
+// and a legacy tree is used only when no modern tree is valid.
+struct ProxyCandidate {
+    bool layout_valid = false;
+    bool valid = false;
+    bool modern = false;
+    std::wstring dir;
+};
+
+// Returns the index of the selected valid candidate, or ProxyCandidateNpos.
+// Modern candidates are preferred; among equal capability the first candidate
+// remains deterministic.
+constexpr std::size_t ProxyCandidateNpos = static_cast<std::size_t>(-1);
+std::size_t SelectProxyCandidate(const std::vector<ProxyCandidate>& candidates);
+
 struct AiRuntimeStatus {
     std::wstring install_dir;
     ProxyStatus proxy;
@@ -36,6 +53,12 @@ struct AiRuntimeStatus {
     std::wstring sr_dir;
     bool dlssg_present = false;
     bool dlss_sr_present = false;
+    // Size-verified receipt written by ImportAiRuntime. Full SHA-256 values are
+    // recorded in the manifest and checked during import/repair, not on every
+    // launch (the NR DLL is ~165 MB).
+    bool runtime_manifest_present = false;
+    bool runtime_manifest_ok = false;
+    std::string runtime_manifest_detail;
     std::string detail;
 };
 

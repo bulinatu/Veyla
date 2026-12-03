@@ -36,7 +36,21 @@ public:
 
     bool Init(HWND hwnd, int width, int height, ID3D11Device* decode_device,
               std::string& detail);
+    // Resizes the window/client area. When a fixed render target is active the
+    // swapchain keeps that target size and DXGI fits it to the client area.
     bool Resize(int width, int height);
+
+    // Internal presentation target. 0,0 follows the client area; a supported
+    // 1080p/1440p/2160p target renders the swapchain at that size and lets
+    // DXGI fit it to the window. Applied live; waits for the last submission.
+    bool SetRenderTarget(int width, int height);
+    int render_target_width() const { return render_target_w_; }
+    int render_target_height() const { return render_target_h_; }
+
+    // Contrast-adaptive sharpening strength, 0..100. Applied to the video
+    // image in the same fullscreen pass as scaling; live and allocation-free.
+    void SetSharpening(int percent);
+    int sharpen_percent() const { return sharpen_percent_; }
 
     // Packed RGBA8 at `width` x `height`. The current stream path is SDR;
     // `pq` is accepted so the HDR hand-off can be added without changing the
@@ -119,14 +133,22 @@ private:
     void ReleaseShared();
 
     bool BeginFrame(bool clear);
-    void DrawFullscreen(ID3D12Resource* source, int width, int height);
+    void DrawFullscreen(ID3D12Resource* source, int width, int height,
+                        float sharpen);
     bool EndFrame();
     void WaitGpu();
     void UpdatePresentStats();
 
     HWND hwnd_ = nullptr;
+    // width_/height_ are the current swapchain size. window_* are the client
+    // area: they differ while a fixed render target is active.
     int width_ = 0;
     int height_ = 0;
+    int window_width_ = 0;
+    int window_height_ = 0;
+    int render_target_w_ = 0;
+    int render_target_h_ = 0;
+    int sharpen_percent_ = 0;
     bool device_lost_ = false;
     bool has_frame_ = false;
     bool tearing_ = false;

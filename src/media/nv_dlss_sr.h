@@ -62,6 +62,13 @@ public:
     // completed output and overlaps the GPU work with the display interval.
     bool Process(const uint8_t* rgba, int width, int height, Frame& out, std::string& detail,
                  bool synchronous = false);
+    // Zero-CPU-copy path: open the decoder's shared RGBA texture and producer
+    // fence, wait on the GPU, copy into the NGX input texture, and evaluate.
+    // The caller must keep the source texture/fence alive until the returned
+    // frame is consumed (the worker does this through the decoder lease).
+    bool ProcessShared(HANDLE texture, HANDLE fence, std::uint64_t fence_value,
+                       int width, int height, Frame& out, std::string& detail,
+                       bool synchronous = false);
 
     bool runtime_loaded() const { return runtime_loaded_; }
     bool ready() const { return feature_ != nullptr; }
@@ -99,10 +106,12 @@ private:
                         std::string& detail);
     bool ClearGuides(std::string& detail);
     bool CreateFeature(int preset, int quality, std::string& detail);
+    bool EvaluateInput(int slot, Frame& out, std::string& detail, bool synchronous);
     bool Submit();
     bool WaitPending(std::string& detail);
     bool ReadbackSlot(int slot, std::vector<uint8_t>& out, std::string& detail);
     std::string ErrorText(int result) const;
+    void ClearSharedCache();
 
     bool runtime_loaded_ = false;
     bool device_ready_ = false;
@@ -120,6 +129,7 @@ private:
     std::string status_;
 
     Microsoft::WRL::ComPtr<ID3D11Device> device_;
+    Microsoft::WRL::ComPtr<ID3D11Device1> device1_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
     Microsoft::WRL::ComPtr<ID3D11Device5> device5_;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext4> context4_;
@@ -150,6 +160,28 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Texture2D> output_staging_;
 
     Microsoft::WRL::ComPtr<ID3D11Fence> fence11_;
+    // Keep the imported decoder resources alive until the queued copy and NGX
+    // evaluation finish. Released by WaitPending().
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> shared_input_keepalive_;
+    Microsoft::WRL::ComPtr<ID3D11Fence> shared_fence_keepalive_;
+    struct SharedTextureEntry {
+        HANDLE handle = nullptr;
+        Microsoft::WRL::ComPtr<ID3D11Texture2D> texture;
+        int width = 0;
+        int height = 0;
+        std::uint64_t last_used = 0;
+    };
+    struct SharedFenceEntry {
+        HANDLE handle = nullptr;
+        Microsoft::WRL::ComPtr<ID3D11Fence> fence;
+        std::uint64_t last_used = 0;
+    };
+    // Opening a cross-process NT handle every frame is measurable at 4K and
+    // some drivers reject repeated opens while a video processor still owns
+    // the texture. Keep a small identity-checked cache; CompareObjectHandles
+    // distinguishes a recycled handle value from the same resource.
+    std::vector<SharedTextureEntry> shared_texture_cache_;
+    std::vector<SharedFenceEntry> shared_fence_cache_;
 
     std::unique_ptr<Api> api_;
 };

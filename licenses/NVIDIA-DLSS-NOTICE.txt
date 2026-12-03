@@ -1,0 +1,8 @@
+﻿NVIDIA DLSS Super Resolution runtime
+
+nvngx_dlss.dll is an NVIDIA Corporation object-code runtime distributed under
+the NVIDIA RTX SDKs License (v. March 14, 2024) as part of this application.
+It is not source code and may not be reverse engineered or redistributed
+separately. NVIDIA, DLSS and GeForce RTX are trademarks of NVIDIA Corporation.
+
+License: https://github.com/NVIDIA/DLSS/blob/main/LICENSE.txt

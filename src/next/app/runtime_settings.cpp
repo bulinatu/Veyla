@@ -57,8 +57,7 @@ ApplyScope ClassifySettingsChange(const AppSettings& before, const AppSettings& 
     }
 
     // Presenter target and colour path are rebuilt on the current session.
-    if (a.video.output != b.video.output ||
-        a.video.render_target != b.video.render_target ||
+    if (a.video.render_target != b.video.render_target ||
         a.video.vsync != b.video.vsync || a.video.vrr != b.video.vrr ||
         a.video.hdr != b.video.hdr ||
         a.video.reflex != b.video.reflex ||

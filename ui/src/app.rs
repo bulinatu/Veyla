@@ -1531,7 +1531,7 @@ impl Root {
         let sr_ok = (nvidia && self.status.dlss_sr_ready) ||
             ((amd || !nvidia) && self.status.fsr_sr_ready);
         let fg_ok = nvidia && self.status.dlss_fg_ready;
-        let nr_ok = self.status.nr_runtime;
+        let nr_ok = self.status.nr_usable();
         let hd_plus = height >= 1300;
         let wifi = self.status.link == "wifi";
 
@@ -1560,16 +1560,8 @@ impl Root {
         settings.set_str("streaming.codec", "hevc");
         settings.set_bool("streaming.hdr", false);
 
-        let output = if height >= 2000 {
-            "2160p"
-        } else if hd_plus {
-            "1440p"
-        } else if height >= 900 {
-            "1080p"
-        } else {
-            "720p"
-        };
-        settings.set_str("video.output", output);
+        // The old video.output value was never consumed by the renderer. The
+        // render target is the single, explicit presentation size.
         settings.set_int("video.render_target", 0);
         settings.set_bool("video.vsync", true);
         settings.set_bool("display.fullscreen_on_play", true);

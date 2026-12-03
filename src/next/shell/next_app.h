@@ -5,6 +5,7 @@
 #include "app/navigation.h"
 #include "audio/audio_engine.h"
 #include "core/models.h"
+#include "core/fg_ownership.h"
 #include "media/ai_worker_client.h"
 #include "media/decoder.h"
 #include "media/dx12_video.h"
@@ -118,6 +119,10 @@ private:
     void RecordVideoShown();
     void ConnectStream();
     void DisconnectStream();
+    // Called once when StreamingService reports a terminal failure that the
+    // auto-reconnect loop will retry. Stops old audio/AI/surface state without
+    // clearing the failure or setting user_disconnect_.
+    void CleanupFailedStream();
     void SelectConsole(const ConsoleCandidate& candidate);
     void ApplyManualConsoleAddress(const std::string& address);
     void ClearManualConsoleAddress();
@@ -150,6 +155,7 @@ private:
     int EffectiveFgMultiplier() const;
     int OutputFpsNow() const;
     void UpdateAutoFgMultiplier();
+    void UpdateAdaptiveFgMultiplier();
     bool Apply();
     void RefreshProfiles();
     void Toast(const std::wstring& text, bool error = false);
@@ -173,6 +179,7 @@ private:
     ID3D11DeviceContext* decode_context_ = nullptr;
     bool CreateDecodeDevice();
     bool NeedsCpuPixels() const;
+    bool AiWorkerGpuInputWanted() const;
     void ApplyReflex();
     std::unique_ptr<brp::Win32Window> stream_window_;
     std::unique_ptr<brp::Presenter> stream_presenter_;
@@ -283,6 +290,16 @@ private:
     int auto_fg_multiplier_ = 2;
     int auto_fg_candidate_ = 0;
     double auto_fg_candidate_since_ = -1.0;
+    // Adaptive ceiling for an explicit multiplier. Kept separate from the
+    // content-driven auto multiplier so a user's requested maximum is never
+    // silently raised beyond what the session can sustain.
+    int adaptive_fg_multiplier_ = 0;
+    int adaptive_fg_requested_ = 0;
+    double adaptive_fg_last_check_ = 0.0;
+    double adaptive_fg_last_change_ = 0.0;
+    unsigned long long adaptive_fg_misses_seen_ = 0;
+    int adaptive_fg_bad_windows_ = 0;
+    int adaptive_fg_good_windows_ = 0;
     int fg_dx12_h_ = 0;
     bool fg_dx12_reset_ = true;
     struct FrameStage {
@@ -314,14 +331,18 @@ private:
         double fg_ms = 0.0;
         double interval_ms = 0.0;
         int slots = 2;
+        bool worker_pair = false;
     };
     std::deque<FgPending> fg_pending_;
+    // Worker output sets acquired by the engine and not yet Consume()d.
+    FgOwnershipLedger worker_outputs_;
     HANDLE fg_timer_ = nullptr;
     std::uint64_t fg_pair_seq_ = 0;
     int fg_pairs_submitted_ = 0;
     int fg_pairs_completed_ = 0;
     int fg_pairs_aborted_ = 0;
     int fg_generated_drops_ = 0;
+    int fg_generated_late_skips_ = 0;
     int fg_real_drops_ = 0;
     double last_fg_unique_decoded_ms_ = -1.0;
     double last_fg_unique_interval_ms_ = 0.0;
@@ -373,12 +394,18 @@ private:
     bool ai_worker_sr_only_ = false;
     bool ai_worker_fsr_ = false;
     bool ai_worker_need_reset_ = true;
+    // A single retired decoder ring must not disable the zero-copy path for
+    // the whole session. Consecutive failures within a short window do.
+    int ai_worker_gpu_failures_ = 0;
+    double ai_worker_gpu_failure_at_ = 0.0;
     double ai_worker_deadline_at_ = -1.0;
     double ai_worker_submit_steady_ms_ = 0.0;
     double ai_worker_last_delivery_ms_ = 0.0;
+    double ai_worker_output_ready_s_ = 0.0;
     brp::diag::Histogram ai_worker_delivery_;
     std::uint64_t ai_worker_session_ = 0;
     std::uint64_t ai_worker_frame_id_ = 0;
+    std::uint64_t ai_worker_last_output_frame_id_ = 0;
     int ai_worker_output_w_ = 0;
     int ai_worker_output_h_ = 0;
     int ai_worker_pending_set_ = -1;
@@ -504,9 +531,14 @@ private:
     int display_rate_ = 0;
     bool user_disconnect_ = false;
     bool connect_requested_ = false;
+    // Message sequence of the last terminal failure for which session-owned
+    // resources were cleaned. Prevents repeated cleanup/toasts while the failed
+    // snapshot remains visible during the reconnect delay.
+    std::uint64_t handled_failure_seq_ = 0;
     double reconnect_at_ = -1.0;
     int reconnect_attempts_ = 0;
     int applied_render_target_ = -1;
+    bool render_target_failed_ = false;
 
     // Phase 1.3 frame-delivery correlation. The ring is written only on the
     // presentation thread, and only when the decoded queue reaches 3 frames.

@@ -6,6 +6,16 @@ rust-version = "1.90"
 description = "Veyla unified installer"
 publish = false
 
+[features]
+# The small bootstrap links no GPUI and therefore needs its own Common
+# Controls v6 manifest. The GPUI setup already carries one through its toolkit.
+bootstrap-manifest = []
+
+[[bin]]
+name = "veyla-bootstrap"
+path = "src/bin/veyla-bootstrap.rs"
+required-features = ["bootstrap-manifest"]
+
 [dependencies]
 gpui = "0.2.2"
 serde = { version = "1", features = ["derive"] }
@@ -18,9 +28,11 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_Threading",
+    "Win32_UI_Controls",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_Networking_WinHttp",
 ] }
 
 [build-dependencies]

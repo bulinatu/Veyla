@@ -1,5 +1,7 @@
 #pragma once
 
+#include <atomic>
+#include <cstddef>
 #include <cstdint>
 
 // Fixed-layout IPC between the main Veyla process and the disposable AI
@@ -10,8 +12,22 @@
 namespace brp::media::aiipc {
 
 constexpr std::uint32_t kMagic = 0x56414957u;  // VAIW
-// Version 2 adds the authoritative Ready feature/proxy/NR status fields.
-constexpr std::uint16_t kVersion = 2;
+// Version 3 is the wire layout. Revision 4 is a capability-negotiated
+// extension carried in Message::reserved; it does not change sizeof(Message),
+// so v3 engines/workers keep working and simply ignore the extension.
+constexpr std::uint16_t kVersion = 3;
+constexpr std::int32_t kProtocolRevision = 4;
+constexpr std::uint16_t kCapabilityFrameCorrelation = 1u << 0;
+constexpr std::uint16_t kCapabilityWorkerStatus = 1u << 1;
+constexpr std::uint16_t kCapabilityQpcTimestamps = 1u << 2;
+constexpr std::uint16_t kCapabilityGeneratedIndex = 1u << 3;
+constexpr std::uint16_t kAllCapabilities =
+    kCapabilityFrameCorrelation | kCapabilityWorkerStatus |
+    kCapabilityQpcTimestamps | kCapabilityGeneratedIndex;
+// Explicit unavailable values for the revision-4 fields. Never use zero as a
+// timestamp or identifier sentinel.
+constexpr std::uint64_t kUnavailableU64 = 0xFFFFFFFFFFFFFFFFull;
+constexpr std::int32_t kUnavailableI32 = -1;
 constexpr int kMaxSets = 3;
 constexpr int kMaxGenerated = 5;
 constexpr int kFgHandles = kMaxSets * (1 + kMaxGenerated);  // 18
@@ -30,6 +46,10 @@ enum class MsgType : std::uint16_t {
     Shutdown = 7,
     Bye = 8,
     Error = 9,
+    // Revision-4 live worker status. Older engines ignore unknown message
+    // types in their poll loop; newer engines update worker-authoritative
+    // multiplier/fallback state from this message.
+    Status = 10,
 };
 
 enum class PairKind : std::int32_t {
@@ -45,6 +65,9 @@ struct Message {
     std::uint32_t reserved = 0;
     std::uint64_t session = 0;
     std::uint64_t frame_id = 0;
+    // Producer fence value for a GPU-input Frame message. The two handles are
+    // carries in handles[0] (shared texture) and handles[1] (shared fence).
+    std::uint64_t gpu_fence_value = 0;
     std::int32_t i0 = 0;
     std::int32_t i1 = 0;
     std::int32_t i2 = 0;
@@ -76,6 +99,7 @@ struct Message {
     std::int32_t i25 = 0;
     std::int32_t i26 = 0;
     std::int32_t i27 = 0;
+    std::int32_t i28 = 0;
     float f0 = 0.0f;
     float f1 = 0.0f;
     float f2 = 0.0f;
@@ -86,7 +110,251 @@ struct Message {
     char text[256] = {};
 };
 
+// Frozen v3 wire ABI. Do not change these values without a new wire version.
+static_assert(sizeof(Message) == 600, "v3 AI IPC message ABI size");
+static_assert(offsetof(Message, magic) == 0, "v3 magic offset");
+static_assert(offsetof(Message, version) == 4, "v3 version offset");
+static_assert(offsetof(Message, type) == 6, "v3 type offset");
+static_assert(offsetof(Message, size) == 8, "v3 size offset");
+static_assert(offsetof(Message, reserved) == 12, "v3 reserved offset");
+static_assert(offsetof(Message, session) == 16, "v3 session offset");
+static_assert(offsetof(Message, frame_id) == 24, "v3 frame_id offset");
+static_assert(offsetof(Message, gpu_fence_value) == 32,
+              "v3 gpu_fence offset");
+static_assert(offsetof(Message, i0) == 40, "v3 i0 offset");
+static_assert(offsetof(Message, i28) == 152, "v3 i28 offset");
+static_assert(offsetof(Message, f0) == 156, "v3 f0 offset");
+static_assert(offsetof(Message, f5) == 176, "v3 f5 offset");
+static_assert(offsetof(Message, handles) == 184, "v3 handles offset");
+static_assert(offsetof(Message, text) == 344, "v3 text offset");
 static_assert(sizeof(Message) <= 1024, "AI IPC message must stay small");
+
+// Protocol revision/capabilities share Message::reserved. v3 peers leave this
+// field zero and are treated as legacy; the wire size and layout stay v3.
+inline std::uint16_t ProtocolRevision(const Message& message) {
+    return static_cast<std::uint16_t>(message.reserved & 0xFFFFu);
+}
+inline std::uint16_t Capabilities(const Message& message) {
+    return static_cast<std::uint16_t>((message.reserved >> 16) & 0xFFFFu);
+}
+inline void SetProtocol(Message& message, std::uint16_t revision,
+                        std::uint16_t capabilities) {
+    message.reserved = (static_cast<std::uint32_t>(revision) & 0xFFFFu) |
+                       (static_cast<std::uint32_t>(capabilities) << 16);
+}
+inline bool HasCapability(const Message& message, std::uint16_t capability) {
+    return (Capabilities(message) & capability) != 0;
+}
+inline bool CorrelationAvailable(const Message& message) {
+    return ProtocolRevision(message) == kProtocolRevision &&
+           HasCapability(message, kCapabilityFrameCorrelation);
+}
+inline bool StatusAvailable(const Message& message) {
+    return ProtocolRevision(message) == kProtocolRevision &&
+           HasCapability(message, kCapabilityWorkerStatus);
+}
+
+struct ProtocolNegotiation {
+    std::uint16_t revision = 0;
+    std::uint16_t capabilities = 0;
+    bool legacy() const { return revision == 0; }
+};
+
+// Symmetric negotiation rule:
+// - only the known revision (4) and its known capability mask are accepted;
+// - any peer or local revision above kProtocolRevision is unknown, so both
+//   sides fall back to legacy v3 fields instead of guessing a future layout;
+// - v3 peers (revision 0) also use legacy;
+// - capabilities are intersected and unknown bits are dropped.
+inline ProtocolNegotiation NegotiateProtocol(
+    std::uint16_t peer_revision, std::uint16_t peer_capabilities,
+    std::uint16_t local_revision = kProtocolRevision,
+    std::uint16_t local_capabilities = kAllCapabilities) {
+    ProtocolNegotiation result;
+    if (peer_revision != kProtocolRevision ||
+        local_revision != kProtocolRevision) {
+        return result;
+    }
+    result.revision = kProtocolRevision;
+    result.capabilities = static_cast<std::uint16_t>(
+        peer_capabilities & local_capabilities & kAllCapabilities);
+    return result;
+}
+
+// Process-global pair identity. It is deliberately not reset when a worker is
+// restarted or a session changes; a late Pair from an old worker can never
+// collide with a new pair id.
+inline std::uint64_t NextPairId() {
+    static std::atomic<std::uint64_t> sequence{0};
+    return sequence.fetch_add(1, std::memory_order_relaxed) + 1;
+}
+
+// Defined below; declared here for the revision-4 status field helpers.
+inline void SetReadyField(Message& message, int index, std::int32_t value);
+
+// Revision-4 field overlays. The v3 message layout already has free i-fields
+// and handle slots for these message types, so no wire-size change is needed.
+namespace corr {
+constexpr int kFramePairIdHandle = 2;
+constexpr int kFrameSourceSessionHandle = 3;
+constexpr int kFrameSubmitQpcHandle = 4;
+constexpr int kPairIdHandle = 0;
+constexpr int kPairOutputSeqHandle = 1;
+constexpr int kPairSourceSessionHandle = 2;
+constexpr int kPairSubmitQpcHandle = 3;
+constexpr int kPairReceiveQpcHandle = 4;
+constexpr int kPairResultQpcHandle = 5;
+constexpr int kPairStatusSeqHandle = 6;
+constexpr int kPairStatusQpcHandle = 7;
+constexpr int kPairGeneratedIndex = 5;   // i5
+constexpr int kPairFlags = 6;            // i6
+constexpr int kPairRequested = 7;        // i7
+constexpr int kPairEffective = 8;        // i8
+constexpr int kPairMax = 9;              // i9
+constexpr int kPairActive = 10;          // i10
+constexpr int kPairFallbackFlags = 11;   // i11
+constexpr int kPairPipelineMode = 12;    // i12
+}  // namespace corr
+
+enum PairFlag : std::int32_t {
+    kPairCorrelationValid = 1 << 0,
+    kPairStatusValid = 1 << 1,
+    kPairEffectiveValid = 1 << 2,
+    kPairFallbackValid = 1 << 3,
+};
+
+namespace status {
+constexpr int kRequested = 0;      // i0
+constexpr int kEffective = 1;      // i1
+constexpr int kMax = 2;            // i2
+constexpr int kActive = 3;         // i3
+constexpr int kFallbackFlags = 4;  // i4
+constexpr int kWorkerReady = 5;    // i5
+constexpr int kPipelineMode = 6;   // i6
+constexpr int kReason = 7;         // i7
+constexpr int kFlags = 8;          // i8
+constexpr int kStatusSeqHandle = 0;
+constexpr int kStatusQpcHandle = 1;
+}  // namespace status
+
+enum StatusFlag : std::int32_t {
+    kStatusEffectiveValid = 1 << 0,
+    kStatusFallbackValid = 1 << 1,
+    kStatusGpuInput = 1 << 2,
+    kStatusWorkerReady = 1 << 3,
+};
+
+enum FallbackFlag : std::int32_t {
+    kFallbackActive = 1 << 0,
+    kFallbackProxy = 1 << 1,
+    kFallbackNr = 1 << 2,
+    kFallbackGpuInput = 1 << 3,
+};
+
+inline void SetFrameCorrelation(Message& message, std::uint64_t pair_id,
+                                std::uint64_t source_session,
+                                std::uint64_t qpc_submit) {
+    message.handles[corr::kFramePairIdHandle] = pair_id;
+    message.handles[corr::kFrameSourceSessionHandle] = source_session;
+    message.handles[corr::kFrameSubmitQpcHandle] = qpc_submit;
+}
+
+inline void SetPairCorrelation(Message& message, std::uint64_t pair_id,
+                               std::uint64_t output_seq,
+                               std::uint64_t source_session,
+                               std::uint64_t qpc_submit,
+                               std::uint64_t qpc_receive,
+                               std::uint64_t qpc_result) {
+    message.handles[corr::kPairIdHandle] = pair_id;
+    message.handles[corr::kPairOutputSeqHandle] = output_seq;
+    message.handles[corr::kPairSourceSessionHandle] = source_session;
+    message.handles[corr::kPairSubmitQpcHandle] = qpc_submit;
+    message.handles[corr::kPairReceiveQpcHandle] = qpc_receive;
+    message.handles[corr::kPairResultQpcHandle] = qpc_result;
+}
+
+inline void SetPairStatus(Message& message, int requested, int effective,
+                          int max_multiplier, int active, int fallback_flags,
+                          int pipeline_mode, std::int32_t flags,
+                          std::uint64_t status_seq, std::uint64_t qpc_status) {
+    SetReadyField(message, corr::kPairFlags, flags);
+    SetReadyField(message, corr::kPairRequested, requested);
+    SetReadyField(message, corr::kPairEffective, effective);
+    SetReadyField(message, corr::kPairMax, max_multiplier);
+    SetReadyField(message, corr::kPairActive, active);
+    SetReadyField(message, corr::kPairFallbackFlags, fallback_flags);
+    SetReadyField(message, corr::kPairPipelineMode, pipeline_mode);
+    message.handles[corr::kPairStatusSeqHandle] = status_seq;
+    message.handles[corr::kPairStatusQpcHandle] = qpc_status;
+}
+
+inline void SetStatus(Message& message, int requested, int effective,
+                      int max_multiplier, int active, int fallback_flags,
+                      int worker_ready, int pipeline_mode, int reason,
+                      std::int32_t flags, std::uint64_t status_seq,
+                      std::uint64_t qpc_status) {
+    SetReadyField(message, status::kRequested, requested);
+    SetReadyField(message, status::kEffective, effective);
+    SetReadyField(message, status::kMax, max_multiplier);
+    SetReadyField(message, status::kActive, active);
+    SetReadyField(message, status::kFallbackFlags, fallback_flags);
+    SetReadyField(message, status::kWorkerReady, worker_ready);
+    SetReadyField(message, status::kPipelineMode, pipeline_mode);
+    SetReadyField(message, status::kReason, reason);
+    SetReadyField(message, status::kFlags, flags);
+    message.handles[status::kStatusSeqHandle] = status_seq;
+    message.handles[status::kStatusQpcHandle] = qpc_status;
+}
+
+inline bool IsKnownType(std::uint16_t type) {
+    return type >= static_cast<std::uint16_t>(MsgType::Init) &&
+           type <= static_cast<std::uint16_t>(MsgType::Status);
+}
+
+// Validate identifiers and output-set ranges before indexing the local handle
+// table. A malformed Pair must never cause an out-of-range handle read.
+inline bool ValidPair(const Message& message) {
+    if (message.type != static_cast<std::uint16_t>(MsgType::Pair)) {
+        return false;
+    }
+    if (message.i0 < 0 || message.i0 >= kMaxSets) {
+        return false;
+    }
+    if (message.i1 < 0 || message.i1 > kMaxGenerated) {
+        return false;
+    }
+    // i5 is the zero-based ordinal of this Pair's output set, not the
+    // generated-frame count (i1). -1 is the explicit unavailable sentinel.
+    if (message.i5 < kUnavailableI32) {
+        return false;
+    }
+    if (message.i2 != static_cast<std::int32_t>(PairKind::FrameGeneration) &&
+        message.i2 != static_cast<std::int32_t>(PairKind::SuperResolution)) {
+        return false;
+    }
+    if (message.i2 == static_cast<std::int32_t>(PairKind::SuperResolution) &&
+        message.i0 >= kSrHandles) {
+        return false;
+    }
+    return true;
+}
+
+inline std::uint32_t MarkOutputSetFree(std::uint32_t free_sets, int set,
+                                       int output_set_count) {
+    if (set < 0 || set >= output_set_count || set >= 32) {
+        return free_sets;
+    }
+    return free_sets | (1u << set);
+}
+
+inline bool ValidStatus(const Message& message) {
+    if (message.type != static_cast<std::uint16_t>(MsgType::Status)) {
+        return false;
+    }
+    const auto in_range = [](int value) { return value >= 0 && value <= 6; };
+    return in_range(message.i0) && in_range(message.i1) &&
+           in_range(message.i2) && in_range(message.i3);
+}
 
 // Ready message field map. Keep in one place: the shell and the worker are
 // separate executables and must agree even after the protocol version bump.
@@ -119,6 +387,7 @@ constexpr int kNrRuntimeValid = 24;    // i24
 constexpr int kProxyError = 25;        // i25 (0/1, text carries detail)
 constexpr int kNrError = 26;           // i26 (0/1, text carries detail)
 constexpr int kFallback = 27;          // i27 (1 when requested > effective)
+constexpr int kGpuInput = 28;          // i28 (worker accepts shared GPU input)
 }  // namespace ready
 
 
@@ -161,6 +430,7 @@ inline std::int32_t ReadyField(const Message& message, int index) {
         case 25: return message.i25;
         case 26: return message.i26;
         case 27: return message.i27;
+        case 28: return message.i28;
         default: return 0;
     }
 }
@@ -195,6 +465,7 @@ inline void SetReadyField(Message& message, int index, std::int32_t value) {
         case 25: message.i25 = value; break;
         case 26: message.i26 = value; break;
         case 27: message.i27 = value; break;
+        case 28: message.i28 = value; break;
         default: break;
     }
 }
@@ -204,10 +475,14 @@ inline Message Make(MsgType type, std::uint64_t session, std::uint64_t frame_id 
     message.type = static_cast<std::uint16_t>(type);
     message.session = session;
     message.frame_id = frame_id;
+    SetProtocol(message, static_cast<std::uint16_t>(kProtocolRevision),
+                kAllCapabilities);
     return message;
 }
 
 inline bool Valid(const Message& message) {
+    // Structural validation only: an older peer must be able to receive and
+    // ignore a newer message type instead of treating it as a broken pipe.
     return message.magic == kMagic && message.version == kVersion &&
            message.size == sizeof(Message);
 }

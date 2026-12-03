@@ -177,9 +177,11 @@ inline double SourceIntervalMs(double previous_decoded_ms,
 // late by more than 5 ms restarts one ready-lead ahead instead of trying to
 // replay every missed slot; on-time pairs keep the phase-locked grid.
 inline double FgOutputBase(double previous_due_s, double now_s) {
-    constexpr double kLateResetSeconds = 0.005;
     constexpr double kReadyLeadSeconds = 0.001;
-    if (previous_due_s < 0.0 || previous_due_s < now_s - kLateResetSeconds) {
+    // Never schedule the first generated frame in the past. A previous pair
+    // that is already inside the lead window is shifted to now+lead instead of
+    // being presented late; the cadence continues from that point.
+    if (previous_due_s < 0.0 || previous_due_s < now_s + kReadyLeadSeconds) {
         return now_s + kReadyLeadSeconds;
     }
     return previous_due_s;

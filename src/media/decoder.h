@@ -7,8 +7,11 @@
 #include <deque>
 #include <memory>
 
+#include "../diagnostics/frame_telemetry.h"
 #include "cpu_frame_pool.h"
+#include "frame_content.h"
 #include "gpu_frame_lease.h"
+#include "gpu_frame_sampler.h"
 
 namespace brp::media {
 
@@ -25,14 +28,55 @@ struct DecodedFrame {
     int width = 0;
     int height = 0;
     bool pq = false;             // source transfer is PQ (HDR10)
-    // Monotonic session-local identity. Carried through NR/SR/FG so a late
-    // presentation can be correlated with the exact decoded source frame.
+    // Monotonic identity, unique together with session_id. Carried through
+    // NR/SR/FG so a late presentation can be correlated with the exact decoded
+    // source frame.
+    std::uint64_t session_id = 0;
     std::uint64_t id = 0;
     // steady_clock when the encoded unit entered the decode queue (best
     // available source-arrival proxy), and when the decoder produced the
     // frame. Packet arrival is tracked separately by the encoded queue.
     double source_ms = 0.0;
     double decoded_ms = 0.0;
+    // QPC decode/sample evidence. QPC is system-wide; these are for telemetry
+    // only and never participate in pacing or dedup decisions.
+    // decode_start -> receive_end = decoder output available;
+    // receive_end -> decode_end = colour conversion/sample stage;
+    // qpc_enqueued = insertion into the decoded queue (queue residence starts
+    // here, not at decoder completion).
+    std::uint64_t qpc_decode_start = 0;
+    std::uint64_t qpc_receive_end = 0;
+    std::uint64_t qpc_decode_end = 0;
+    std::uint64_t qpc_sample_start = 0;
+    std::uint64_t qpc_sample_end = 0;
+    std::uint64_t qpc_enqueued = 0;
+    // The PS5 callback does not expose the wire frame index.
+    std::uint32_t transport_seq = brp::diag::kTransportSeqUnavailable;
+    brp::diag::FrameSampleSource sample_source =
+        brp::diag::FrameSampleSource::Unavailable;
+    brp::diag::DuplicateClass duplicate_class =
+        brp::diag::DuplicateClass::Unknown;
+    std::int32_t sample_zero = brp::diag::kTelemetryUnavailable;
+    std::int32_t sample_changed = brp::diag::kTelemetryUnavailable;
+    std::uint8_t telemetry_flags = static_cast<std::uint8_t>(
+        brp::diag::kTelemetryTransportSeqUnavailable |
+        brp::diag::kTelemetrySampleUnavailable |
+        brp::diag::kTelemetryClassifierEvidenceUnavailable);
+    // Transport provenance carried from the encoded access unit. A lost or
+    // reference-recovered frame must reset SR/FG temporal history.
+    int32_t frames_lost = 0;
+    bool recovered = false;
+    bool discontinuity = false;
+    // Explicit source color contract from the decoded AVFrame. -1 means the
+    // stream did not specify the field. pq is only true for a complete
+    // BT.2020/PQ contract; an incomplete HDR signal is not silently treated as
+    // SDR or HDR.
+    int color_primaries = -1;
+    int color_trc = -1;
+    int colorspace = -1;
+    int color_range = -1;
+    int bit_depth = 8;
+    bool hdr_unknown = false;
     std::vector<uint8_t> rgba;  // tightly packed RGBA
     std::uint64_t content_hash = 0;  // legacy; duplicate uses a grey signature
     bool duplicate = false;          // same sampled content as the previous frame
@@ -67,9 +111,31 @@ struct DecodedFrame {
         width = other.width;
         height = other.height;
         pq = other.pq;
+        session_id = other.session_id;
         id = other.id;
         source_ms = other.source_ms;
         decoded_ms = other.decoded_ms;
+        qpc_decode_start = other.qpc_decode_start;
+        qpc_receive_end = other.qpc_receive_end;
+        qpc_decode_end = other.qpc_decode_end;
+        qpc_sample_start = other.qpc_sample_start;
+        qpc_sample_end = other.qpc_sample_end;
+        qpc_enqueued = other.qpc_enqueued;
+        transport_seq = other.transport_seq;
+        sample_source = other.sample_source;
+        duplicate_class = other.duplicate_class;
+        sample_zero = other.sample_zero;
+        sample_changed = other.sample_changed;
+        telemetry_flags = other.telemetry_flags;
+        frames_lost = other.frames_lost;
+        recovered = other.recovered;
+        discontinuity = other.discontinuity;
+        color_primaries = other.color_primaries;
+        color_trc = other.color_trc;
+        colorspace = other.colorspace;
+        color_range = other.color_range;
+        bit_depth = other.bit_depth;
+        hdr_unknown = other.hdr_unknown;
         rgba = std::move(other.rgba);
         content_hash = other.content_hash;
         duplicate = other.duplicate;
@@ -134,6 +200,9 @@ public:
     // Decode on an existing D3D11 device (the presenter's). When set, the
     // video-processor output can be presented directly, without a CPU copy.
     void SetExternalDevice(void* device, void* context) {
+        if (device != external_device_) {
+            ReleaseGpuLumaDevice();
+        }
         external_device_ = device;
         external_context_ = context;
     }
@@ -176,8 +245,22 @@ private:
     // frame because the live loop calls Receive immediately after Feed.
     bool DrainPendingFrame();
     bool Convert(const void* frame, DecodedFrame& out);
+    // Content-sample provenance: CPU RGBA, GPU RGBA and GPU luma signatures are
+    // never compared with each other. A switch resets the classifier.
+    enum SampleSource {
+        kSampleNone = 0,
+        kSampleCpu = 1,
+        kSampleGpuRgba = 2,
+        kSampleGpuLuma = 3,
+    };
     bool ClassifySample(const std::vector<std::uint8_t>& sample,
-                        bool& near_duplicate);
+                        bool& near_duplicate, DecodedFrame* out = nullptr);
+    bool ClassifySampleFrom(const std::vector<std::uint8_t>& sample, int source,
+                            bool& near_duplicate,
+                            DecodedFrame* out = nullptr);
+    bool SampleGpuLuma(void* device, void* texture, int slice, int width,
+                       int height, std::vector<std::uint8_t>& out);
+    void ReleaseGpuLumaDevice();
     void ReleaseVideoProcessor();
     bool ConvertWithVideoProcessor(const void* frame_ptr, DecodedFrame& out);
     void EnsureCpuFrame(DecodedFrame& out, std::size_t bytes);
@@ -206,6 +289,10 @@ private:
     // GPU-only RGBA ring. The ring owns the textures, SRVs, NT handles and the
     // producer fence; each decoded frame holds a lease that keeps it alive.
     std::shared_ptr<GpuFrameRing> gpu_ring_;
+    // Retired rings stay alive for the session so a frame that is still in the
+    // delivery path can never reference a closed shared handle. Bounded to a
+    // few rings; a ring is only a pair of 1080p/4K RGBA textures.
+    std::vector<std::shared_ptr<GpuFrameRing>> retired_gpu_rings_;
     bool gpu_ring_failed_ = false;
     bool gpu_lease_pressure_logged_ = false;
     // Session-scoped CPU frame storage. DecodedFrame holds a shared reference
@@ -215,19 +302,21 @@ private:
     void* external_device_ = nullptr;   // borrowed ID3D11Device*
     void* external_context_ = nullptr;  // borrowed ID3D11DeviceContext*
     std::atomic<bool> cpu_pixels_{true};
-    // 64x64 grey signature of the previous CPU frame. Comparing the samples
-    // lets a 30 fps game inside a 60 fps Remote Play container be recognised
-    // even when re-encoding changes the pixels by a few levels, which an exact
-    // hash cannot do.
-    std::vector<std::uint8_t> last_sample_;
+    // Shared CPU/GPU classifier. The 64x64 grey signature is the only content
+    // identity available in this transport; the classifier also checks the
+    // source cadence so a static 60 fps scene is not mistaken for 30 fps
+    // repeats.
+    FrameContentClassifier content_classifier_;
+    int sample_source_ = kSampleNone;
     std::vector<std::uint8_t> sample_scratch_;
-    bool have_sample_ = false;
-    // Difference between the last two distinct frames. A repeated frame is
-    // only marked when it is much closer to its predecessor than normal
-    // motion; a run of similar frames (slow 60 fps) stays unique and cannot
-    // freeze the picture.
-    long long last_distinct_zero_ = 0;
-    bool last_was_duplicate_ = false;
+    // GPU-side 64x64 grey sampler. It reads only 4 KB back to the CPU and is
+    // created lazily; failure keeps duplicate=false (safe, no false drops).
+    GpuFrameSampler gpu_sampler_;
+    // Lazily queried ID3D11Device3 for the NV12 Y-plane SRV. It is released
+    // when the video processor is released, so a new session re-queries it.
+    void* gpu_luma_device3_ = nullptr;
+    bool luma_sample_logged_ = false;
+    bool luma_fallback_logged_ = false;
     int vp_in_w_ = 0;
     int vp_in_h_ = 0;
     int vp_out_w_ = 0;

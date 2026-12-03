@@ -60,7 +60,13 @@ if (Test-Path -LiteralPath $sourceSidecar -PathType Leaf) {
         $sourceSidecarHash = $Matches[1].ToLowerInvariant()
     }
 }
-if ($sourceHash -and $sourceSidecarHash -and $sourceHash -ne $sourceSidecarHash) {
+if (-not $sourceHash) {
+    throw "Source archive is missing: $SourceArchive"
+}
+if (-not $sourceSidecarHash) {
+    throw "Source archive SHA-256 sidecar is missing or malformed: $sourceSidecar"
+}
+if ($sourceHash -ne $sourceSidecarHash) {
     throw "Source archive hash does not match its sidecar."
 }
 $sourceSize = $null
@@ -76,6 +82,13 @@ $setup = Join-Path $dist "Veyla-$Version-setup.exe"
 $signature = "$setup.sig"
 $setupHash = Get-Hash $setup
 $signatureHash = Get-Hash $signature
+$componentsPath = Join-Path $dist "Veyla-Components-$Version.json"
+$componentsSignature = "$componentsPath.sig"
+$componentsHash = Get-Hash $componentsPath
+$componentsSignatureHash = Get-Hash $componentsSignature
+$componentsSize = if (Test-Path -LiteralPath $componentsPath) {
+    (Get-Item -LiteralPath $componentsPath).Length
+} else { $null }
 $signatureVersion = $null
 $signatureSetupHash = $null
 if (Test-Path -LiteralPath $signature -PathType Leaf) {
@@ -84,6 +97,14 @@ if (Test-Path -LiteralPath $signature -PathType Leaf) {
         if ($line -match '^version=(.+)$') { $signatureVersion = $Matches[1] }
         if ($line -match '^sha256=(.+)$') { $signatureSetupHash = $Matches[1] }
     }
+}
+if (-not $setupHash) { throw "Setup executable is missing: $setup" }
+if ($signatureVersion -ne $Version) {
+    throw "Detached signature version '$signatureVersion' does not match '$Version'."
+}
+if (-not $signatureSetupHash -or
+    $signatureSetupHash.ToLowerInvariant() -ne $setupHash.ToLowerInvariant()) {
+    throw "Detached signature does not cover the current setup hash."
 }
 
 $gitHead = (& git -C $root rev-parse HEAD 2>$null).Trim()
@@ -170,6 +191,19 @@ $report = [ordered]@{
         signature_version = $signatureVersion
         signature_setup_sha256 = $signatureSetupHash
     }
+    components = [ordered]@{
+        file = "Veyla-Components-$Version.json"
+        size = $componentsSize
+        sha256 = $componentsHash
+        signature_file = "Veyla-Components-$Version.json.sig"
+        signature_sha256 = $componentsSignatureHash
+    }
+    distribution = [ordered]@{
+        offline_full = Get-Hash (Join-Path $dist "Veyla-$Version-Offline-Full.zip")
+        online_installer = Get-Hash (Join-Path $dist "Veyla-$Version-Online-Installer.zip")
+        release_manifest = Get-Hash (Join-Path $dist "Veyla-Release-Manifest.json")
+        release_manifest_signature = Get-Hash (Join-Path $dist "Veyla-Release-Manifest.json.sig")
+    }
     authenticode = $auth
     tools = [ordered]@{
         cmake = $cmakeVersion
@@ -186,7 +220,9 @@ $report = [ordered]@{
         "powershell -File tools\package_release.ps1 -NoZip",
         "powershell -File tools\build_installer.ps1 -Version $Version -SigningKey <release-key.b64>",
         "powershell -File tools\make_source_package.ps1 -Version $Version",
-        "powershell -File tools\make_provenance.ps1 -Version $Version"
+        "powershell -File tools\make_distribution_packages.ps1 -Version $Version -SigningKey <release-key.b64>",
+        "powershell -File tools\make_provenance.ps1 -Version $Version",
+        "powershell -File tools\make_checksums.ps1 -Version $Version"
     )
 }
 
@@ -225,6 +261,11 @@ setup: $setupHash
 setup signature: $signatureHash
 signature version: $signatureVersion
 signature setup hash: $signatureSetupHash
+component manifest: $componentsHash
+component manifest signature: $componentsSignatureHash
+offline full ZIP: $($report.distribution.offline_full)
+online installer ZIP: $($report.distribution.online_installer)
+release manifest: $($report.distribution.release_manifest)
 
 Authenticode
 ------------

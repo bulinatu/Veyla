@@ -1,0 +1,4 @@
+﻿Microsoft Agility SDK runtime
+
+D3D12\D3D12Core.dll is the Microsoft Direct3D 12 Agility SDK runtime,
+redistributed under Microsoft's terms for the Agility SDK.

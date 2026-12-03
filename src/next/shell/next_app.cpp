@@ -1,4 +1,5 @@
 #include "shell/next_app.h"
+#include "core/ai_selection.h"
 
 #include "ai/dlss_fg.h"
 #include "overlay/overlay_view.h"
@@ -52,6 +53,10 @@
 
 namespace brp::next {
 namespace {
+
+std::wstring RenderTargetLabel(int target) {
+    return target > 0 ? std::to_wstring(target) + L"p" : std::wstring(L"window");
+}
 
 constexpr float kTitleHeight = 40.0f;
 constexpr float kSidebar = 224.0f;
@@ -554,11 +559,24 @@ bool NextApp::CreateDecodeDevice() {
     return true;
 }
 
+bool NextApp::AiWorkerGpuInputWanted() const {
+    // Shared-texture input is now the default for the supported 1080p/1440p
+    // DLSS SR + DLSS-G path. A 30 s real PS5 run submitted 1257 frames with
+    // 1235 GPU inputs, no worker restart and no transport fallback. Set
+    // BRP_AI_GPU_INPUT=0 to force the CPU shared-memory transport.
+    const char* env = std::getenv("BRP_AI_GPU_INPUT");
+    const bool env_disabled = env && std::atoi(env) == 0;
+    return GpuInputBackendEligible(settings_.ai, system_.gpu.nvidia,
+                                   system_.dlss_sr, system_.dlss_fg,
+                                   settings_.video.render_target, env_disabled);
+}
+
 bool NextApp::NeedsCpuPixels() const {
-    // Every AI stage consumes tightly packed RGBA in system memory: DLSS SR,
-    // NR and DLSS-G in the worker.
-    return settings_.ai.super_resolution || settings_.ai.neural_render ||
-           settings_.ai.frame_generation;
+    // NR and FSR still consume tightly packed RGBA in system memory. The
+    // DLSS SR + DLSS-G worker path can take the decoder's shared texture
+    // directly, so it does not need a CPU readback.
+    return AiNeedsCpuPixels(settings_.ai,
+                            AiWorkerEnabled() && AiWorkerGpuInputWanted());
 }
 
 void NextApp::ApplyReflex() {
@@ -566,16 +584,23 @@ void NextApp::ApplyReflex() {
     if (mode <= 0) {
         if (reflex_ && reflex_applied_ > 0 && reflex_device_) {
             std::string detail;
-            reflex_->SetMode(static_cast<ID3D11Device*>(reflex_device_), 0, detail);
+            reflex_->SetMode(static_cast<IUnknown*>(reflex_device_), 0, detail);
         }
         reflex_applied_ = -1;
         reflex_device_ = nullptr;
         return;
     }
-    if (reflex_failed_ || !stream_presenter_) {
+    if (reflex_failed_) {
         return;
     }
-    ID3D11Device* device = stream_presenter_->device();
+    // The active watch surface owns presentation. The D3D11 presenter is only
+    // the fallback when the DX12 surface could not be created.
+    IUnknown* device = nullptr;
+    if (stream_dx12_ && stream_dx12_->ready()) {
+        device = stream_dx12_->device();
+    } else if (stream_presenter_) {
+        device = stream_presenter_->device();
+    }
     if (!device) {
         return;
     }
@@ -1160,24 +1185,15 @@ void NextApp::ApplyTargetTo(brp::Presenter* presenter) const {
     if (!presenter) {
         return;
     }
-    const int target = settings_.video.render_target;
-    int width = 0;
-    int height = 0;
-    if (target == 1080) {
-        width = 1920;
-        height = 1080;
-    } else if (target == 1440) {
-        width = 2560;
-        height = 1440;
-    } else if (target == 2160) {
-        width = 3840;
-        height = 2160;
-    }
-    presenter->SetUpscaleTarget(width, height);
+    presenter->SetUpscaleTarget(RenderTargetWidth(settings_.video.render_target),
+                                RenderTargetHeight(settings_.video.render_target));
 }
 
 bool NextApp::PresentVsync() const {
-    if ((dlss_fg_dx12_ || fsr_fg_dx12_) && settings_.ai.frame_generation) {
+    const bool worker_fg =
+        ai_worker_active_ && ai_worker_ && ai_worker_->status().dlssg_active;
+    if ((dlss_fg_dx12_ || fsr_fg_dx12_ || worker_fg) &&
+        settings_.ai.frame_generation) {
         // The generated frame must land on its own deadline. On a 165/240 Hz
         // vblank grid a 120 fps pair is quantised into uneven 1/2-refresh
         // gaps; presenting the paced pair without vsync is visibly smoother.
@@ -1198,6 +1214,9 @@ void NextApp::ApplyEnhance() {
     }
     if (stream_presenter_) {
         stream_presenter_->SetEnhance(enhance);
+    }
+    if (stream_dx12_) {
+        stream_dx12_->SetSharpening(settings_.video.sharpening);
     }
 }
 
@@ -1229,6 +1248,15 @@ bool NextApp::EnsureStreamSurface() {
             if (dx12->Init(stream_window_->hwnd(), stream_window_->width(),
                            stream_window_->height(), decode_device_, detail)) {
                 stream_dx12_ = std::move(dx12);
+                const int target = settings_.video.render_target;
+                if (!stream_dx12_->SetRenderTarget(RenderTargetWidth(target),
+                                                   RenderTargetHeight(target))) {
+                    LogPrintf(LogLevel::Warning,
+                              "[next] DX12 render target %dp rejected at creation",
+                              target);
+                }
+                stream_dx12_->SetSharpening(settings_.video.sharpening);
+                ApplyReflex();
                 redraw_needed_ = true;
             } else {
                 LogPrintf(LogLevel::Warning, "[next] DX12 surface unavailable: %s",
@@ -1360,6 +1388,16 @@ void NextApp::Frame() {
             Toast(L"Stream ended", true);
         }
         const StreamSnapshot snapshot = streaming_->Snapshot();
+        // A terminal failure is reported by StreamingService after it has
+        // stopped the old transport/decoder. Clean the shell-owned audio, AI,
+        // and stream state once, while leaving connect_requested_ true so the
+        // existing auto-reconnect loop can make a clean attempt.
+        if (!user_disconnect_ && snapshot.state == "failed" &&
+            snapshot.message_seq != 0 &&
+            snapshot.message_seq != handled_failure_seq_) {
+            handled_failure_seq_ = snapshot.message_seq;
+            CleanupFailedStream();
+        }
         // A failed asynchronous session start (for example, the console still
         // releasing its previous Remote Play session) must not leave the AI
         // worker alive with old session ownership. It is restarted by the next
@@ -1533,9 +1571,23 @@ void NextApp::Render() {
     const ThemeTokens& theme = ThemeFor(settings_.general.theme);
     if (watching_) {
         if (stream_dx12_) {
+            const bool reflex_active =
+                reflex_ && reflex_->markers_enabled();
+            IUnknown* reflex_device =
+                reflex_active ? stream_dx12_->device() : nullptr;
+            if (reflex_active) {
+                // Markers only: the driver sleep stage is intentionally not
+                // used because it fights the waitable swapchain clock.
+                reflex_->BeginFrame(reflex_device);
+                reflex_->EndSimulation(reflex_device);
+                reflex_->RenderSubmitStart(reflex_device);
+            }
             PresentVideo();
             if (!present_frame_) {
                 TickDlssFgDx12();
+            }
+            if (reflex_active) {
+                reflex_->RenderSubmitEnd(reflex_device);
             }
             if (!present_frame_) {
                 return;
@@ -1556,8 +1608,14 @@ void NextApp::Render() {
                 ++capture_seq_index_;
                 --capture_seq_remaining_;
             }
+            if (reflex_active) {
+                reflex_->PresentStart(reflex_device);
+            }
             if (!stream_dx12_->Present(PresentVsync())) {
                 ++present_lost_;
+            }
+            if (reflex_active) {
+                reflex_->PresentEnd(reflex_device);
             }
             const double present_end = SecondsNow();
             if (last_present_end_ >= 0.0) {
@@ -1895,14 +1953,12 @@ int NextApp::FgMultiplierCapFor(const AppSettings& s, double content_fps,
     const int source = NominalContentFps(measured);
     const int hz = RefreshHz();
     const int cap = std::clamp(hz / source, 2, max_mult);
-    // Prefer a multiplier that lands on whole vblanks. 30 fps on 144 Hz has no
-    // clean 4x (120 fps does not divide 144), so 2x is the honest fallback.
-    for (int multiplier = cap; multiplier >= 2; --multiplier) {
-        if (hz % (source * multiplier) == 0) {
-            return multiplier;
-        }
-    }
-    return 2;
+    // Generated frames are presented on absolute deadlines, not forced onto a
+    // whole-vblank divisor. Prefer the highest multiplier whose output still
+    // fits the panel; this is what makes 4x at 144 Hz and 6x at 240 Hz
+    // available instead of silently collapsing to 2x. The caller still clamps
+    // to the user's explicit choice, and the runtime negotiates the real max.
+    return std::clamp(cap, 2, max_mult);
 }
 
 int NextApp::FgMultiplierCap() const {
@@ -1915,6 +1971,8 @@ int NextApp::EffectiveFgMultiplierFor(const AppSettings& s,
     int requested = s.ai.fg_multiplier;
     if (requested <= 0) {
         requested = live ? auto_fg_multiplier_ : 2;
+    } else if (live && s.ai.adaptive && adaptive_fg_multiplier_ > 0) {
+        requested = std::min(requested, adaptive_fg_multiplier_);
     }
     return std::clamp(std::min(std::clamp(requested, 2, 6), cap), 2, cap);
 }
@@ -1981,6 +2039,86 @@ void NextApp::UpdateAutoFgMultiplier() {
         if (ai_worker_active_ && ai_worker_ && settings_.ai.fg_multiplier == 0 &&
             ai_worker_->status().effective_multiplier != want) {
             RestartAiWorker();
+        }
+    }
+}
+
+void NextApp::UpdateAdaptiveFgMultiplier() {
+    if (!settings_.ai.adaptive || settings_.ai.fg_multiplier <= 0) {
+        adaptive_fg_multiplier_ = 0;
+        adaptive_fg_requested_ = 0;
+        adaptive_fg_bad_windows_ = 0;
+        adaptive_fg_good_windows_ = 0;
+        adaptive_fg_misses_seen_ = fg_deadline_misses_;
+        adaptive_fg_last_check_ = 0.0;
+        return;
+    }
+    const int requested = std::clamp(settings_.ai.fg_multiplier, 2, 6);
+    if (adaptive_fg_requested_ != requested) {
+        adaptive_fg_requested_ = requested;
+        adaptive_fg_multiplier_ = requested;
+        adaptive_fg_bad_windows_ = 0;
+        adaptive_fg_good_windows_ = 0;
+        adaptive_fg_last_change_ = SecondsNow();
+    }
+    if (adaptive_fg_multiplier_ == 0) {
+        adaptive_fg_multiplier_ = requested;
+    }
+    if (!ai_worker_active_ || !ai_worker_ || !settings_.ai.frame_generation ||
+        settings_.ai.fg_backend != AiBackend::DlssFg) {
+        adaptive_fg_last_check_ = 0.0;
+        return;
+    }
+    const double now = SecondsNow();
+    if (adaptive_fg_last_check_ <= 0.0) {
+        adaptive_fg_last_check_ = now;
+        adaptive_fg_misses_seen_ = fg_deadline_misses_;
+        return;
+    }
+    if (now - adaptive_fg_last_check_ < 2.0) {
+        return;
+    }
+    if (fg_deadline_misses_ < adaptive_fg_misses_seen_) {
+        adaptive_fg_misses_seen_ = fg_deadline_misses_;
+    }
+    const unsigned long long misses = fg_deadline_misses_ - adaptive_fg_misses_seen_;
+    adaptive_fg_misses_seen_ = fg_deadline_misses_;
+    adaptive_fg_last_check_ = now;
+    // Two deadline misses in a two-second window is already 0.4% of a 240 Hz
+    // output; require two consecutive bad windows before changing the runtime.
+    if (misses >= 2) {
+        ++adaptive_fg_bad_windows_;
+        adaptive_fg_good_windows_ = 0;
+    } else {
+        adaptive_fg_bad_windows_ = 0;
+        ++adaptive_fg_good_windows_;
+    }
+    if (adaptive_fg_bad_windows_ >= 2 && adaptive_fg_multiplier_ > 2 &&
+        now - adaptive_fg_last_change_ > 6.0) {
+        --adaptive_fg_multiplier_;
+        adaptive_fg_bad_windows_ = 0;
+        adaptive_fg_good_windows_ = 0;
+        adaptive_fg_last_change_ = now;
+        LogPrintf(LogLevel::Warning,
+                  "[next] adaptive DLSS-G down to %dx after deadline misses",
+                  adaptive_fg_multiplier_);
+        if (ai_worker_active_ && ai_worker_) {
+            ai_worker_->SetFgMultiplier(adaptive_fg_multiplier_);
+        }
+        return;
+    }
+    if (adaptive_fg_good_windows_ >= 10 &&
+        adaptive_fg_multiplier_ < requested &&
+        now - adaptive_fg_last_change_ > 20.0) {
+        ++adaptive_fg_multiplier_;
+        adaptive_fg_bad_windows_ = 0;
+        adaptive_fg_good_windows_ = 0;
+        adaptive_fg_last_change_ = now;
+        LogPrintf(LogLevel::Info,
+                  "[next] adaptive DLSS-G back up to %dx after stable pacing",
+                  adaptive_fg_multiplier_);
+        if (ai_worker_active_ && ai_worker_) {
+            ai_worker_->SetFgMultiplier(adaptive_fg_multiplier_);
         }
     }
 }
@@ -2057,8 +2195,8 @@ void NextApp::RenderHome(Widgets& widgets) {
     pipeline += fg_on ? (L"DLSS-G " + std::to_wstring(EffectiveFgMultiplier()) + L"x")
                       : L"No frame generation";
     tile(1, L"PIPELINE", pipeline.c_str(),
-         std::to_wstring(OutputFpsNow()) + L" fps output  |  " +
-             Widen(std::string(ToString(settings_.video.output))),
+         std::to_wstring(OutputFpsNow()) + L" fps output  |  target " +
+             RenderTargetLabel(settings_.video.render_target),
          fg_on ? theme.accent : theme.text_faint);
     wchar_t perf[160] = {};
     std::swprintf(perf, 160, L"%.1f / %.1f ms cadence  |  %.1f ms decode",
@@ -2159,7 +2297,7 @@ void NextApp::RenderHome(Widgets& widgets) {
     }
     sys_col(2, L"DISPLAY", display_title,
             {std::to_wstring(system_.displays.size()) + L" monitor(s)",
-             L"Output: " + Widen(std::string(ToString(settings_.video.output))),
+             L"Render target: " + RenderTargetLabel(settings_.video.render_target),
              window_ && window_->fullscreen() ? L"Fullscreen" : L"Windowed"});
 
     const float ai_y = 548.0f;
@@ -2712,7 +2850,6 @@ void NextApp::RenderProfiles(Widgets& widgets) {
     std::vector<Preset> presets;
     {
         AppSettings p = base;
-        p.video.output = Resolution::Native;
         p.video.render_target = 0;
         p.ai.super_resolution = false;
         p.ai.frame_generation = false;
@@ -2720,7 +2857,6 @@ void NextApp::RenderProfiles(Widgets& widgets) {
     }
     {
         AppSettings p = base;
-        p.video.output = Resolution::R1440;
         p.video.render_target = 1440;
         p.video.vsync = true;
         p.ai.super_resolution = true;
@@ -2731,7 +2867,6 @@ void NextApp::RenderProfiles(Widgets& widgets) {
     }
     {
         AppSettings p = base;
-        p.video.output = Resolution::R1440;
         p.video.render_target = 1440;
         p.ai.super_resolution = false;
         p.ai.sr_model = "dlss";  // the pair: DLSS-G only ever runs with DLSS SR
@@ -2742,7 +2877,6 @@ void NextApp::RenderProfiles(Widgets& widgets) {
     }
     {
         AppSettings p = base;
-        p.video.output = Resolution::Native;
         p.video.render_target = 0;
         p.ai.super_resolution = false;
         p.ai.sr_model = "dlss";  // the pair: DLSS-G only ever runs with DLSS SR
@@ -3280,6 +3414,10 @@ bool NextApp::Apply() {
         // generator while the DX12 surface still owns its shared-resource
         // cache, so ResetSharedCache can retire the last submission.
         StopDlssFgDx12();
+        // The old device is about to disappear; do not keep a dangling NVAPI
+        // device pointer for a later mode change.
+        reflex_applied_ = -1;
+        reflex_device_ = nullptr;
         stream_dx12_.reset();
         stream_presenter_.reset();
         dlss_ready_ = false;
@@ -3331,26 +3469,21 @@ bool NextApp::Apply() {
         fsr_fg_reset_ = true;
     }
     const bool worker_ai_changed =
-        previous_ai.super_resolution != settings_.ai.super_resolution ||
-        previous_ai.sr_output != settings_.ai.sr_output ||
-        previous_ai.sr_quality != settings_.ai.sr_quality ||
-        previous_ai.sr_preset != settings_.ai.sr_preset ||
-        previous_ai.sr_model != settings_.ai.sr_model ||
-        previous_ai.frame_generation != settings_.ai.frame_generation ||
-        previous_ai.fg_backend != settings_.ai.fg_backend ||
-        previous_ai.fg_multiplier != settings_.ai.fg_multiplier ||
-        previous_ai.fsr_quality != settings_.ai.fsr_quality ||
-        previous_ai.fsr_sharpness != settings_.ai.fsr_sharpness ||
-        previous_ai.neural_render != settings_.ai.neural_render ||
-        previous_ai.neural_style != settings_.ai.neural_style ||
-        previous_ai.neural_intensity != settings_.ai.neural_intensity ||
-        previous_ai.neural_tone != settings_.ai.neural_tone ||
-        previous_ai.neural_structure != settings_.ai.neural_structure ||
-        previous_ai.neural_skin != settings_.ai.neural_skin ||
-        previous_ai.neural_passes != settings_.ai.neural_passes ||
-        previous_ai.neural_scale != settings_.ai.neural_scale ||
-        previous_ai.neural_ui != settings_.ai.neural_ui ||
-        previous_ai.neural_mask != settings_.ai.neural_mask;
+        AiWorkerRestartRequired(previous_ai, settings_.ai);
+    // The multiplier is a live worker property. Apply it through the existing
+    // per-frame IPC field instead of tearing down NGX and paying the worker
+    // startup cost again. Other worker-owned settings still restart below.
+    if (ai_worker_active_ && ai_worker_ && !worker_ai_changed &&
+        previous_ai.fg_multiplier != settings_.ai.fg_multiplier &&
+        settings_.ai.fg_multiplier > 0 && settings_.ai.frame_generation &&
+        settings_.ai.fg_backend == AiBackend::DlssFg) {
+        const int live_multiplier = std::clamp(
+            EffectiveFgMultiplierFor(settings_, stream_unique_fps_, false), 2, 6);
+        ai_worker_->SetFgMultiplier(live_multiplier);
+        LogPrintf(LogLevel::Info,
+                  "[next] live DLSS-G multiplier %dx applied without worker restart",
+                  live_multiplier);
+    }
     if (previous_ai.neural_render != settings_.ai.neural_render ||
         previous_ai.neural_style != settings_.ai.neural_style ||
         previous_ai.neural_intensity != settings_.ai.neural_intensity ||
@@ -3472,18 +3605,13 @@ void NextApp::BuildOverlayView() {
     const int output_fps = OutputFpsNow();
     int out_w = snapshot.source_width;
     int out_h = snapshot.source_height;
-    if (dlss_ready_ && dlss_sr_) {
+    if (settings_.video.render_target != 0) {
+        // The fixed target is the actual swapchain size on both surfaces.
+        out_w = RenderTargetWidth(settings_.video.render_target);
+        out_h = RenderTargetHeight(settings_.video.render_target);
+    } else if (dlss_ready_ && dlss_sr_) {
         out_w = dlss_sr_->out_width();
         out_h = dlss_sr_->out_height();
-    } else if (settings_.video.render_target == 1080) {
-        out_w = 1920;
-        out_h = 1080;
-    } else if (settings_.video.render_target == 1440) {
-        out_w = 2560;
-        out_h = 1440;
-    } else if (settings_.video.render_target == 2160) {
-        out_w = 3840;
-        out_h = 2160;
     }
 
     const std::wstring profile_name =
@@ -4301,8 +4429,8 @@ std::wstring NextApp::Summary(const Profile& profile) const {
     const auto& s = profile.settings;
     std::wstring summary =
         Widen(std::string(ToString(s.streaming.input))) + L" " +
-        std::to_wstring(s.streaming.fps) + L" fps  ->  " +
-        Widen(std::string(ToString(s.video.output))) + L" " +
+        std::to_wstring(s.streaming.fps) + L" fps  ->  target " +
+        RenderTargetLabel(s.video.render_target) + L" " +
         std::to_wstring(OutputFps(s, EffectiveFgMultiplierFor(s))) + L" fps";
     if (s.ai.frame_generation) {
         summary += L"  |  " + BackendLabel(s.ai.fg_backend);
@@ -4570,7 +4698,8 @@ void NextApp::PresentVideo() {
                 // GPU-only frame: the picture is already an RGBA texture on the
                 // presenter's device.
                 video->SetSourceView(static_cast<ID3D11ShaderResourceView*>(video_frame_.gpu_view),
-                                          video_frame_.width, video_frame_.height, false);
+                                          video_frame_.width, video_frame_.height,
+                                          video_frame_.pq);
                 video->SetSourceFinal(false);
                 video->Render(now_);
             } else {
@@ -5000,8 +5129,8 @@ bool NextApp::PresentVideoDx12() {
     // Shared output clock for both generators. The frames only have to expose
     // `shared` and `set`; DLSS-G and FSR-G never share a context, only the
     // pacer that presents their shared handles.
-    auto queue_fg_frames = [&](const auto& frames, int slots,
-                               bool interpolate) -> bool {
+    auto queue_fg_frames = [&](const auto& frames, int slots, bool interpolate,
+                               bool worker_pair = false) -> bool {
         if (frames.empty()) {
             return false;
         }
@@ -5040,7 +5169,9 @@ bool NextApp::PresentVideoDx12() {
         output_due_ = brp::session::FgOutputBase(output_due_, enqueue_now);
         const double base = output_due_;
         const std::uint64_t pair = ++fg_pair_seq_;
-        stage_.ready_ms = enqueue_now;
+        if (stage_.ready_ms <= 0.0) {
+            stage_.ready_ms = enqueue_now;
+        }
         stage_.slots = slots;
         auto make_pending = [&](HANDLE handle, bool generated_frame, double due,
                                 int set) {
@@ -5060,6 +5191,7 @@ bool NextApp::PresentVideoDx12() {
             pending.fg_ms = stage_.fg_ms;
             pending.interval_ms = interval * 1000.0;
             pending.slots = slots;
+            pending.worker_pair = worker_pair;
             return pending;
         };
         double at = base;
@@ -5092,13 +5224,21 @@ bool NextApp::PresentVideoDx12() {
         stage_.nr_ms = output.nr_ms;
         stage_.sr_ms = output.sr_ms;
         stage_.fg_ms = output.fg_ms;
+        if (ai_worker_output_ready_s_ > 0.0) {
+            stage_.ready_ms = ai_worker_output_ready_s_;
+        }
         if (output.kind == static_cast<std::int32_t>(brp::media::aiipc::PairKind::SuperResolution)) {
             if (stream_dx12_->DrawShared(output.handles[0], ai_worker_output_w_,
                                          ai_worker_output_h_, video_frame_.pq)) {
-                if (ai_worker_) {
+                if (ai_worker_ &&
+                    worker_outputs_.Release(output.set, output.kind)) {
                     ai_worker_->Consume(output.set, output.kind);
                 }
                 drawn = true;
+            } else if (ai_worker_ &&
+                       worker_outputs_.Release(output.set, output.kind)) {
+                // The SR output set must not stay leased after a failed draw.
+                ai_worker_->Consume(output.set, output.kind);
             }
         } else {
             struct WorkerFrame {
@@ -5112,7 +5252,7 @@ bool NextApp::PresentVideoDx12() {
             for (int i = 1; i < output.handle_count; ++i) {
                 frames.push_back({output.handles[i], true, output.set});
             }
-            if (queue_fg_frames(frames, output.generated + 1, true)) {
+            if (queue_fg_frames(frames, output.generated + 1, true, true)) {
                 drawn = true;
                 // Start the next worker input in this same tick instead of
                 // waiting for the next loop iteration.
@@ -5120,6 +5260,10 @@ bool NextApp::PresentVideoDx12() {
                     !ai_worker_have_output_) {
                     PrefetchAiWorker();
                 }
+            } else if (ai_worker_ &&
+                       worker_outputs_.Release(output.set, output.kind)) {
+                // Queueing failed before the pair owned a presentation slot.
+                ai_worker_->Consume(output.set, output.kind);
             }
         }
     } else if (want_fsr_fg && !video_frame_.duplicate) {
@@ -5355,8 +5499,38 @@ bool NextApp::TickDlssFgDx12() {
     if (fg_pending_.front().due > now_ + 0.0005) {
         return false;
     }
+    // A late worker pair can schedule several generated frames in the past.
+    // Presenting them back-to-back reads as a stutter; real frames still keep
+    // their slot. Drop only stale generated images, never the real frame.
+    while (!fg_pending_.empty()) {
+        const FgPending& front = fg_pending_.front();
+        if (front.due > now_ + 0.0005 || !front.generated) {
+            break;
+        }
+        const double late_ms = (now_ - front.due) * 1000.0;
+        const double step_ms =
+            front.interval_ms / std::max(1, front.slots);
+        if (late_ms <= std::max(5.0, 1.5 * step_ms)) {
+            break;
+        }
+        fg_pending_.pop_front();
+        ++fg_generated_drops_;
+        ++fg_generated_late_skips_;
+    }
+    if (fg_pending_.empty()) {
+        return false;
+    }
     const FgPending frame = fg_pending_.front();
     fg_pending_.pop_front();
+    auto release_dropped_worker_set = [&]() {
+        if (frame.worker_pair && !frame.generated && ai_worker_) {
+            const std::int32_t kind = static_cast<std::int32_t>(
+                brp::media::aiipc::PairKind::FrameGeneration);
+            if (worker_outputs_.Release(frame.set, kind)) {
+                ai_worker_->Consume(frame.set, kind);
+            }
+        }
+    };
     const double present_s = SecondsNow();
     const double late_ms = (present_s - frame.due) * 1000.0;
     const double ready_late_ms = (frame.ready_ms - frame.due) * 1000.0;
@@ -5423,6 +5597,7 @@ bool NextApp::TickDlssFgDx12() {
         if (!frame.generated) {
             ++fg_pairs_aborted_;
             ++fg_real_drops_;
+            release_dropped_worker_set();
         } else {
             ++fg_generated_drops_;
         }
@@ -5435,6 +5610,7 @@ bool NextApp::TickDlssFgDx12() {
         if (!frame.generated) {
             ++fg_pairs_aborted_;
             ++fg_real_drops_;
+            release_dropped_worker_set();
         } else {
             ++fg_generated_drops_;
         }
@@ -5445,6 +5621,7 @@ bool NextApp::TickDlssFgDx12() {
         if (!frame.generated) {
             ++fg_pairs_aborted_;
             ++fg_real_drops_;
+            release_dropped_worker_set();
         } else {
             ++fg_generated_drops_;
         }
@@ -5456,9 +5633,11 @@ bool NextApp::TickDlssFgDx12() {
         if (ai_worker_active_ && ai_worker_) {
             // The real frame is the last frame of a worker pair. Only now may
             // the worker reuse that output set.
-            ai_worker_->Consume(frame.set,
-                                static_cast<std::int32_t>(
-                                    brp::media::aiipc::PairKind::FrameGeneration));
+            const std::int32_t kind = static_cast<std::int32_t>(
+                brp::media::aiipc::PairKind::FrameGeneration);
+            if (worker_outputs_.Release(frame.set, kind)) {
+                ai_worker_->Consume(frame.set, kind);
+            }
         }
         if (brp::diag::FrameDiagEnabled()) {
             fg_gate_wait_.Add(std::max(0.0, (now_ - frame.queued_at) * 1000.0));
@@ -6084,6 +6263,8 @@ bool NextApp::StartAiWorker(int input_width, int input_height) {
     if (ai_worker_active_) {
         return true;
     }
+    ai_worker_delivery_.Reset();
+    ai_worker_last_output_frame_id_ = 0;
     const bool use_fsr = settings_.ai.SrWantsFsr(system_.gpu.nvidia);
     const bool fsr_fg = settings_.ai.frame_generation &&
                         settings_.ai.fg_backend == AiBackend::FsrFg;
@@ -6202,13 +6383,11 @@ bool NextApp::StartAiWorker(int input_width, int input_height) {
     config.preset = preset;
     config.quality = quality;
     {
-        int requested_mult = settings_.ai.fg_multiplier;
-        if (requested_mult <= 0) {
-            requested_mult = auto_fg_multiplier_;
-        }
         const int candidate_cap =
             FgMultiplierCapFor(settings_, stream_unique_fps_, false);
-        config.fg_multiplier = std::clamp(requested_mult, 2, candidate_cap);
+        config.fg_multiplier = std::clamp(
+            EffectiveFgMultiplierFor(settings_, stream_unique_fps_, true), 2,
+            candidate_cap);
     }
     config.frame_generation = !use_fsr && settings_.ai.frame_generation &&
                               settings_.ai.fg_backend == AiBackend::DlssFg &&
@@ -6221,6 +6400,15 @@ bool NextApp::StartAiWorker(int input_width, int input_height) {
     config.sm86_proxy = config.frame_generation && config.fg_multiplier > 2 &&
                         !rtx50 && sm86_enabled && system_.proxy_supported &&
                         !system_.proxy_dir.empty();
+    config.gpu_input =
+        AiWorkerGpuInputWanted() &&
+        GpuInputGeometryEligible(config.sr_in_w, config.sr_in_h,
+                                 config.input_w, config.input_h, out_w, out_h);
+    if (streaming_) {
+        // Keep the decoder and the worker in the same transport mode. The
+        // fallback paths below restore true if the worker cannot start.
+        streaming_->SetCpuPixels(!config.gpu_input);
+    }
     config.fg_proxy_dir = system_.proxy_dir;
     config.use_fsr = use_fsr;
     config.fsr_quality = std::clamp(settings_.ai.fsr_quality, 0, 4);
@@ -6229,8 +6417,10 @@ bool NextApp::StartAiWorker(int input_width, int input_height) {
                              : (settings_.ai.sr_model == "fsr3" ? 2 : 0);
     config.fsr_sharpness =
         static_cast<float>(std::clamp(settings_.ai.fsr_sharpness, 0, 100)) / 100.0f;
-    config.neural_render = settings_.ai.neural_render && system_.nr_worker &&
-                           system_.nr_runtime_valid && !system_.nr_dir.empty();
+    config.neural_render =
+        settings_.ai.neural_render &&
+        NrRuntimeUsable(system_.nr_worker, system_.nr_runtime_valid) &&
+        !system_.nr_dir.empty();
     config.nr_style = std::clamp(settings_.ai.neural_style, 0, 2);
     config.nr_passes = std::max(1, settings_.ai.neural_passes);
     config.nr_intensity =
@@ -6305,6 +6495,11 @@ bool NextApp::StartAiWorker(int input_width, int input_height) {
         if (!ai_worker_ || !ai_worker_->alive()) {
             ai_worker_.reset();
             ai_worker_failed_ = true;
+            // The decoder may have been configured for the GPU-only path.
+            // Restore CPU pixels so the in-process fallback remains usable.
+            if (streaming_) {
+                streaming_->SetCpuPixels(true);
+            }
             LogPrintf(LogLevel::Warning,
                       "[VEYLA_FIX][AI_WORKER_005] status=fallback session=%llu "
                       "reason=start_failed duration_ms=%.1f detail=%s",
@@ -6314,6 +6509,18 @@ bool NextApp::StartAiWorker(int input_width, int input_height) {
         }
     }
     ai_worker_active_ = true;
+    if (config.gpu_input && !ai_worker_->status().gpu_input) {
+        // The worker did not advertise GPU input (NR/FSR geometry or an older
+        // worker). Put the decoder back on the CPU path before the first frame.
+        config.gpu_input = false;
+        if (streaming_) {
+            streaming_->SetCpuPixels(true);
+        }
+        LogPrintf(LogLevel::Warning,
+                  "[VEYLA_FIX][AI_WORKER_011] status=gpu_input_unavailable "
+                  "session=%llu",
+                  static_cast<unsigned long long>(config.session));
+    }
     ai_worker_pending_ = false;
     ai_worker_have_output_ = false;
     ai_worker_need_reset_ = true;
@@ -6326,16 +6533,18 @@ bool NextApp::StartAiWorker(int input_width, int input_height) {
     fg_dx12_h_ = out_h;
     fg_dx12_failed_ = false;
     fg_pending_.clear();
+    worker_outputs_.Clear();
     fg_queued_new_ = false;
     output_due_ = -1.0;
     LogPrintf(LogLevel::Info,
               "[VEYLA_FIX][AI_WORKER_005] status=active session=%llu pid=%lu input=%dx%d "
-              "sr=%dx%d->%dx%d fsr=%d fg=%d mult=%d proxy=%d nr=%d startup_ms=%.1f",
+              "sr=%dx%d->%dx%d fsr=%d fg=%d mult=%d proxy=%d nr=%d gpu_input=%d "
+              "startup_ms=%.1f",
               static_cast<unsigned long long>(config.session), ai_worker_->worker_pid(),
               input_width, input_height, in_w, in_h, out_w, out_h, use_fsr ? 1 : 0,
               config.frame_generation ? 1 : 0, config.fg_multiplier,
               config.sm86_proxy ? 1 : 0, config.neural_render ? 1 : 0,
-              ai_worker_->startup_ms());
+              config.gpu_input ? 1 : 0, ai_worker_->startup_ms());
     LogGpuMemoryDetail("ai-worker-ready");
     return true;
 }
@@ -6367,6 +6576,7 @@ void NextApp::StopAiWorker() {
     // Drop queued handles and the surface's opened wrappers before the client
     // closes its duplicated handles.
     fg_pending_.clear();
+    worker_outputs_.Clear();
     fg_queued_new_ = false;
     output_due_ = -1.0;
     if (stream_dx12_) {
@@ -6380,11 +6590,17 @@ void NextApp::StopAiWorker() {
     ai_worker_pending_ = false;
     ai_worker_have_output_ = false;
     ai_worker_deadline_at_ = -1.0;
+    ai_worker_last_output_frame_id_ = 0;
+    ai_worker_output_ready_s_ = 0.0;
     ai_worker_pending_set_ = -1;
     ai_worker_pending_kind_ = 0;
     ai_worker_output_ = {};
     ai_worker_need_reset_ = true;
     redraw_needed_ = true;
+    if (streaming_ && AiWorkerGpuInputWanted()) {
+        // The in-process fallback after a worker loss needs CPU pixels.
+        streaming_->SetCpuPixels(true);
+    }
     LogPrintf(LogLevel::Info,
               "[VEYLA_FIX][AI_WORKER_003] status=stopped session=%llu submitted=%llu "
               "outputs=%llu",
@@ -6414,23 +6630,52 @@ bool NextApp::PollAiWorker() {
     }
     brp::media::AiWorkerClient::Output output;
     if (ai_worker_->Poll(output)) {
-        if (output.frame_id != ai_worker_frame_id_) {
+        // Every accepted Pair owns an output set until the engine sends the
+        // matching Consume. Track it before any stale/queue rejection so a
+        // reset can always return it to the worker exactly once.
+        worker_outputs_.Acquire(output.set, output.kind);
+        const bool duplicate =
+            ai_worker_last_output_frame_id_ != 0 &&
+            output.frame_id <= ai_worker_last_output_frame_id_;
+        if (output.frame_id != ai_worker_frame_id_ || duplicate) {
             LogPrintf(LogLevel::Warning,
-                      "[VEYLA_FIX][AI_SESSION_008] status=stale_result frame=%llu expected=%llu",
+                      "[VEYLA_FIX][AI_SESSION_008] status=stale_result frame=%llu "
+                      "last=%llu expected=%llu duplicate=%d",
                       static_cast<unsigned long long>(output.frame_id),
-                      static_cast<unsigned long long>(ai_worker_frame_id_));
+                      static_cast<unsigned long long>(ai_worker_last_output_frame_id_),
+                      static_cast<unsigned long long>(ai_worker_frame_id_),
+                      duplicate ? 1 : 0);
+            // A stale pair whose set is not queued would otherwise leak one of
+            // the worker's three output sets. Never consume a set that is still
+            // in fg_pending_; its real frame owns the release.
+            const bool set_queued = std::any_of(
+                fg_pending_.begin(), fg_pending_.end(),
+                [&](const FgPending& pending) {
+                    return pending.worker_pair && pending.set == output.set;
+                });
+            if (!set_queued && worker_outputs_.Release(output.set, output.kind)) {
+                ai_worker_->Consume(output.set, output.kind);
+            }
             return false;
         }
+        ai_worker_last_output_frame_id_ = output.frame_id;
         ai_worker_output_ = output;
+        ai_worker_output_ready_s_ = SecondsNow();
         ai_worker_have_output_ = true;
         ai_worker_pending_ = false;
         ai_worker_deadline_at_ = -1.0;
+        ai_worker_gpu_failures_ = 0;
+        ai_worker_gpu_failure_at_ = 0.0;
         ai_worker_last_delivery_ms_ =
             ai_worker_submit_steady_ms_ > 0.0
                 ? output.received_ms - ai_worker_submit_steady_ms_
                 : 0.0;
-        if (brp::diag::FrameDiagEnabled()) {
-            ai_worker_delivery_.Add(std::max(0.0, ai_worker_last_delivery_ms_));
+        // Keep the readiness histogram control-grade even when verbose frame
+        // diagnostics are off. The first eight outputs include NGX/NR warm-up,
+        // so reset right after the eighth sample; steady state starts clean.
+        ai_worker_delivery_.Add(std::max(0.0, ai_worker_last_delivery_ms_));
+        if (ai_worker_->outputs() == 8) {
+            ai_worker_delivery_.Reset();
         }
         if (ai_worker_->outputs() == 1) {
             LogPrintf(LogLevel::Info,
@@ -6443,11 +6688,49 @@ bool NextApp::PollAiWorker() {
         }
         return true;
     }
+    std::uint64_t gpu_error_frame = 0;
+    if (ai_worker_ && ai_worker_->ConsumeGpuError(gpu_error_frame)) {
+        // The worker rejected one GPU input (for example a retired shared
+        // handle) but is still alive with its NGX state intact. Drop this
+        // frame and retry; only a run of failures downgrades the session.
+        const double now = SecondsNow();
+        if (ai_worker_gpu_failure_at_ > 0.0 &&
+            now - ai_worker_gpu_failure_at_ > 5.0) {
+            ai_worker_gpu_failures_ = 0;
+        }
+        ai_worker_gpu_failure_at_ = now;
+        ++ai_worker_gpu_failures_;
+        ai_worker_pending_ = false;
+        ai_worker_have_output_ = false;
+        ai_worker_deadline_at_ = -1.0;
+        ai_worker_need_reset_ = true;
+        if (ai_worker_gpu_failures_ < 3) {
+            LogPrintf(LogLevel::Warning,
+                      "[VEYLA_FIX][AI_WORKER_011] status=gpu_input_retry "
+                      "frame=%llu failures=%d",
+                      static_cast<unsigned long long>(gpu_error_frame),
+                      ai_worker_gpu_failures_);
+            return false;
+        }
+        ai_worker_->SetGpuInputEnabled(false);
+        if (streaming_) {
+            streaming_->SetCpuPixels(true);
+        }
+        LogPrintf(LogLevel::Warning,
+                  "[VEYLA_FIX][AI_WORKER_011] status=gpu_input_fallback "
+                  "frame=%llu failures=%d",
+                  static_cast<unsigned long long>(gpu_error_frame),
+                  ai_worker_gpu_failures_);
+        return false;
+    }
     if (ai_worker_pending_ && now_ >= ai_worker_deadline_at_) {
         LogPrintf(LogLevel::Warning,
                   "[VEYLA_FIX][AI_IPC_007] status=timeout frame=%llu elapsed_ms=%.1f",
                   static_cast<unsigned long long>(ai_worker_frame_id_),
                   std::max(0.0, (now_ - stage_.pull_ms) * 1000.0));
+        if (ai_worker_) {
+            ai_worker_->Kill();
+        }
         StopAiWorker();
         ai_worker_failed_ = true;
         return false;
@@ -6460,8 +6743,52 @@ void NextApp::SubmitAiWorker(const media::DecodedFrame& frame) {
         return;
     }
     std::string detail;
-    const bool reset = ai_worker_need_reset_;
+    const bool recovery_reset = frame.frames_lost > 0 || frame.recovered;
+    const bool reset = ai_worker_need_reset_ || recovery_reset;
+    if (recovery_reset) {
+        LogPrintf(LogLevel::Info,
+                  "[next] AI history reset after transport recovery frame=%llu "
+                  "lost=%d recovered=%d",
+                  static_cast<unsigned long long>(frame.id), frame.frames_lost,
+                  frame.recovered ? 1 : 0);
+    }
     if (!ai_worker_->Submit(frame, reset, detail)) {
+        const bool gpu_transport =
+            ai_worker_->config().gpu_input &&
+            (frame.gpu_shared || detail.find("leased") != std::string::npos);
+        if (gpu_transport) {
+            // A retired decoder ring can leave one in-flight frame with a
+            // closed handle. Drop that frame, keep the worker alive, and let
+            // the next frame use the new ring. Only a run of failures disables
+            // the zero-copy path for the session.
+            const double now = SecondsNow();
+            if (ai_worker_gpu_failure_at_ > 0.0 &&
+                now - ai_worker_gpu_failure_at_ > 5.0) {
+                ai_worker_gpu_failures_ = 0;
+            }
+            ai_worker_gpu_failure_at_ = now;
+            ++ai_worker_gpu_failures_;
+            if (ai_worker_gpu_failures_ < 3) {
+                ai_worker_need_reset_ = true;
+                LogPrintf(LogLevel::Warning,
+                          "[VEYLA_FIX][AI_WORKER_011] status=gpu_input_retry "
+                          "frame=%llu failures=%d detail=%s",
+                          static_cast<unsigned long long>(frame.id),
+                          ai_worker_gpu_failures_, detail.c_str());
+                return;
+            }
+            ai_worker_->SetGpuInputEnabled(false);
+            if (streaming_) {
+                streaming_->SetCpuPixels(true);
+            }
+            ai_worker_need_reset_ = true;
+            LogPrintf(LogLevel::Warning,
+                      "[VEYLA_FIX][AI_WORKER_011] status=gpu_input_fallback "
+                      "frame=%llu failures=%d detail=%s",
+                      static_cast<unsigned long long>(frame.id),
+                      ai_worker_gpu_failures_, detail.c_str());
+            return;
+        }
         LogPrintf(LogLevel::Warning,
                   "[VEYLA_FIX][AI_WORKER_006] status=fallback reason=submit_failed "
                   "frame=%llu detail=%s",
@@ -6470,15 +6797,39 @@ void NextApp::SubmitAiWorker(const media::DecodedFrame& frame) {
         ai_worker_failed_ = true;
         return;
     }
+    ai_worker_gpu_failures_ = 0;
+    ai_worker_gpu_failure_at_ = 0.0;
     ai_worker_need_reset_ = false;
     ai_worker_pending_ = true;
     ai_worker_frame_id_ = frame.id;
     ai_worker_submit_steady_ms_ = SteadyNowMs();
     // StartAiWorker can block for several seconds; never derive a deadline from
     // the pre-block presentation clock. The first evaluated frame includes
-    // NGX/NR warm-up, so it gets a bounded 3 s budget; steady state stays 250 ms.
-    const double budget = ai_worker_ && ai_worker_->outputs() == 0 ? 3.0 : 0.25;
-    ai_worker_deadline_at_ = SecondsNow() + budget;
+    // NGX/NR warm-up, so it gets a bounded 3 s budget. Steady state uses the
+    // measured P95 delivery plus one output step, clamped to the old 250 ms
+    // ceiling. If a pair is already queued, the worker's output is not needed
+    // until that pair's real-frame deadline, so extend the submission window
+    // by the pair's need-by time instead of timing out during ordinary overlap.
+    const double now = SecondsNow();
+    const std::uint64_t outputs = ai_worker_ ? ai_worker_->outputs() : 0;
+    double budget = 0.25;
+    if (outputs == 0) {
+        budget = 3.0;
+    } else if (outputs < 8) {
+        budget = 1.5;
+    } else if (ai_worker_) {
+        const double p95 = ai_worker_delivery_.Percentile(0.95);
+        const int slots = std::max(2, ai_worker_->status().effective_multiplier);
+        const double step_ms =
+            last_fg_interval_ms_ > 0.0
+                ? last_fg_interval_ms_ / static_cast<double>(slots)
+                : 8.0;
+        if (p95 > 0.0) {
+            budget = std::clamp((6.0 * p95 + step_ms) / 1000.0, 0.08, 0.25);
+        }
+    }
+    const double need_by = fg_pending_.empty() ? now : fg_pending_.back().due;
+    ai_worker_deadline_at_ = std::max(now + budget, need_by + budget);
 }
 
 void NextApp::PrefetchAiWorker() {
@@ -7079,6 +7430,24 @@ void NextApp::StopDlssFgDx12() {
     if (stream_dx12_) {
         stream_dx12_->ResetSharedCache();
     }
+    // The worker still owns every output set that was queued or in flight.
+    // Return those sets only after the presentation wait above; otherwise the
+    // worker can overwrite a texture that the GPU is still reading. The
+    // ledger makes this exactly-once across resets and stale/dropped frames.
+    const std::vector<FgSetRef> released = worker_outputs_.ReleaseAll();
+    ai_worker_have_output_ = false;
+    ai_worker_output_ = {};
+    ai_worker_output_ready_s_ = 0.0;
+    if (!released.empty()) {
+        LogPrintf(LogLevel::Info,
+                  "[next] releasing %zu worker output set(s) during FG reset",
+                  released.size());
+        if (ai_worker_) {
+            for (const FgSetRef& ref : released) {
+                ai_worker_->Consume(ref.set, ref.kind);
+            }
+        }
+    }
     LogGpuMemoryDetail("fg-stop-after-cache");
     LogVideoMemory("fg-stop-after-cache", decode_device_);
 }
@@ -7101,6 +7470,15 @@ void NextApp::SuspendDlssFgDx12() {
     }
     if (stream_dx12_ && !keep_ngx) {
         stream_dx12_->ResetSharedCache();
+    }
+    const std::vector<FgSetRef> released = worker_outputs_.ReleaseAll();
+    ai_worker_have_output_ = false;
+    ai_worker_output_ = {};
+    ai_worker_output_ready_s_ = 0.0;
+    if (!released.empty() && ai_worker_) {
+        for (const FgSetRef& ref : released) {
+            ai_worker_->Consume(ref.set, ref.kind);
+        }
     }
     LogGpuMemoryDetail("fg-suspended");
 }
@@ -7290,6 +7668,8 @@ void NextApp::ConnectStream() {
     if (!streaming_) {
         return;
     }
+    // A new attempt owns a new failure sequence.
+    handled_failure_seq_ = 0;
     // Every Remote Play session gets a fresh AI worker. A worker from a prior
     // attempt must never be reused, and an idle worker after a failed connect
     // must not survive into the next session.
@@ -7436,8 +7816,39 @@ void NextApp::ConnectStream() {
     }
 }
 
+void NextApp::CleanupFailedStream() {
+    // StreamingService has already stopped the decoder/transport. This routine
+    // owns the shell-side session resources so a retry starts from a clean
+    // audio/AI/surface state without pretending the user disconnected.
+    if (watching_) {
+        ToggleWatch(false);
+    }
+    StopAiWorker();
+    fg_pending_.clear();
+    worker_outputs_.Clear();
+    fg_queued_new_ = false;
+    output_due_ = -1.0;
+    if (stream_dx12_) {
+        stream_dx12_->ResetSharedCache();
+    }
+    if (streaming_) {
+        streaming_->SetAudio(nullptr);
+    }
+    audio_.Close();
+    have_frame_ = false;
+    video_frame_ = media::DecodedFrame{};
+    source_frame_w_ = 0;
+    source_frame_h_ = 0;
+    watch_on_connect_ = false;
+    reconnect_at_ = -1.0;
+    stream_restart_pending_ = false;
+    LogPrintf(LogLevel::Info,
+              "[next] failed-session cleanup complete; auto-reconnect remains armed");
+}
+
 void NextApp::DisconnectStream() {
     disconnect_armed_ = false;
+    handled_failure_seq_ = 0;
     if (!streaming_) {
         return;
     }
@@ -7705,6 +8116,7 @@ void NextApp::PublishBridgeStatus() {
         stream_unique_fps_ = stream.source_unique_fps;
     }
     UpdateAutoFgMultiplier();
+    UpdateAdaptiveFgMultiplier();
     const bool streaming_now = watching_ && stream.connected;
     // The shell side of the story: what the user actually sees. Every ~5 s at
     // Debug so a stutter can be tied to network loss, decoder time or
@@ -8445,10 +8857,25 @@ void NextApp::ApplyPresenterTarget() {
     if (!presenter_) {
         return;
     }
-    // The stream presenter is created later than the main one; apply the target
-    // to it every time so a newly created surface is never left at 1:1.
-    ApplyTargetTo(stream_presenter_.get());
     const int target = settings_.video.render_target;
+    // The stream surfaces are created later than the main presenter; apply the
+    // target to them every time so a newly created surface is never left at
+    // the client size. The DX12 surface resizes its swapchain, which keeps the
+    // live stream intact and makes the target observable in captures.
+    ApplyTargetTo(stream_presenter_.get());
+    if (stream_dx12_ &&
+        !stream_dx12_->SetRenderTarget(RenderTargetWidth(target),
+                                       RenderTargetHeight(target))) {
+        if (!render_target_failed_) {
+            render_target_failed_ = true;
+            Toast(L"Render target unavailable; using the window size", true);
+        }
+        LogPrintf(LogLevel::Warning,
+                  "[next] DX12 render target %dp rejected; using window size",
+                  target);
+    } else {
+        render_target_failed_ = false;
+    }
     if (target == applied_render_target_) {
         return;
     }
@@ -8667,12 +9094,14 @@ void NextApp::LogFrameDelivery(double span) {
     if (ai_worker_active_ && ai_worker_) {
         LogPrintf(LogLevel::Info,
                   "aiworker: session=%llu pid=%lu submitted=%llu outputs=%llu pending=%d "
-                  "submit_ms=%.3f delivery_ms=%.2f delivery_p95=%.2f sr_only=%d",
+                  "gpu=%llu submit_ms=%.3f delivery_ms=%.2f delivery_p95=%.2f sr_only=%d",
                   static_cast<unsigned long long>(ai_worker_->session()),
                   ai_worker_->worker_pid(),
                   static_cast<unsigned long long>(ai_worker_->submitted()),
                   static_cast<unsigned long long>(ai_worker_->outputs()),
-                  ai_worker_pending_ ? 1 : 0, ai_worker_->last_submit_ms(),
+                  ai_worker_pending_ ? 1 : 0,
+                  static_cast<unsigned long long>(ai_worker_->gpu_submitted()),
+                  ai_worker_->last_submit_ms(),
                   ai_worker_last_delivery_ms_,
                   ai_worker_delivery_.Percentile(0.95),
                   ai_worker_sr_only_ ? 1 : 0);

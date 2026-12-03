@@ -1,6 +1,12 @@
 Texture2D<float4> Source : register(t0);
 SamplerState LinearClamp : register(s0);
 
+// x = sharpening 0..1, yz = one source texel, w unused. Root constants.
+cbuffer BlitParams : register(b0)
+{
+    float4 Params;
+};
+
 struct VsOut
 {
     float4 position : SV_Position;
@@ -19,5 +25,20 @@ VsOut VSMain(uint id : SV_VertexID)
 
 float4 PSMain(VsOut input) : SV_Target
 {
-    return Source.Sample(LinearClamp, input.uv);
+    float4 color = Source.SampleLevel(LinearClamp, input.uv, 0);
+    const float sharpen = saturate(Params.x);
+    if (sharpen > 0.001)
+    {
+        const float2 o = Params.yz;
+        float4 n = Source.SampleLevel(LinearClamp, input.uv + float2(o.x, 0), 0);
+        float4 s = Source.SampleLevel(LinearClamp, input.uv - float2(o.x, 0), 0);
+        float4 e = Source.SampleLevel(LinearClamp, input.uv + float2(0, o.y), 0);
+        float4 w = Source.SampleLevel(LinearClamp, input.uv - float2(0, o.y), 0);
+        float4 blur = (n + s + e + w) * 0.25;
+        float4 lo = min(min(n, s), min(e, w));
+        float4 hi = max(max(n, s), max(e, w));
+        color.rgb = clamp(color.rgb + (color.rgb - blur.rgb) * sharpen,
+                          lo.rgb, hi.rgb);
+    }
+    return color;
 }

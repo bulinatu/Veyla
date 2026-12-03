@@ -1,5 +1,7 @@
 #include "media/ai_worker_client.h"
 
+#include "diagnostics/frame_telemetry.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -42,8 +44,12 @@ bool AiWorkerClient::Start(const Config& config, std::string& detail) {
     config_ = config;
     error_.clear();
     status_ = {};
+    correlation_enabled_ = false;
+    status_enabled_ = false;
+    last_status_seq_ = 0;
     failed_ = false;
     submitted_ = 0;
+    gpu_submitted_ = 0;
     outputs_ = 0;
     last_submit_ms_ = 0.0;
     startup_ms_ = 0.0;
@@ -255,6 +261,26 @@ bool AiWorkerClient::Start(const Config& config, std::string& detail) {
         return false;
     }
     auto field = [&ready](int index) { return aiipc::ReadyField(ready, index); };
+    const std::uint16_t worker_revision = aiipc::ProtocolRevision(ready);
+    const std::uint16_t worker_capabilities = aiipc::Capabilities(ready);
+    const aiipc::ProtocolNegotiation negotiation =
+        aiipc::NegotiateProtocol(worker_revision, worker_capabilities);
+    status_.protocol_revision = negotiation.revision;
+    status_.capabilities = negotiation.capabilities;
+    correlation_enabled_ =
+        negotiation.revision == aiipc::kProtocolRevision &&
+        (negotiation.capabilities & aiipc::kCapabilityFrameCorrelation) != 0;
+    status_enabled_ =
+        negotiation.revision == aiipc::kProtocolRevision &&
+        (negotiation.capabilities & aiipc::kCapabilityWorkerStatus) != 0;
+    if (worker_revision != negotiation.revision) {
+        LogFix("AI_IPC_003", "protocol_fallback", config_.session,
+               process_id_,
+               "worker_revision=" + std::to_string(worker_revision) +
+                   " negotiated=" + std::to_string(negotiation.revision) +
+                   " engine_revision=" +
+                   std::to_string(aiipc::kProtocolRevision));
+    }
     status_.worker_ready = field(aiipc::ready::kWorkerReady) != 0;
     status_.sr_active = field(aiipc::ready::kSrActive) != 0;
     status_.dlaa_active = field(aiipc::ready::kDlaaActive) != 0;
@@ -271,13 +297,21 @@ bool AiWorkerClient::Start(const Config& config, std::string& detail) {
     status_.nr_processing = field(aiipc::ready::kNrProcessing) != 0;
     status_.nr_error = field(aiipc::ready::kNrError) != 0;
     status_.fsr_active = field(aiipc::ready::kFsr) != 0;
+    status_.gpu_input = field(aiipc::ready::kGpuInput) != 0;
     status_.fallback = field(aiipc::ready::kFallback) != 0;
     status_.requested_multiplier = field(aiipc::ready::kRequested);
     status_.effective_multiplier = field(aiipc::ready::kEffective);
     status_.max_multiplier = field(aiipc::ready::kMax);
+    status_.active_multiplier = status_.effective_multiplier;
     status_.generated = field(aiipc::ready::kGenerated);
     status_.nr_child_pid = field(aiipc::ready::kNrChildPid);
     status_.pipeline_mode = field(aiipc::ready::kPipelineMode);
+    status_.fallback_flags =
+        field(aiipc::ready::kFallback) != 0 ? aiipc::kFallbackActive : 0;
+    // Ready is a worker-authored snapshot, so its values are confirmed. The
+    // live Status/Pair messages replace them after this point.
+    status_.effective_confirmed = status_.worker_ready;
+    status_.status_confirmed = status_.worker_ready;
     status_.detail = ready.text;
     std::memcpy(duplicated_handles_, ready.handles, sizeof(duplicated_handles_));
     for (int i = 0; i < aiipc::kMaxHandles; ++i) {
@@ -288,11 +322,20 @@ bool AiWorkerClient::Start(const Config& config, std::string& detail) {
     started_ms_ = NowMs();
     char status[192];
     std::snprintf(status, sizeof(status),
-                  "duration_ms=%.1f output=%dx%d fg=%d gen=%d nr=%d fsr=%d",
+                  "duration_ms=%.1f output=%dx%d fg=%d gen=%d nr=%d fsr=%d gpu_in=%d",
                   startup_ms_, config_.sr_out_w, config_.sr_out_h, ready.i3, ready.i2,
-                  ready.i5, ready.i13);
+                  ready.i5, ready.i13, status_.gpu_input ? 1 : 0);
     LogFix("AI_WORKER_002", "ready", config_.session, process_id_, status);
     return true;
+}
+
+void AiWorkerClient::Kill() {
+    if (process_) {
+        LogFix("AI_WORKER_003", "force_kill", config_.session, process_id_);
+        ::TerminateProcess(process_, 1);
+        ::WaitForSingleObject(process_, 500);
+    }
+    Stop();
 }
 
 void AiWorkerClient::Stop() {
@@ -347,6 +390,10 @@ void AiWorkerClient::Stop() {
     status_ = {};
     next_slot_ = 0;
     shm_bytes_ = 0;
+    for (int i = 0; i < aiipc::kInputSlots; ++i) {
+        input_leases_[i].reset();
+        input_lease_frame_[i] = 0;
+    }
     std::memset(duplicated_handles_, 0, sizeof(duplicated_handles_));
 }
 
@@ -364,29 +411,117 @@ bool AiWorkerClient::Submit(const DecodedFrame& frame, bool reset, std::string& 
         detail = "AI worker is not active";
         return false;
     }
-    if (frame.width != config_.input_w || frame.height != config_.input_h ||
-        frame.rgba.size() != static_cast<std::size_t>(frame.width) * frame.height * 4u) {
+    if (frame.width != config_.input_w || frame.height != config_.input_h) {
         detail = "AI worker input geometry mismatch";
         return false;
     }
+    const bool gpu_input = config_.gpu_input && status_.gpu_input &&
+                           frame.gpu_shared && frame.gpu_fence &&
+                           frame.gpu_fence_value != 0 && frame.gpu_lease;
+    if (!gpu_input &&
+        frame.rgba.size() != static_cast<std::size_t>(frame.width) * frame.height * 4u) {
+        detail = "AI worker input has neither CPU pixels nor a GPU lease";
+        return false;
+    }
     const std::uint64_t begin = static_cast<std::uint64_t>(NowMs() * 1000.0);
-    const int slot = next_slot_;
-    next_slot_ ^= 1;
-    auto* destination = reinterpret_cast<std::uint8_t*>(shm_) + sizeof(aiipc::ShmHeader) +
-                        static_cast<std::size_t>(slot) * shm_->slot_bytes;
-    std::memcpy(destination, frame.rgba.data(), frame.rgba.size());
-    shm_->frame_id[slot] = frame.id;
+    int slot = next_slot_;
+    if (input_leases_[slot]) {
+        // A GPU lease belongs to an in-flight frame. A CPU frame can still use
+        // the other shared-memory slot; only fail when both are genuinely
+        // leased.
+        const int other = slot ^ 1;
+        if (input_leases_[other]) {
+            detail = "AI worker input slots are still leased";
+            return false;
+        }
+        slot = other;
+    }
+    next_slot_ = slot ^ 1;
+    const std::uint64_t pair_id = aiipc::NextPairId();
+    const std::uint64_t qpc_submit = brp::diag::QpcNow();
     aiipc::Message message = aiipc::Make(aiipc::MsgType::Frame, config_.session, frame.id);
+    aiipc::SetProtocol(message, status_.protocol_revision,
+                       status_.capabilities);
     message.i0 = slot;
     message.i1 = frame.width;
     message.i2 = frame.height;
     message.i3 = reset ? 1 : 0;
     message.i4 = frame.pq ? 1 : 0;
-    if (!WriteMessage(message, detail)) {
+    // Adaptive multiplier for the worker's existing DLSS-G feature. Zero is
+    // reserved for "keep the current value".
+    message.i6 = config_.fg_multiplier;
+    if (correlation_enabled_) {
+        aiipc::SetFrameCorrelation(message, pair_id, frame.session_id,
+                                   qpc_submit);
+    }
+    HANDLE duplicated_texture = nullptr;
+    HANDLE duplicated_fence = nullptr;
+    if (gpu_input) {
+        const BOOL texture_ok = ::DuplicateHandle(
+            ::GetCurrentProcess(), static_cast<HANDLE>(frame.gpu_shared), process_,
+            &duplicated_texture, 0, FALSE, DUPLICATE_SAME_ACCESS);
+        const DWORD texture_error = texture_ok ? ERROR_SUCCESS : ::GetLastError();
+        const BOOL fence_ok = texture_ok
+                                  ? ::DuplicateHandle(
+                                        ::GetCurrentProcess(),
+                                        static_cast<HANDLE>(frame.gpu_fence), process_,
+                                        &duplicated_fence, 0, FALSE,
+                                        DUPLICATE_SAME_ACCESS)
+                                  : FALSE;
+        const DWORD fence_error = fence_ok ? ERROR_SUCCESS : ::GetLastError();
+        if (!texture_ok || !fence_ok) {
+            // DuplicateHandle creates the handle in the worker's handle table,
+            // not in ours. There is no local copy to close here; the worker
+            // closes its own handles after processing the frame.
+            DWORD texture_flags = 0;
+            DWORD fence_flags = 0;
+            const bool texture_valid =
+                ::GetHandleInformation(static_cast<HANDLE>(frame.gpu_shared),
+                                       &texture_flags) != FALSE;
+            const bool fence_valid =
+                ::GetHandleInformation(static_cast<HANDLE>(frame.gpu_fence),
+                                       &fence_flags) != FALSE;
+            const DWORD worker_state = process_ ? ::WaitForSingleObject(process_, 0)
+                                                : WAIT_FAILED;
+            detail = "cannot duplicate AI GPU input handles (texture=" +
+                     std::to_string(texture_error) + " fence=" +
+                     std::to_string(fence_error) + " texture_valid=" +
+                     (texture_valid ? "1" : "0") + " fence_valid=" +
+                     (fence_valid ? "1" : "0") + " worker_state=" +
+                     std::to_string(worker_state) + " lease_owner=" +
+                     std::to_string(frame.gpu_lease ? frame.gpu_lease->owner_refs() : 0) +
+                     ")";
+            return false;
+        }
+        message.i5 = 1;
+        message.gpu_fence_value = frame.gpu_fence_value;
+        message.handles[0] = reinterpret_cast<std::uint64_t>(duplicated_texture);
+        message.handles[1] = reinterpret_cast<std::uint64_t>(duplicated_fence);
+        input_leases_[slot] = frame.gpu_lease;
+        input_lease_frame_[slot] = frame.id;
+    } else {
+        auto* destination = reinterpret_cast<std::uint8_t*>(shm_) +
+                            sizeof(aiipc::ShmHeader) +
+                            static_cast<std::size_t>(slot) * shm_->slot_bytes;
+        std::memcpy(destination, frame.rgba.data(), frame.rgba.size());
+        shm_->frame_id[slot] = frame.id;
+        message.i5 = 0;
+    }
+    const bool written = WriteMessage(message, detail);
+    // The worker owns the duplicated handles as soon as the message is in the
+    // pipe. Do NOT CloseHandle() them here: DuplicateHandle created them in
+    // the worker's handle table, not in this process. Closing the numeric value
+    // here can destroy an unrelated local handle that happens to share it.
+    if (!written) {
+        input_leases_[slot].reset();
+        input_lease_frame_[slot] = 0;
         failed_ = true;
         active_ = false;
         LogFix("AI_IPC_002", "submit_failed", config_.session, process_id_, detail);
         return false;
+    }
+    if (gpu_input) {
+        ++gpu_submitted_;
     }
     ++submitted_;
     last_submit_ms_ = static_cast<double>(static_cast<std::uint64_t>(NowMs() * 1000.0) - begin) /
@@ -404,6 +539,13 @@ bool AiWorkerClient::Poll(Output& output) {
             case aiipc::MsgType::InputDone:
                 break;
             case aiipc::MsgType::Error:
+                if (message.i0 == 2) {
+                    // GPU-input failure: frame-scoped. Keep the worker and its
+                    // NGX/FG state alive; the engine retries or downgrades.
+                    gpu_error_pending_ = true;
+                    gpu_error_frame_ = message.frame_id;
+                    return false;
+                }
                 error_ = message.text[0] != '\0' ? message.text : "AI worker error";
                 failed_ = true;
                 active_ = false;
@@ -412,7 +554,60 @@ bool AiWorkerClient::Poll(Output& output) {
             case aiipc::MsgType::Bye:
                 active_ = false;
                 return false;
+            case aiipc::MsgType::Status: {
+                if (!status_enabled_ || !aiipc::StatusAvailable(message)) {
+                    break;
+                }
+                if (!aiipc::ValidStatus(message)) {
+                    error_ = "AI worker returned an invalid status message";
+                    failed_ = true;
+                    active_ = false;
+                    LogFix("AI_WORKER_004", "invalid_status", config_.session,
+                           process_id_, error_);
+                    return false;
+                }
+                const std::uint64_t seq =
+                    message.handles[aiipc::status::kStatusSeqHandle];
+                if (seq != aiipc::kUnavailableU64 && last_status_seq_ != 0 &&
+                    seq <= last_status_seq_) {
+                    break;
+                }
+                last_status_seq_ = seq;
+                status_.requested_multiplier = message.i0;
+                status_.effective_multiplier = message.i1;
+                status_.max_multiplier = message.i2;
+                status_.active_multiplier = message.i3;
+                status_.fallback_flags = message.i4;
+                status_.worker_ready = message.i5 != 0;
+                status_.pipeline_mode = message.i6;
+                status_.status_reason = message.i7;
+                status_.status_seq = seq;
+                status_.qpc_status =
+                    message.handles[aiipc::status::kStatusQpcHandle];
+                status_.effective_confirmed =
+                    (message.i8 & aiipc::kStatusEffectiveValid) != 0;
+                status_.gpu_input =
+                    (message.i8 & aiipc::kStatusGpuInput) != 0;
+                status_.fallback =
+                    (message.i4 & aiipc::kFallbackActive) != 0;
+                status_.proxy_error =
+                    (message.i4 & aiipc::kFallbackProxy) != 0;
+                status_.nr_error =
+                    (message.i4 & aiipc::kFallbackNr) != 0;
+                status_.status_confirmed = true;
+                status_.protocol_revision = aiipc::ProtocolRevision(message);
+                status_.capabilities = aiipc::Capabilities(message);
+                break;
+            }
             case aiipc::MsgType::Pair: {
+                if (!aiipc::ValidPair(message)) {
+                    error_ = "AI worker returned an invalid Pair message";
+                    failed_ = true;
+                    active_ = false;
+                    LogFix("AI_WORKER_004", "invalid_pair", config_.session,
+                           process_id_, error_);
+                    return false;
+                }
                 output = Output{};
                 output.frame_id = message.frame_id;
                 output.set = message.i0;
@@ -424,6 +619,63 @@ bool AiWorkerClient::Poll(Output& output) {
                 output.sr_ms = message.f1;
                 output.fg_ms = message.f2;
                 output.received_ms = NowMs();
+                output.qpc_engine_receive = brp::diag::QpcNow();
+                if (aiipc::CorrelationAvailable(message)) {
+                    output.pair_id =
+                        message.handles[aiipc::corr::kPairIdHandle];
+                    output.output_seq =
+                        message.handles[aiipc::corr::kPairOutputSeqHandle];
+                    output.source_session =
+                        message.handles[aiipc::corr::kPairSourceSessionHandle];
+                    output.qpc_submit =
+                        message.handles[aiipc::corr::kPairSubmitQpcHandle];
+                    output.qpc_worker_receive =
+                        message.handles[aiipc::corr::kPairReceiveQpcHandle];
+                    output.qpc_worker_result =
+                        message.handles[aiipc::corr::kPairResultQpcHandle];
+                    output.generated_index = message.i5;
+                    output.protocol_revision = aiipc::ProtocolRevision(message);
+                    output.capabilities = aiipc::Capabilities(message);
+                    const std::int32_t flags = message.i6;
+                    output.correlation_valid =
+                        (flags & aiipc::kPairCorrelationValid) != 0 &&
+                        output.pair_id != aiipc::kUnavailableU64 &&
+                        output.output_seq != aiipc::kUnavailableU64 &&
+                        output.source_session != aiipc::kUnavailableU64 &&
+                        output.qpc_submit != aiipc::kUnavailableU64 &&
+                        output.qpc_worker_receive != aiipc::kUnavailableU64 &&
+                        output.qpc_worker_result != aiipc::kUnavailableU64 &&
+                        output.qpc_submit <= output.qpc_worker_receive &&
+                        output.qpc_worker_receive <= output.qpc_worker_result &&
+                        output.qpc_worker_result <= output.qpc_engine_receive &&
+                        output.generated_index >= 0;
+                    if ((flags & aiipc::kPairStatusValid) != 0) {
+                        output.status_valid = true;
+                        output.requested_multiplier = message.i7;
+                        output.effective_multiplier = message.i8;
+                        output.max_multiplier = message.i9;
+                        output.active_multiplier = message.i10;
+                        output.fallback_flags = message.i11;
+                        status_.requested_multiplier = output.requested_multiplier;
+                        status_.max_multiplier = output.max_multiplier;
+                        status_.active_multiplier = output.active_multiplier;
+                        status_.fallback_flags = output.fallback_flags;
+                        if ((flags & aiipc::kPairEffectiveValid) != 0) {
+                            status_.effective_multiplier =
+                                output.effective_multiplier;
+                            status_.effective_confirmed = true;
+                        }
+                        status_.status_confirmed = true;
+                        status_.pipeline_mode = message.i12;
+                        status_.fallback =
+                            (output.fallback_flags & aiipc::kFallbackActive) != 0;
+                        status_.proxy_error =
+                            (output.fallback_flags & aiipc::kFallbackProxy) != 0;
+                        status_.nr_error =
+                            (output.fallback_flags & aiipc::kFallbackNr) != 0;
+                        status_.generated = output.generated;
+                    }
+                }
                 if (output.kind == static_cast<std::int32_t>(aiipc::PairKind::FrameGeneration)) {
                     const int base = output.set * (1 + aiipc::kMaxGenerated);
                     output.handle_count = output.generated + 1;
@@ -444,6 +696,7 @@ bool AiWorkerClient::Poll(Output& output) {
                         return false;
                     }
                 }
+                ReleaseInputLease(output.frame_id);
                 ++outputs_;
                 return true;
             }
@@ -454,11 +707,38 @@ bool AiWorkerClient::Poll(Output& output) {
     return false;
 }
 
+bool AiWorkerClient::ConsumeGpuError(std::uint64_t& frame_id) {
+    if (!gpu_error_pending_) {
+        return false;
+    }
+    gpu_error_pending_ = false;
+    frame_id = gpu_error_frame_;
+    // The worker did not produce an output for this frame, so the input slot
+    // would otherwise stay leased forever and poison every later submission.
+    ReleaseInputLease(gpu_error_frame_);
+    gpu_error_frame_ = 0;
+    return true;
+}
+
+void AiWorkerClient::ReleaseInputLease(std::uint64_t frame_id) {
+    if (frame_id == 0) {
+        return;
+    }
+    for (int i = 0; i < aiipc::kInputSlots; ++i) {
+        if (input_lease_frame_[i] == frame_id) {
+            input_leases_[i].reset();
+            input_lease_frame_[i] = 0;
+        }
+    }
+}
+
 void AiWorkerClient::Consume(std::int32_t set, std::int32_t kind) {
     if (!active_ || pipe_ == INVALID_HANDLE_VALUE) {
         return;
     }
     aiipc::Message message = aiipc::Make(aiipc::MsgType::Consumed, config_.session);
+    aiipc::SetProtocol(message, status_.protocol_revision,
+                       status_.capabilities);
     message.i0 = set;
     message.i1 = kind;
     std::string ignored;

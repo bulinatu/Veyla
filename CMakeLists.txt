@@ -71,7 +71,7 @@ target_include_directories(brp_media PRIVATE
     third_party/amd-fsr/framegeneration/include
     "${BRP_NGX_INCLUDE}")
 target_compile_definitions(brp_media PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
-target_link_libraries(brp_media PUBLIC d3d11 dxgi d3dcompiler d3d12 dwmapi shell32 version)
+target_link_libraries(brp_media PUBLIC d3d11 dxgi d3dcompiler d3d12 dwmapi shell32 version bcrypt)
 
 if (MSVC)
     target_compile_options(brp_media PRIVATE /W4 /permissive- /utf-8)
@@ -412,15 +412,38 @@ foreach(_ffmpeg_file
 endforeach()
 message(STATUS "FFmpeg SDK: ${FFMPEG_ROOT}")
 
+# Small GPU-side content sampler shared by the decoder and its tests. It has no
+# FFmpeg dependency: only D3D11 and the runtime shader compiler.
+add_library(brp_frame_content STATIC src/media/gpu_frame_sampler.cpp)
+target_include_directories(brp_frame_content PUBLIC src)
+target_link_libraries(brp_frame_content PUBLIC d3d11 d3dcompiler)
+target_compile_definitions(brp_frame_content PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN _CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
+if (MSVC)
+    target_compile_options(brp_frame_content PRIVATE /W4 /permissive- /utf-8)
+endif()
+
 add_library(brp_decode STATIC src/media/decoder.cpp)
 target_include_directories(brp_decode PUBLIC src "${FFMPEG_ROOT}/include")
 target_link_libraries(brp_decode PUBLIC
+    brp_frame_content
     "${FFMPEG_ROOT}/lib/avcodec.lib"
     "${FFMPEG_ROOT}/lib/avformat.lib"
     "${FFMPEG_ROOT}/lib/avutil.lib"
     "${FFMPEG_ROOT}/lib/swscale.lib"
     "${FFMPEG_ROOT}/lib/swresample.lib"
     d3d11)
+add_executable(frame_content_tests tools/frame_content_tests/main.cpp)
+target_link_libraries(frame_content_tests PRIVATE brp_frame_content)
+if (MSVC)
+    target_compile_options(frame_content_tests PRIVATE /W4 /permissive- /utf-8)
+endif()
+
+add_executable(frame_telemetry_tests tools/frame_telemetry_tests/main.cpp)
+target_include_directories(frame_telemetry_tests PRIVATE src)
+if (MSVC)
+    target_compile_options(frame_telemetry_tests PRIVATE /W4 /permissive- /utf-8)
+endif()
+
 add_executable(decode_probe tools/decode_probe/main.cpp)
 target_link_libraries(decode_probe PRIVATE brp_decode)
 add_executable(scale_probe tools/scale_probe/main.cpp)

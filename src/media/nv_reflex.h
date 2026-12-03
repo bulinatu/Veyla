@@ -25,28 +25,30 @@ public:
     // Loads nvapi64.dll and resolves the three Reflex entry points.
     bool Load(std::string& detail);
 
-    // 0 off, 1 on, 2 on + boost.
-    bool SetMode(ID3D11Device* device, int mode, std::string& detail);
+    // The device is an IUnknown so the same NVAPI contract works for the
+    // D3D11 fallback presenter and the active D3D12 swapchain.
+    // 0 off, 1 markers, 2 markers + boost.
+    bool SetMode(IUnknown* device, int mode, std::string& detail);
     // Markers/boost only: low_latency_mode stays 0, so the driver's sleep
     // stage is never engaged. This is the mode that does not fight the
     // waitable swapchain clock.
-    bool EnableMarkers(ID3D11Device* device, bool boost, std::string& detail);
+    bool EnableMarkers(IUnknown* device, bool boost, std::string& detail);
 
     // NVIDIA's marker contract: SIMULATION_START -> SIMULATION_END -> Sleep ->
     // RENDERSUBMIT_START -> RENDERSUBMIT_END -> PRESENT_START -> PRESENT_END.
     // Markers are what let Sleep know where the frame actually is; without them
     // the driver sleeps a fixed budget and fights the swapchain clock.
-    void BeginFrame(ID3D11Device* device);
-    void EndSimulation(ID3D11Device* device);
-    void RenderSubmitStart(ID3D11Device* device);
-    void RenderSubmitEnd(ID3D11Device* device);
-    void PresentStart(ID3D11Device* device);
-    void PresentEnd(ID3D11Device* device);
+    void BeginFrame(IUnknown* device);
+    void EndSimulation(IUnknown* device);
+    void RenderSubmitStart(IUnknown* device);
+    void RenderSubmitEnd(IUnknown* device);
+    void PresentStart(IUnknown* device);
+    void PresentEnd(IUnknown* device);
     bool markers_available() const { return set_latency_marker_ != nullptr; }
     bool markers_enabled() const { return mode_ > 0 && set_latency_marker_ != nullptr; }
 
     // Call between SIMULATION_END and RENDERSUBMIT_START.
-    void Sleep(ID3D11Device* device);
+    void Sleep(IUnknown* device);
 
     bool available() const {
         return set_sleep_mode_ != nullptr && sleep_ != nullptr;
@@ -84,7 +86,7 @@ private:
     using SleepFn = int(__cdecl*)(IUnknown*);
     using SetLatencyMarkerFn = int(__cdecl*)(IUnknown*, LatencyMarkerParams*);
 
-    void Mark(ID3D11Device* device, unsigned marker_type);
+    void Mark(IUnknown* device, unsigned marker_type);
 
     HMODULE module_ = nullptr;
     InitializeFn initialize_ = nullptr;

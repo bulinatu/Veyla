@@ -1351,6 +1351,23 @@ std::uint64_t NvDlssFg::resource_bytes() const {
     return bytes;
 }
 
+bool NvDlssFg::SetMultiplier(int multiplier, std::string& detail) {
+    if (!feature_) {
+        detail = "DLSS-G feature is not active";
+        return false;
+    }
+    const int maximum = max_multiplier();
+    if (multiplier < 2 || multiplier > maximum) {
+        detail = "DLSS-G multiplier " + std::to_string(multiplier) +
+                 " is outside the negotiated 2.." + std::to_string(maximum);
+        return false;
+    }
+    requested_multiplier_ = multiplier;
+    multiplier_ = multiplier;
+    generated_ = std::clamp(multiplier - 1, 1, static_cast<int>(max_generated_));
+    return true;
+}
+
 void NvDlssFg::Stop() {
     ready_ = false;
     // Evaluate() normally waits for its own submission, but Start()/Stop() can

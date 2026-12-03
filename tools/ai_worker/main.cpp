@@ -1,3 +1,4 @@
+#include "diagnostics/frame_telemetry.h"
 #include "media/ai_worker_ipc.h"
 #include "media/ai_runtime.h"
 #include "media/amd_fsr.h"
@@ -146,8 +147,11 @@ bool CreateNvidiaDevice(ID3D11Device** device, ID3D11DeviceContext** context,
             return false;
         }
         wchar_t line[256];
-        _snwprintf_s(line, std::size(line), _TRUNCATE, L"adapter=%ls vendor=0x%04X",
-                     desc.Description, desc.VendorId);
+        _snwprintf_s(line, std::size(line), _TRUNCATE,
+                     L"adapter=%ls vendor=0x%04X luid=%08lX:%08lX",
+                     desc.Description, desc.VendorId,
+                     static_cast<unsigned long>(desc.AdapterLuid.HighPart),
+                     static_cast<unsigned long>(desc.AdapterLuid.LowPart));
         Log(Narrow(line).c_str());
         return true;
     }
@@ -205,6 +209,7 @@ struct Session {
     int requested_multiplier = 2;
     int effective_multiplier = 0;
     int max_multiplier = 0;
+    int last_multiplier_command = -1;
     bool sr_active = false;
     bool dlaa_active = false;
     bool proxy_present = false;
@@ -218,6 +223,17 @@ struct Session {
     bool nr_processing = false;
     bool nr_error = false;
     bool fallback = false;
+    bool gpu_input_capable = false;
+    bool correlation_enabled = false;
+    bool status_enabled = false;
+    std::uint16_t negotiated_revision = 0;
+    std::uint16_t negotiated_capabilities = 0;
+    int active_multiplier = 0;
+    int fallback_flags = 0;
+    int status_reason = 0;
+    int pipeline_mode = 0;
+    std::uint64_t output_seq = 0;
+    std::uint64_t status_seq = 0;
     std::string startup_detail;
     std::uint32_t free_sets = 0;
     std::vector<std::uint8_t> input;
@@ -257,6 +273,7 @@ struct Session {
             return false;
         }
         requested_multiplier = std::clamp(init.i9, 2, 6);
+        last_multiplier_command = requested_multiplier;
         this->proxy_present = proxy_files;
         this->proxy_mapped = proxy_is_mapped;
         this->proxy_ready = proxy_is_ready;
@@ -395,7 +412,137 @@ struct Session {
         nr_initialized = nr != nullptr;
         nr_active = nr != nullptr;
         nr_processing = nr != nullptr;
+        gpu_input_capable = sr && !use_fsr && !nr &&
+                            sr_in_w == input_w && sr_in_h == input_h;
+        pipeline_mode = (sr_active ? 1 : 0) | (fg ? 2 : 0) |
+                        (nr_active ? 4 : 0);
+        const brp::media::aiipc::ProtocolNegotiation negotiation =
+            brp::media::aiipc::NegotiateProtocol(
+                brp::media::aiipc::ProtocolRevision(init),
+                brp::media::aiipc::Capabilities(init));
+        negotiated_revision = negotiation.revision;
+        negotiated_capabilities = negotiation.capabilities;
+        correlation_enabled =
+            negotiated_revision == brp::media::aiipc::kProtocolRevision &&
+            (negotiated_capabilities &
+             brp::media::aiipc::kCapabilityFrameCorrelation) != 0;
+        status_enabled =
+            negotiated_revision == brp::media::aiipc::kProtocolRevision &&
+            (negotiated_capabilities &
+             brp::media::aiipc::kCapabilityWorkerStatus) != 0;
+        RefreshStatus();
         input.resize(static_cast<std::size_t>(input_w) * input_h * 4u);
+        return true;
+    }
+
+    bool SetMultiplier(int multiplier, std::string& detail) {
+        if (!fg) {
+            return true;
+        }
+        if (!fg->SetMultiplier(multiplier, detail)) {
+            status_reason = 1;
+            return false;
+        }
+        requested_multiplier = fg->requested_multiplier();
+        effective_multiplier = fg->effective_multiplier();
+        generated = fg->actual_generated();
+        max_multiplier = fg->max_multiplier();
+        fallback = effective_multiplier > 0 &&
+                   requested_multiplier != effective_multiplier;
+        status_reason = 0;
+        RefreshStatus();
+        return true;
+    }
+
+    void RefreshStatus() {
+        active_multiplier = effective_multiplier > 0 ? effective_multiplier
+                                                     : (fg ? 1 : 0);
+        fallback_flags = 0;
+        if (fallback) {
+            fallback_flags |= brp::media::aiipc::kFallbackActive;
+        }
+        if (proxy_error) {
+            fallback_flags |= brp::media::aiipc::kFallbackProxy;
+        }
+        if (nr_error) {
+            fallback_flags |= brp::media::aiipc::kFallbackNr;
+        }
+    }
+
+    void SendStatus(HANDLE pipe, std::uint64_t session_id) {
+        if (!status_enabled) {
+            return;
+        }
+        Message status = brp::media::aiipc::Make(
+            MsgType::Status, session_id);
+        brp::media::aiipc::SetProtocol(status, negotiated_revision,
+                                       negotiated_capabilities);
+        std::int32_t flags = brp::media::aiipc::kStatusWorkerReady |
+                             brp::media::aiipc::kStatusFallbackValid;
+        if (effective_multiplier > 0) {
+            flags |= brp::media::aiipc::kStatusEffectiveValid;
+        }
+        if (gpu_input_capable) {
+            flags |= brp::media::aiipc::kStatusGpuInput;
+        }
+        brp::media::aiipc::SetStatus(
+            status, requested_multiplier, effective_multiplier,
+            max_multiplier, active_multiplier, fallback_flags, 1,
+            pipeline_mode, status_reason, flags, ++status_seq,
+            brp::diag::QpcNow());
+        WriteMessage(pipe, status);
+    }
+
+    bool ProcessGpu(HANDLE texture, HANDLE fence, std::uint64_t fence_value, bool reset,
+                    std::string& detail, int* set, int* generated_out, float* nr_ms,
+                    float* sr_ms, float* fg_ms) {
+        *nr_ms = 0.0f;
+        *sr_ms = 0.0f;
+        *fg_ms = 0.0f;
+        if (!sr || fsr || nr || sr_in_w != input_w || sr_in_h != input_h) {
+            detail = "GPU input requires DLSS SR without NR/FSR/downscale";
+            return false;
+        }
+        DWORD texture_flags = 0;
+        DWORD fence_flags = 0;
+        const bool texture_valid =
+            ::GetHandleInformation(texture, &texture_flags) != FALSE;
+        const bool fence_valid = ::GetHandleInformation(fence, &fence_flags) != FALSE;
+        if (!texture_valid || !fence_valid) {
+            char text[192];
+            std::snprintf(text, sizeof(text),
+                          "GPU input handle invalid (texture=%p valid=%d "
+                          "fence=%p valid=%d)",
+                          reinterpret_cast<void*>(texture), texture_valid ? 1 : 0,
+                          reinterpret_cast<void*>(fence), fence_valid ? 1 : 0);
+            detail = text;
+            return false;
+        }
+        const double sr_started = NowMs();
+        brp::media::NvDlssSr::Frame sr_frame;
+        if (!sr->ProcessShared(texture, fence, fence_value, sr_in_w, sr_in_h,
+                               sr_frame, detail, false)) {
+            return false;
+        }
+        *sr_ms = static_cast<float>(NowMs() - sr_started);
+        if (!fg) {
+            *set = sr->last_output_slot();
+            *generated_out = 0;
+            return true;
+        }
+        const int next_set = fg->next_output_set();
+        if ((free_sets & (1u << next_set)) == 0) {
+            detail = "FG output set still owned by presentation";
+            return false;
+        }
+        const double fg_started = NowMs();
+        if (!fg->ProcessShared(sr->SharedHandle(), sr_out_w, sr_out_h, reset, detail)) {
+            return false;
+        }
+        *fg_ms = static_cast<float>(NowMs() - fg_started);
+        *set = fg->last_output_set();
+        *generated_out = static_cast<int>(fg->Frames().size()) - 1;
+        free_sets &= ~(1u << *set);
         return true;
     }
 
@@ -615,6 +762,8 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     Message ready = brp::media::aiipc::Make(MsgType::Ready, message.session);
+    brp::media::aiipc::SetProtocol(ready, session.negotiated_revision,
+                                   session.negotiated_capabilities);
     using namespace brp::media::aiipc;
     SetReadyField(ready, ready::kSrWidth, session.sr_out_w);
     SetReadyField(ready, ready::kSrHeight, session.sr_out_h);
@@ -644,15 +793,15 @@ int wmain(int argc, wchar_t** argv) {
     const bool mfg_active = session.fg && session.effective_multiplier > 2 &&
                             (session.proxy_ready || !wants_mfg);
     SetReadyField(ready, ready::kMfgActive, mfg_active ? 1 : 0);
-    const int pipeline_mode = (session.sr_active ? 1 : 0) |
-                              (session.fg ? 2 : 0) | (session.nr_active ? 4 : 0);
-    SetReadyField(ready, ready::kPipelineMode, pipeline_mode);
+    SetReadyField(ready, ready::kPipelineMode, session.pipeline_mode);
     SetReadyField(ready, ready::kNrRuntimePresent,
                   session.nr_runtime_present ? 1 : 0);
     SetReadyField(ready, ready::kNrRuntimeValid, session.nr_runtime_valid ? 1 : 0);
     SetReadyField(ready, ready::kProxyError, session.proxy_error ? 1 : 0);
     SetReadyField(ready, ready::kNrError, session.nr_error ? 1 : 0);
     SetReadyField(ready, ready::kFallback, session.fallback ? 1 : 0);
+    SetReadyField(ready, ready::kGpuInput,
+                  session.gpu_input_capable ? 1 : 0);
     if (!session.startup_detail.empty() || !proxy_detail.empty()) {
         std::snprintf(ready.text, sizeof(ready.text), "%s%s",
                       session.startup_detail.c_str(), proxy_detail.c_str());
@@ -690,6 +839,9 @@ int wmain(int argc, wchar_t** argv) {
     if (!WriteMessage(pipe, ready)) {
         return 2;
     }
+    // Live worker-authoritative status follows Ready when the engine negotiated
+    // revision 4. It is sent only on startup/change, never per frame.
+    session.SendStatus(pipe, session_id);
     {
         char line[320];
         std::snprintf(line, sizeof(line),
@@ -720,50 +872,113 @@ int wmain(int argc, wchar_t** argv) {
                 running = false;
                 break;
             case MsgType::Consumed:
-                if (command.i0 >= 0 && command.i0 < 32) {
-                    session.free_sets |= (1u << command.i0);
+                if (session.fg &&
+                    command.i1 == static_cast<int>(PairKind::FrameGeneration)) {
+                    session.free_sets = brp::media::aiipc::MarkOutputSetFree(
+                        session.free_sets, command.i0,
+                        session.fg->output_set_count());
                 }
                 break;
             case MsgType::Frame: {
-                const int slot = command.i0;
-                if (slot < 0 || slot >= static_cast<int>(shm->slots) ||
-                    !shm->slot_bytes) {
-                    break;
+                const std::uint64_t qpc_receive = brp::diag::QpcNow();
+                const bool gpu_input = command.i5 != 0;
+                const std::uint64_t pair_id =
+                    command.handles[brp::media::aiipc::corr::kFramePairIdHandle];
+                const std::uint64_t source_session =
+                    command.handles[brp::media::aiipc::corr::kFrameSourceSessionHandle];
+                const std::uint64_t qpc_submit =
+                    command.handles[brp::media::aiipc::corr::kFrameSubmitQpcHandle];
+                const bool correlation =
+                    session.correlation_enabled &&
+                    brp::media::aiipc::CorrelationAvailable(command) &&
+                    pair_id != brp::media::aiipc::kUnavailableU64 &&
+                    pair_id != 0 &&
+                    source_session != brp::media::aiipc::kUnavailableU64 &&
+                    qpc_submit != brp::media::aiipc::kUnavailableU64;
+                if (command.i6 >= 2 &&
+                    command.i6 != session.last_multiplier_command) {
+                    session.last_multiplier_command = command.i6;
+                    std::string mult_detail;
+                    if (!session.SetMultiplier(command.i6, mult_detail)) {
+                        Log(("adaptive multiplier refused: " + mult_detail).c_str());
+                    }
+                    // Confirmed requested/effective/fallback state is sent
+                    // only when the request changes, never per frame and never
+                    // inferred by the engine from its own request.
+                    session.SendStatus(pipe, session_id);
                 }
-                const std::size_t bytes = static_cast<std::size_t>(session.input_w) *
-                                          session.input_h * 4u;
-                if (shm->slot_bytes < bytes) {
-                    break;
-                }
-                const auto* pixels = reinterpret_cast<const std::uint8_t*>(shm) +
-                                     sizeof(brp::media::aiipc::ShmHeader) +
-                                     static_cast<std::size_t>(slot) * shm->slot_bytes;
-                std::memcpy(session.input.data(), pixels, bytes);
-                Message done = brp::media::aiipc::Make(MsgType::InputDone,
-                                                       session_id, command.frame_id);
-                done.i0 = slot;
-                WriteMessage(pipe, done);
-
                 int set = 0;
                 int generated = 0;
                 float nr_ms = 0.0f;
                 float sr_ms = 0.0f;
                 float fg_ms = 0.0f;
                 std::string process_detail;
-                if (!session.Process(session.input, command.i3 != 0,
-                                     command.i4 != 0, process_detail, &set,
-                                     &generated, &nr_ms, &sr_ms, &fg_ms)) {
-                    Message error = brp::media::aiipc::Make(MsgType::Error, session_id,
-                                                            command.frame_id);
-                    error.i0 = 2;
-                    std::snprintf(error.text, sizeof(error.text), "%s",
-                                  process_detail.c_str());
-                    WriteMessage(pipe, error);
-                    Log(("process failed: " + process_detail).c_str());
-                    break;
+                if (gpu_input) {
+                    HANDLE texture = reinterpret_cast<HANDLE>(command.handles[0]);
+                    HANDLE fence = reinterpret_cast<HANDLE>(command.handles[1]);
+                    const bool ok =
+                        texture && fence &&
+                        session.ProcessGpu(texture, fence, command.gpu_fence_value,
+                                           command.i3 != 0, process_detail, &set,
+                                           &generated, &nr_ms, &sr_ms, &fg_ms);
+                    if (texture) {
+                        ::CloseHandle(texture);
+                    }
+                    if (fence) {
+                        ::CloseHandle(fence);
+                    }
+                    if (!ok) {
+                        Message error = brp::media::aiipc::Make(
+                            MsgType::Error, session_id, command.frame_id);
+                        error.i0 = 2;
+                        std::snprintf(error.text, sizeof(error.text), "%s",
+                                      process_detail.c_str());
+                        WriteMessage(pipe, error);
+                        Log(("GPU process failed: " + process_detail).c_str());
+                        break;
+                    }
+                } else {
+                    const int slot = command.i0;
+                    if (slot < 0 || slot >= static_cast<int>(shm->slots) ||
+                        !shm->slot_bytes) {
+                        break;
+                    }
+                    const std::size_t bytes =
+                        static_cast<std::size_t>(session.input_w) *
+                        session.input_h * 4u;
+                    if (shm->slot_bytes < bytes) {
+                        break;
+                    }
+                    const auto* pixels =
+                        reinterpret_cast<const std::uint8_t*>(shm) +
+                        sizeof(brp::media::aiipc::ShmHeader) +
+                        static_cast<std::size_t>(slot) * shm->slot_bytes;
+                    std::memcpy(session.input.data(), pixels, bytes);
+                    Message done = brp::media::aiipc::Make(
+                        MsgType::InputDone, session_id, command.frame_id);
+                    done.i0 = slot;
+                    WriteMessage(pipe, done);
+                    if (!session.Process(session.input, command.i3 != 0,
+                                         command.i4 != 0, process_detail, &set,
+                                         &generated, &nr_ms, &sr_ms, &fg_ms)) {
+                        Message error = brp::media::aiipc::Make(
+                            MsgType::Error, session_id, command.frame_id);
+                        error.i0 = 2;
+                        std::snprintf(error.text, sizeof(error.text), "%s",
+                                      process_detail.c_str());
+                        WriteMessage(pipe, error);
+                        Log(("process failed: " + process_detail).c_str());
+                        break;
+                    }
                 }
+                session.RefreshStatus();
+                const std::uint64_t qpc_result = brp::diag::QpcNow();
+                const std::uint64_t output_seq = ++session.output_seq;
                 Message pair = brp::media::aiipc::Make(MsgType::Pair, session_id,
                                                        command.frame_id);
+                brp::media::aiipc::SetProtocol(
+                    pair, session.negotiated_revision,
+                    session.negotiated_capabilities);
                 pair.i0 = set;
                 pair.i1 = generated;
                 pair.i2 = session.fg ? static_cast<int>(PairKind::FrameGeneration)
@@ -773,7 +988,48 @@ int wmain(int argc, wchar_t** argv) {
                 pair.f0 = nr_ms;
                 pair.f1 = sr_ms;
                 pair.f2 = fg_ms;
-                WriteMessage(pipe, pair);
+                // Zero-based ordinal of this pair's output set. The number of
+                // generated frames remains pair.i1/generated; generated frame
+                // slots are 1..generated inside the pair handle array.
+                const std::uint64_t pair_ordinal = output_seq - 1;
+                pair.i5 = pair_ordinal <= 0x7fffffffull
+                              ? static_cast<std::int32_t>(pair_ordinal)
+                              : brp::media::aiipc::kUnavailableI32;
+                std::int32_t flags = 0;
+                if (correlation) {
+                    flags |= brp::media::aiipc::kPairCorrelationValid;
+                }
+                if (session.status_enabled) {
+                    flags |= brp::media::aiipc::kPairStatusValid |
+                             brp::media::aiipc::kPairFallbackValid;
+                    if (session.effective_multiplier > 0) {
+                        flags |= brp::media::aiipc::kPairEffectiveValid;
+                    }
+                }
+                pair.i6 = flags;
+                if (correlation) {
+                    brp::media::aiipc::SetPairCorrelation(
+                        pair, pair_id, output_seq, source_session, qpc_submit,
+                        qpc_receive, qpc_result);
+                }
+                if (session.status_enabled) {
+                    brp::media::aiipc::SetPairStatus(
+                        pair, session.requested_multiplier,
+                        session.effective_multiplier, session.max_multiplier,
+                        session.active_multiplier, session.fallback_flags,
+                        session.pipeline_mode, flags, session.status_seq,
+                        brp::diag::QpcNow());
+                }
+                if (!WriteMessage(pipe, pair)) {
+                    // The pair never reached the engine. Return the output set
+                    // instead of leaking its free-set bit until shutdown.
+                    if (session.fg) {
+                        session.free_sets = brp::media::aiipc::MarkOutputSetFree(
+                            session.free_sets, set,
+                            session.fg->output_set_count());
+                    }
+                    break;
+                }
                 break;
             }
             default:

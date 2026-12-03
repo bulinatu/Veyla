@@ -73,27 +73,23 @@ foreach ($dll in @("avcodec-63.dll", "avformat-63.dll", "avutil-61.dll",
 Copy-Required (Join-Path $release "nvngx_dlss.dll") $dest
 
 # Agility SDK runtime: the engine opts in via D3D12SDKVersion/D3D12SDKPath.
+# This is a required release dependency, not an optional extra: the DX12/FSR 4
+# path cannot start without it.
 $agility = Join-Path $root "third_party\agility-sdk\x64\D3D12Core.dll"
-if (Test-Path -LiteralPath $agility) {
-    New-Item -ItemType Directory -Path (Join-Path $dest "D3D12") -Force | Out-Null
-    Copy-Item -LiteralPath $agility -Destination (Join-Path $dest "D3D12") -Force
-}
+New-Item -ItemType Directory -Path (Join-Path $dest "D3D12") -Force | Out-Null
+Copy-Required $agility (Join-Path $dest "D3D12\D3D12Core.dll")
 
 # AMD FSR SDK 2.4 signed DLLs (FSR Upscaling 4.1.2/3.1.6 and Frame Generation).
 $fsr = Join-Path $root "third_party\amd-fsr\signedbin"
-if (Test-Path -LiteralPath $fsr) {
-    $fsrDest = Join-Path $dest "amd-fsr"
-    New-Item -ItemType Directory -Path $fsrDest -Force | Out-Null
-    foreach ($dll in @("amd_fidelityfx_loader_dx12.dll",
-                       "amd_fidelityfx_upscaler_dx12.dll",
-                       "amd_fidelityfx_framegeneration_dx12.dll")) {
-        Copy-Required (Join-Path $fsr $dll) $fsrDest
-    }
-    $license = Join-Path $root "third_party\amd-fsr\docs\license.md"
-    if (Test-Path -LiteralPath $license) {
-        Copy-Item -LiteralPath $license -Destination (Join-Path $fsrDest "LICENSE.md") -Force
-    }
+$fsrDest = Join-Path $dest "amd-fsr"
+New-Item -ItemType Directory -Path $fsrDest -Force | Out-Null
+foreach ($dll in @("amd_fidelityfx_loader_dx12.dll",
+                   "amd_fidelityfx_upscaler_dx12.dll",
+                   "amd_fidelityfx_framegeneration_dx12.dll")) {
+    Copy-Required (Join-Path $fsr $dll) $fsrDest
 }
+Copy-Required (Join-Path $root "third_party\amd-fsr\docs\license.md") `
+    (Join-Path $fsrDest "LICENSE.md")
 
 # --- fonts ------------------------------------------------------------------
 $fonts = Join-Path $release "fonts"
@@ -198,10 +194,7 @@ foreach ($dll in @("vcruntime140.dll", "vcruntime140_1.dll", "vcruntime140_threa
                    "msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll",
                    "msvcp140_atomic_wait.dll", "msvcp140_codecvt_ids.dll",
                    "concrt140.dll")) {
-    $path = Join-Path $env:WINDIR "System32\$dll"
-    if (Test-Path $path) {
-        Copy-Item -LiteralPath $path -Destination $dest -Force
-    }
+    Copy-Required (Join-Path $env:WINDIR "System32\$dll") $dest
 }
 
 # --- readme -----------------------------------------------------------------
@@ -227,9 +220,25 @@ Pre-release notes
   is still excluded on RTX 40.
 - 0.4.2 defaults to MaxGeneratedFrames=3 (4x). Set it to 5 for 6x; the Worker
   reports the negotiated maximum and falls back truthfully.
+- A P95 readiness budget, need-by deadline extension, a 1 ms base lead, stale
+  generated-frame rejection and immediate hung-worker termination improve
+  pacing and recovery. The DLSS-G multiplier can change live without a worker
+  restart, and an explicit 2x-6x request adapts down/up under deadline pressure.
+- Console loss/recovery flags now reset SR/FG history. The decoder carries an
+  explicit color contract and refuses unsafe 8-bit conversion of P010/PQ/HLG/
+  BT.2020/unknown input; HDR output remains disabled.
+- The shared-texture GPU input path is the default for 1080p/1440p DLSS SR +
+  DLSS-G (BRP_AI_GPU_INPUT=0 forces CPU). A 30 s real PS5 run submitted 1257
+  frames with 1235 GPU inputs; the final 3-slot run used 767 GPU inputs out of
+  776 pairs with no transport fallback. 4K stays on CPU because synthetic 4K 6x
+  measured a GPU-input regression.
+- Runtime import writes a SHA-256/size manifest for every user-supplied runtime
+  file; startup reports modified/missing files instead of silently accepting
+  them.
 - Neural Rendering is optional and independently bypassable. The Worker
   manages its NeuralScreen child, monitors it and never injects the MFG proxy
-  into that child.
+  into that child. NR remains CPU-transport and is not performance-parity with
+  Veyra's SF NR; see docs/51-veyra-parity-matrix.md.
 - Optional user runtimes can be dropped into
   %APPDATA%\BetterRemotePlayNext\runtime-import and are merged into
   <install>\nr\native on the next start. Existing user files are preserved.
@@ -238,8 +247,9 @@ Pre-release notes
 - Release packaging includes only redistributable runtimes and their notices.
   The NeuralScreen worker/DLL and the proxy remain user-supplied.
 - Real PS5 validation is partial: 1080p -> 1440p, DLSS SR + DLSS-G 4x, about
-  120 output fps from a ~30 fps source. Long soak, HDR, 4K and RTX 20/30
-  hardware were not available.
+  120 output fps from a ~30 fps source. The default GPU path ran 776 pairs with
+  late p95 0.12 ms and one miss. Long soak, HDR, 4K and RTX 20/30 hardware were
+  not available.
 
 What changed in 3.0.0 beta 21
 -----------------------------
@@ -768,7 +778,12 @@ if ($forbidden.Count -gt 0) {
            (($forbidden | ForEach-Object { $_.FullName }) -join ", "))
 }
 foreach ($required in @("veyla.exe", "veyla-engine.exe", "veyla-ai-worker.exe",
-                        "version.txt", "README.txt",
+                        "version.txt", "README.txt", "install-ai-runtime.ps1",
+                        "D3D12\D3D12Core.dll",
+                        "amd-fsr\amd_fidelityfx_loader_dx12.dll",
+                        "amd-fsr\amd_fidelityfx_upscaler_dx12.dll",
+                        "amd-fsr\amd_fidelityfx_framegeneration_dx12.dll",
+                        "vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll",
                         "licenses\FFmpeg-LGPLv3.txt", "licenses\FFmpeg-SOURCE.txt",
                         "licenses\AMD-FSR-LICENSE.md",
                         "licenses\NVIDIA-DLSS-NOTICE.txt",

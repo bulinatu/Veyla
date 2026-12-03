@@ -167,8 +167,9 @@ void AppSettings::Validate(std::vector<std::string>& warnings,
     }
 
     if (ai.super_resolution && ai.sr_output == Resolution::R2160 &&
-        video.output == Resolution::R1080) {
-        warnings.push_back("super resolution is 2160p but the output is 1080p");
+        video.render_target == 1080) {
+        warnings.push_back(
+            "super resolution is 2160p but the render target is 1080p");
     }
     if (!ai.super_resolution && ai.sr_output != Resolution::Native) {
         warnings.push_back("super resolution output is set while SR is off");
@@ -214,7 +215,6 @@ FlatMap SettingsToFlat(const AppSettings& s) {
     FlatJson::PutInt(f, "streaming.frame_buffer", s.streaming.frame_buffer);
     FlatJson::PutBool(f, "streaming.hdr", s.streaming.hdr);
 
-    FlatJson::PutString(f, "video.output", std::string(ToString(s.video.output)));
     FlatJson::PutBool(f, "video.vsync", s.video.vsync);
     FlatJson::PutInt(f, "video.reflex", s.video.reflex);
     FlatJson::PutBool(f, "video.vrr", s.video.vrr);
@@ -341,7 +341,6 @@ void SettingsFromFlat(const FlatMap& f, AppSettings& s) {
         FlatJson::GetInt(f, "streaming.frame_buffer", s.streaming.frame_buffer), 0, 3);
     s.streaming.hdr = FlatJson::GetBool(f, "streaming.hdr", s.streaming.hdr);
 
-    s.video.output = ReadResolution(f, "video.output", s.video.output);
     s.video.vsync = FlatJson::GetBool(f, "video.vsync", s.video.vsync);
     s.video.reflex = ClampInt(FlatJson::GetInt(f, "video.reflex", s.video.reflex), 0, 2);
     s.video.vrr = FlatJson::GetBool(f, "video.vrr", s.video.vrr);
@@ -351,9 +350,15 @@ void SettingsFromFlat(const FlatMap& f, AppSettings& s) {
         FlatJson::GetInt(f, "video.sharpening", s.video.sharpening), 0, 100);
     const int render_target = ClampInt(
         FlatJson::GetInt(f, "video.render_target", s.video.render_target), 0, 2160);
-    s.video.render_target = render_target == 1 ? 1080
-                                : (render_target == 2 ? 1440
-                                                     : (render_target == 3 ? 2160 : render_target));
+    // Older files wrote 1/2/3 for 1080/1440/2160. Anything else that is not a
+    // supported target is a corrupt/future value; fall back to the window
+    // target instead of refusing to load the whole settings file.
+    const int resolved_target =
+        render_target == 1 ? 1080
+        : render_target == 2 ? 1440
+        : render_target == 3 ? 2160
+        : (IsSupportedRenderTarget(render_target) ? render_target : 0);
+    s.video.render_target = resolved_target;
 
     s.ai.super_resolution =
         FlatJson::GetBool(f, "ai.super_resolution", s.ai.super_resolution);
